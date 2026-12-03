@@ -662,19 +662,42 @@ func TestBodyErrorAndUnavailableDetection(t *testing.T) {
 		}
 	}
 	for text, want := range map[string]bool{
-		"Error code: 404 - model not found":                   true,
-		"This model is deprecated":                            true,
-		"No endpoints found for x":                            true,
-		"No allowed providers are available":                  true,
-		"OpenRouter body error (code=502): Invalid arguments": true,
-		"OpenRouter body error (code=400): bad":               true,
-		"OpenRouter body error (code=429): Rate limited":      false,
-		"Error code: 429 - rate limit":                        false,
-		"Connection error: dial tcp: connection refused":      false,
+		"Error code: 404 - model not found":                                                true,
+		"This model is deprecated":                                                         true,
+		"No endpoints found for x":                                                         true,
+		"No allowed providers are available":                                               true,
+		"OpenRouter body error (code=502): Invalid arguments":                              true,
+		"OpenRouter body error (code=502): Upstream error from Perplexity: request failed": false,
+		"OpenRouter body error (code=400): bad":                                            true,
+		"OpenRouter body error (code=429): Rate limited":                                   false,
+		"Error code: 429 - rate limit":                                                     false,
+		"Connection error: dial tcp: connection refused":                                   false,
 	} {
 		if got := isModelUnavailable(text); got != want {
 			t.Errorf("isModelUnavailable(%q) = %v", text, got)
 		}
+	}
+}
+
+func TestResearchErrorDoesNotFlipClassificationFallback(t *testing.T) {
+	f := newFakeAPI(t,
+		reply{body: `{"error": {"message": "Upstream error from Perplexity: request failed", "code": 502}}`},
+		reply{body: `{"error": {"message": "No endpoints found for perplexity/sonar", "code": 400}}`},
+	)
+	c, _ := newTestClient(t, f, Options{
+		Model:         "~openai/gpt-luna-latest",
+		FallbackModel: "~openai/gpt-mini-latest",
+		MaxRetries:    2,
+	})
+	res := c.ResearchWebsite(context.Background(), "zoo.com", ResearchOptions{Model: "perplexity/sonar"})
+	if res.Success {
+		t.Fatalf("expected research failure, got %+v", res)
+	}
+	if c.FallbackActive() {
+		t.Fatalf("research failure flipped classification fallback active; model=%q", c.Model())
+	}
+	if c.Model() != "~openai/gpt-luna-latest" {
+		t.Fatalf("classification model = %q, want ~openai/gpt-luna-latest", c.Model())
 	}
 }
 

@@ -341,6 +341,25 @@ func TestOrchestratorResearchPassProcessesFailedWebsites(t *testing.T) {
 	}
 }
 
+func TestResearchPassSkipsDeadDomains(t *testing.T) {
+	o := makeOrchestrator(t, "pageURL\nblocked.com\ndead-dns.example\ngone.example\n", "auto")
+	items := loadItems(t, o)
+	mark(t, o.progress, "blocked.com", progress.StatusRetryPending, "Scrape validation failed: Received HTTP status 403")
+	mark(t, o.progress, "dead-dns.example", progress.StatusRetryPending, `Scrape validation failed: Failed to fetch https://dead-dns.example: Get "https://dead-dns.example": dial tcp: lookup dead-dns.example on 127.0.0.53:53: no such host`)
+	mark(t, o.progress, "gone.example", progress.StatusRetryPending, "Scrape validation failed: Received HTTP status 410")
+	var mu sync.Mutex
+	var researched []string
+	o.researchDomain = func(_ context.Context, _ *DomainProcessor, domain string) {
+		mu.Lock()
+		defer mu.Unlock()
+		researched = append(researched, domain)
+	}
+	o.researchFailedWebsites(context.Background(), items)
+	if !slices.Equal(researched, []string{"blocked.com"}) {
+		t.Fatalf("researched %v, want [blocked.com] only (dead domains should be skipped)", researched)
+	}
+}
+
 func TestResearchPassConcurrencyIsIndependentOfCrawlPool(t *testing.T) {
 	domains := make([]string, 0, 10)
 	for n := range 10 {

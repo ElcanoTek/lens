@@ -43,6 +43,27 @@ func IsAntibotError(message string) bool {
 	return false
 }
 
+// deadDomainMarkers are failure-message fragments that prove a domain does
+// not exist or is permanently gone, so spending web-search research calls on
+// it will not yield a live site to classify.
+var deadDomainMarkers = []string{
+	"no such host",
+	"nxdomain",
+	"http status 410",
+}
+
+// IsDeadDomainError reports whether a scrape failure message indicates the
+// domain is definitively dead (DNS NXDOMAIN or HTTP 410 Gone).
+func IsDeadDomainError(message string) bool {
+	blob := strings.ToLower(message)
+	for _, marker := range deadDomainMarkers {
+		if strings.Contains(blob, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // WorkItem is one website, iOS app or Android app to classify.
 type WorkItem struct {
 	// Identifier is the domain, App Store ID or package name.
