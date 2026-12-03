@@ -807,6 +807,23 @@ func (o *Orchestrator) researchFailedWebsites(ctx context.Context, items []item.
 		logger.Info(fmt.Sprintf("%d websites still failed and the research fallback is disabled — keeping earlier results", len(retryItems)))
 		return
 	}
+	var dead []string
+	var live []item.WorkItem
+	for _, it := range retryItems {
+		if item.IsDeadDomainError(o.progress.Error(it.Identifier)) {
+			dead = append(dead, it.Identifier)
+		} else {
+			live = append(live, it)
+		}
+	}
+	if len(dead) > 0 {
+		logger.Info(fmt.Sprintf("Skipping research fallback for %d dead domain(s) (DNS NXDOMAIN / HTTP 410)", len(dead)))
+		retryItems = live
+	}
+	if len(retryItems) == 0 {
+		logger.Info("All remaining failures are dead domains — skipping research fallback.")
+		return
+	}
 	logger.Info(fmt.Sprintf("Auto mode: classifying %d unscrapeable website(s) from external research (%s)", len(retryItems), o.cfg.ResearchModel))
 
 	o.deferWebsiteFailures = false

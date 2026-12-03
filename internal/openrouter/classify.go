@@ -337,7 +337,7 @@ func (c *Client) research(ctx context.Context, system, prompt string, opts Resea
 			{Key: "temperature", Value: opts.Temperature},
 			{Key: "max_tokens", Value: maxTokens},
 		}
-	}, op)
+	}, op, false)
 	if err != nil {
 		return model, nil, err
 	}

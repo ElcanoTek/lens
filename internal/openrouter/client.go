@@ -366,12 +366,13 @@ func isModelUnavailable(errText string) bool {
 			return true
 		}
 	}
-	// OpenRouter wraps upstream provider rejections as a 502-coded body
+	// OpenRouter wraps upstream provider rejections as a 400-coded body
 	// error ("Invalid arguments passed to the model.") on an HTTP 200, so
-	// retries don't help; only a model swap will.
+	// retries don't help; only a model swap will. Transient 502 upstream
+	// provider errors (e.g. Perplexity 502s) are retried with backoff rather
+	// than permanently flipping the entire job to the fallback model.
 	return strings.Contains(lowered, "openrouter body error") &&
-		(strings.Contains(lowered, "invalid arguments") || strings.Contains(lowered, "code=502") ||
-			strings.Contains(lowered, "code=400"))
+		(strings.Contains(lowered, "invalid arguments") || strings.Contains(lowered, "code=400"))
 }
 
 var retryableKeywords = []string{
@@ -399,8 +400,11 @@ func (c *Client) activateFallback(reason string) bool {
 
 // callWithRetry runs build+post up to maxRetries times with exponential
 // backoff. build is called per attempt, so a fallback swap mid-retry takes
-// effect on the next attempt.
-func (c *Client) callWithRetry(ctx context.Context, build func() pyjson.Object, op string) (pyjson.Object, error) {
+// effect on the next attempt. allowFallback must be true only for calls that
+// actually use c.Model() (classification); callers passing a separate model
+// (such as Perplexity research) pass false so their errors never flip the
+// classification client onto the fallback model.
+func (c *Client) callWithRetry(ctx context.Context, build func() pyjson.Object, op string, allowFallback bool) (pyjson.Object, error) {
 	var last error
 	for attempt := 0; attempt < c.maxRetries; attempt++ {
 		resp, err := c.post(ctx, build())
@@ -420,7 +424,7 @@ func (c *Client) callWithRetry(ctx context.Context, build func() pyjson.Object, 
 		errText, _ := truncateRunes(err.Error(), 150)
 
 		// A model that is unavailable gets swapped for the fallback at once.
-		if isModelUnavailable(errText) && !c.FallbackActive() && c.activateFallback(errText) {
+		if allowFallback && isModelUnavailable(errText) && !c.FallbackActive() && c.activateFallback(errText) {
 			log.Warn(fmt.Sprintf("%s retrying with fallback model after primary unavailable: %s", op, errText))
 			continue
 		}
@@ -479,7 +483,7 @@ func (c *Client) requestAndParse(ctx context.Context, build func(budget int) pyj
 	}
 	var last error
 	for attempt := 0; attempt <= truncationRetries; attempt++ {
-		resp, err := c.callWithRetry(ctx, func() pyjson.Object { return build(budget) }, op)
+		resp, err := c.callWithRetry(ctx, func() pyjson.Object { return build(budget) }, op, true)
 		if err != nil {
 			return Classification{}, nil, err
 		}
