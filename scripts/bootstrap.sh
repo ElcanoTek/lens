@@ -426,10 +426,16 @@ if [[ "$SETUP_CADDY" == "y" ]]; then
   if [[ "$LENS_CADDY_ADD_IMPORT" == 1 ]]; then
     { echo ""; echo "# Managed by Elcano service bootstraps"; echo "import conf.d/*.caddy"; } >> "$caddyfile"
   fi
-  if [[ -n "$LE_EMAIL" ]] && ! grep -qE '^[[:space:]]*email[[:space:]]' /etc/caddy/Caddyfile; then
-    tmp=$(mktemp); printf '{\n\temail %s\n}\n\n' "$LE_EMAIL" > "$tmp"
-    cat /etc/caddy/Caddyfile >> "$tmp"; install -m 0644 "$tmp" /etc/caddy/Caddyfile; rm -f "$tmp"
-  fi
+  # One global options block: HTTP/1.1 + HTTP/2 only (the firewall below opens
+  # TCP 443, never UDP 443, so HTTP/3 would only make browsers time out on
+  # QUIC first), plus the ACME email. Extends an existing block; idempotent.
+  ensure_rc=0
+  lens_caddy_ensure_global "$caddyfile" "$LE_EMAIL" || ensure_rc=$?
+  case $ensure_rc in
+    0) ;;
+    3) warn "$caddyfile has a hand-written global 'servers' option without 'protocols'; add 'protocols h1 h2' to it so Caddy stops advertising HTTP/3" ;;
+    *) die "could not update the global options block in $caddyfile" ;;
+  esac
 
   tmp=$(mktemp)
   sed "s/{{HOSTNAME}}/$HOSTNAME_FOR_TLS/g" "$PRIV_DIR/tree/deploy/lens.caddy" > "$tmp"

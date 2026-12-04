@@ -512,6 +512,54 @@ func (d *diagnosis) caddy() {
 	}
 	code, _ := d.run("systemctl", "is-active", "--quiet", "caddy.service")
 	d.add("caddy", code == 0, "caddy.service active", "Caddy is installed but not running; lens tls restart, then journalctl -u caddy", true)
+	d.caddyNoHTTP3()
+}
+
+// caddyNoHTTP3 warns when /etc/caddy/Caddyfile leaves HTTP/3 on. Caddy then
+// advertises it (Alt-Svc h3) on UDP 443, which bootstrap's firewall (the
+// https service: TCP 443) never opens, so browsers try QUIC, time out and
+// fall back on each fresh visit. Bootstrap writes `servers { protocols h1 h2 }`
+// into the global block; the remedy runs the same helper, then reloads.
+func (d *diagnosis) caddyNoHTTP3() {
+	raw, err := os.ReadFile(d.h.path("/etc/caddy/Caddyfile"))
+	if err != nil {
+		return
+	}
+	protocols, ok := caddyGlobalProtocols(string(raw))
+	good := ok && !strings.Contains(" "+protocols+" ", " h3 ")
+	d.add("caddy-http3", good, "HTTP/3 off (protocols "+protocols+")",
+		"Caddy advertises HTTP/3 but the firewall opens only TCP 443; run: bash -c '. "+
+			filepath.Join(d.opts.Src, "scripts/lib/caddy-site.sh")+
+			" && lens_caddy_ensure_global /etc/caddy/Caddyfile' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls reload", true)
+}
+
+// caddyGlobalProtocols returns the arguments of the first `protocols` option
+// inside the Caddyfile's global options block (the bare `{` that must open
+// the file), and whether there was one.
+func caddyGlobalProtocols(caddyfile string) (string, bool) {
+	depth, started := 0, false
+	for _, line := range strings.Split(caddyfile, "\n") {
+		s := strings.TrimSpace(line)
+		if i := strings.Index(s, "#"); i == 0 || (i > 0 && (s[i-1] == ' ' || s[i-1] == '\t')) {
+			s = strings.TrimSpace(s[:i])
+		}
+		if s == "" {
+			continue
+		}
+		if !started {
+			if s != "{" {
+				return "", false
+			}
+			started = true
+		} else if f := strings.Fields(s); f[0] == "protocols" {
+			return strings.Join(f[1:], " "), true
+		}
+		depth += strings.Count(s, "{") - strings.Count(s, "}")
+		if depth == 0 {
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func (d *diagnosis) publicTLS() {

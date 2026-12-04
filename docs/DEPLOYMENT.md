@@ -341,7 +341,8 @@ are ignored.
 ### Caddy (recommended, and what bootstrap installs)
 
 Give bootstrap a hostname and it does the rest: `dnf install caddy`, writes the
-ACME contact email as a global option, and renders `deploy/lens.caddy` with
+ACME contact email and `servers { protocols h1 h2 }` into the one global
+options block (`lens_caddy_ensure_global` in `scripts/lib/caddy-site.sh`), and renders `deploy/lens.caddy` with
 `{{HOSTNAME}}` substituted into a directory `/etc/caddy/Caddyfile` already
 imports. On stock Fedora that is `/etc/caddy/Caddyfile.d/lens.caddyfile`; when
 no usable import exists, bootstrap appends `import conf.d/*.caddy` and writes
@@ -351,6 +352,21 @@ hostname, and it removes its own copies left in a directory that is no longer
 imported (files without the first-line marker are never touched). The site block
 reverse-proxies to `127.0.0.1:8808` and sets HSTS, `X-Content-Type-Options`,
 `X-Frame-Options: DENY` and a strict referrer policy.
+
+HTTP/3 is off because the firewall opens only TCP 443 (firewalld's `https`
+service), never UDP 443: with Caddy's default, every response advertised
+`Alt-Svc: h3` and browsers tried QUIC, timed out and fell back to TCP on each
+fresh visit. `lens update` does not touch Caddy, so a box bootstrapped before
+this change keeps HTTP/3 on until the operator runs (as root) the command
+`lens doctor` prints for `caddy-http3`:
+
+```bash
+bash -c '. /opt/lens-src/scripts/lib/caddy-site.sh && lens_caddy_ensure_global /etc/caddy/Caddyfile' \
+  && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls reload
+```
+
+The edit is idempotent and extends the existing global block; `lens tls
+reload` is a graceful Caddy reload.
 
 Answer "no" to Let's Encrypt and bootstrap injects `tls internal`, giving a
 Caddy-signed certificate — right for a private network or a host without
@@ -695,8 +711,9 @@ the dashboard assets embedded in it, service/readiness, whether the running
 process is the installed `bin/lens`, deployed revision, source drift, a
 retired Python `.venv` still on disk, `managed-files/` ownership, the job
 queue file, disk space, OS support deadline, rootless Podman and the Chrome
-image, Cockpit, Caddy, and a leftover `firecrawl.service` (run `lens update`
-to retire it). Run as
+image, Cockpit, Caddy (and whether its global block still leaves HTTP/3 on;
+see [Caddy](#caddy-recommended-and-what-bootstrap-installs)), and a leftover
+`firecrawl.service` (run `lens update` to retire it). Run as
 root, it also warns when `sshd -T` reports `passwordauthentication yes` or
 `permitrootlogin yes` (see the production-support README, Access: SSH keys).
 `env-permissions` only checks that `.env` is mode 0600 or 0640. `env-readable` checks that the service user can open it. A root-owned

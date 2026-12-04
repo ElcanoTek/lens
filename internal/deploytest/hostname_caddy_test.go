@@ -5,6 +5,7 @@ package deploytest
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -252,5 +253,113 @@ func TestBootstrapUsesTheTestedCaddyHelpersBeforeOpeningFirewall(t *testing.T) {
 	}
 	if strings.Index(text, "caddy validate --config") > strings.Index(text, "firewall-cmd --add-service") {
 		t.Error("Caddy must validate before the firewall opens")
+	}
+}
+
+// Stock Fedora's /etc/caddy/Caddyfile once bootstrap has set the ACME email:
+// what lens.elcanotek.com runs today.
+const stockCaddyfile = "{\n\temail ops@elcanotek.com\n}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"
+
+const noH3 = "\tservers {\n\t\tprotocols h1 h2\n\t}\n"
+
+// ensureGlobal runs lens_caddy_ensure_global on caddyfile and returns its exit
+// code; the file is left for the caller to read.
+func ensureGlobal(t *testing.T, caddyfile, email string) int {
+	t.Helper()
+	r := caddyHelper(t, `rc=0; lens_caddy_ensure_global "$2" "$3" || rc=$?; echo "RC=$rc"`, caddyfile, email)
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	var rc int
+	if _, err := fmt.Sscanf(strings.TrimSpace(r.stdout), "RC=%d", &rc); err != nil {
+		t.Fatalf("%+v", r)
+	}
+	return rc
+}
+
+// Bootstrap opens only TCP 443 (the firewalld https service), so the global
+// options block must stop Caddy advertising HTTP/3 on UDP 443, inside the one
+// global block Caddy allows, and re-running bootstrap must change nothing.
+func TestCaddyEnsureGlobalServesNoHTTP3(t *testing.T) {
+	for _, tc := range []struct{ name, before, email, want string }{
+		{"stock fedora with email", stockCaddyfile, "",
+			"{\n\temail ops@elcanotek.com\n" + noH3 + "}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"},
+		{"existing email wins", stockCaddyfile, "other@example.org",
+			"{\n\temail ops@elcanotek.com\n" + noH3 + "}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"},
+		{"no global block, comments stay first", "# header\n\nimport conf.d/*.caddy\n", "ops@example.org",
+			"# header\n\n{\n\temail ops@example.org\n" + noH3 + "}\n\nimport conf.d/*.caddy\n"},
+		{"empty file", "", "", "{\n" + noH3 + "}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caddyfile := filepath.Join(t.TempDir(), "Caddyfile")
+			write(t, caddyfile, tc.before, 0o640)
+			for run := 0; run < 2; run++ {
+				if rc := ensureGlobal(t, caddyfile, tc.email); rc != 0 {
+					t.Fatalf("run %d: rc %d", run, rc)
+				}
+				if got := readFile(t, caddyfile); got != tc.want {
+					t.Fatalf("run %d:\n%s\nwant:\n%s", run, got, tc.want)
+				}
+			}
+			if st, err := os.Stat(caddyfile); err != nil || st.Mode().Perm() != 0o640 {
+				t.Fatalf("mode not preserved: %v %v", st, err)
+			}
+			if strings.Contains(readFile(t, caddyfile), "h3") {
+				t.Fatal("mentions h3")
+			}
+		})
+	}
+}
+
+// A run without an email followed by one with an email (re-running bootstrap
+// with LENS_BOOTSTRAP_LE_EMAIL) merges into the one block instead of
+// prepending a second global block, which Caddy would reject.
+func TestCaddyEnsureGlobalAddsEmailToTheSameBlock(t *testing.T) {
+	caddyfile := filepath.Join(t.TempDir(), "Caddyfile")
+	write(t, caddyfile, "import Caddyfile.d/*.caddyfile\n", 0o644)
+	for _, email := range []string{"", "ops@example.org", "ops@example.org", "later@example.org"} {
+		if rc := ensureGlobal(t, caddyfile, email); rc != 0 {
+			t.Fatalf("%q: rc %d", email, rc)
+		}
+	}
+	want := "{\n" + noH3 + "\temail ops@example.org\n}\n\nimport Caddyfile.d/*.caddyfile\n"
+	if got := readFile(t, caddyfile); got != want {
+		t.Fatalf("%s\nwant:\n%s", got, want)
+	}
+}
+
+// A hand-written servers option without protocols is left alone (exit 3, so
+// bootstrap warns) rather than guessed at; an explicit protocols is kept.
+func TestCaddyEnsureGlobalLeavesHandWrittenServers(t *testing.T) {
+	for _, tc := range []struct {
+		before string
+		rc     int
+	}{
+		{"{\n\tservers {\n\t\ttimeouts {\n\t\t\tidle 1m\n\t\t}\n\t}\n}\n\nsite {\n}\n", 3},
+		{"{\n\tservers :443 {\n\t\tprotocols h1 h2 h3\n\t}\n}\n\nsite {\n}\n", 0},
+	} {
+		caddyfile := filepath.Join(t.TempDir(), "Caddyfile")
+		write(t, caddyfile, tc.before, 0o644)
+		if rc := ensureGlobal(t, caddyfile, ""); rc != tc.rc {
+			t.Fatalf("rc %d, want %d", rc, tc.rc)
+		}
+		if got := readFile(t, caddyfile); got != tc.before {
+			t.Fatalf("changed:\n%s", got)
+		}
+	}
+}
+
+// Bootstrap writes the global block through the tested helper, not its own
+// `{ email }` prepend.
+func TestBootstrapWritesTheGlobalBlockThroughTheHelper(t *testing.T) {
+	text := read(t, "scripts/bootstrap.sh")
+	if !strings.Contains(text, `lens_caddy_ensure_global "$caddyfile" "$LE_EMAIL"`) {
+		t.Error("bootstrap does not call lens_caddy_ensure_global")
+	}
+	if strings.Contains(text, `'{\n\temail`) {
+		t.Error("bootstrap still prepends its own global block")
+	}
+	if strings.Index(text, "lens_caddy_ensure_global") > strings.Index(text, "caddy validate --config") {
+		t.Error("the global block must be written before Caddy validates")
 	}
 }
