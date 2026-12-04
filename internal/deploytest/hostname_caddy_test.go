@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -289,6 +290,10 @@ func TestCaddyEnsureGlobalServesNoHTTP3(t *testing.T) {
 		{"no global block, comments stay first", "# header\n\nimport conf.d/*.caddy\n", "ops@example.org",
 			"# header\n\n{\n\temail ops@example.org\n" + noH3 + "}\n\nimport conf.d/*.caddy\n"},
 		{"empty file", "", "", "{\n" + noH3 + "}\n"},
+		// Comments after the block's braces are valid Caddyfile; the block is
+		// still found and extended, never duplicated.
+		{"inline comments on the braces", "{ # global options\n\temail ops@example.org\n} # end\n\nsite {\n}\n", "",
+			"{ # global options\n\temail ops@example.org\n" + noH3 + "} # end\n\nsite {\n}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			caddyfile := filepath.Join(t.TempDir(), "Caddyfile")
@@ -308,6 +313,43 @@ func TestCaddyEnsureGlobalServesNoHTTP3(t *testing.T) {
 				t.Fatal("mentions h3")
 			}
 		})
+	}
+}
+
+// The swap keeps the file's group (a root:caddy 0640 Caddyfile must stay
+// readable by the caddy user), not just its mode.
+func TestCaddyEnsureGlobalKeepsOwnership(t *testing.T) {
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gid int
+	for _, g := range groups {
+		if g != os.Getgid() {
+			gid = g
+			break
+		}
+	}
+	if gid == 0 {
+		t.Skip("needs a supplementary group to chgrp the fixture to")
+	}
+	caddyfile := filepath.Join(t.TempDir(), "Caddyfile")
+	write(t, caddyfile, "import Caddyfile.d/*.caddyfile\n", 0o640)
+	if err := os.Chown(caddyfile, -1, gid); err != nil {
+		t.Fatal(err)
+	}
+	if rc := ensureGlobal(t, caddyfile, ""); rc != 0 {
+		t.Fatalf("rc %d", rc)
+	}
+	if !strings.Contains(readFile(t, caddyfile), noH3) {
+		t.Fatal("the file was not rewritten")
+	}
+	st, err := os.Stat(caddyfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := int(st.Sys().(*syscall.Stat_t).Gid); got != gid || st.Mode().Perm() != 0o640 {
+		t.Fatalf("group %d mode %v, want group %d mode 0640", got, st.Mode().Perm(), gid)
 	}
 }
 
@@ -361,5 +403,12 @@ func TestBootstrapWritesTheGlobalBlockThroughTheHelper(t *testing.T) {
 	}
 	if strings.Index(text, "lens_caddy_ensure_global") > strings.Index(text, "caddy validate --config") {
 		t.Error("the global block must be written before Caddy validates")
+	}
+	// Run from /opt/lens-src, bootstrap moves that checkout to the release it
+	// installs; the helpers must already be loaded by then.
+	src := strings.Index(text, `. "$SRC_DIR/scripts/lib/caddy-site.sh"`)
+	checkout := strings.Index(text, `checkout --quiet --detach "refs/tags/$RELEASE_TAG"`)
+	if src < 0 || checkout < 0 || src > checkout {
+		t.Errorf("caddy-site.sh must be sourced before the release checkout (at %d, checkout at %d)", src, checkout)
 	}
 }

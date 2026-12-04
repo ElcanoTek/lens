@@ -59,6 +59,10 @@ set -- "${ORIG_ARGS[@]}"
 . "$SRC_DIR/scripts/lib/release.sh"
 # shellcheck source=lib/hostname.sh
 . "$SRC_DIR/scripts/lib/hostname.sh"
+# Sourced now, not at the Caddy step: run from $INSTALL_SRC_DIR, step 3 moves
+# this checkout to the release it installs, which may predate these helpers.
+# shellcheck source=lib/caddy-site.sh
+. "$SRC_DIR/scripts/lib/caddy-site.sh"
 # runuser keeps the caller's working directory. Started from /root, the service
 # user's podman fails on the unreadable cwd (and so did uv on the Python
 # release: "failed to open file /root/uv.toml: Permission denied"). update.sh
@@ -418,9 +422,8 @@ if [[ "$SETUP_CADDY" == "y" ]]; then
   # Use a directory this Caddyfile already imports, including Fedora's default
   # Caddyfile.d/*.caddyfile. Checking only for "any import line" left the site
   # in an unimported conf.d on stock Fedora, so Caddy never served Lens or
-  # requested a certificate. Same helper and contract as Explorer.
-  # shellcheck source=lib/caddy-site.sh
-  . "$SRC_DIR/scripts/lib/caddy-site.sh"
+  # requested a certificate. Same helper and contract as Explorer
+  # (scripts/lib/caddy-site.sh, sourced at the top).
   caddyfile=/etc/caddy/Caddyfile
   lens_caddy_plan "$caddyfile" || die "no safe Caddy site path is available"
   if [[ "$LENS_CADDY_ADD_IMPORT" == 1 ]]; then

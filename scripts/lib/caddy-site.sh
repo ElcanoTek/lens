@@ -134,7 +134,8 @@ lens_caddy_ensure_global() {
   local file=$1 email=${2:-} out rc=0
   out=$(mktemp "$(dirname -- "$file")/.Caddyfile.XXXXXX") || return 1
   awk -v email="$email" '
-    function code(s) { sub(/^[[:space:]]+/, "", s); return s ~ /^#/ ? "" : s }
+    # code: the line without its comment (# at the start or after a space).
+    function code(s) { sub(/(^|[[:space:]])#.*$/, "", s); sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     function block() {
       if (email != "" && !has_email) printf "\temail %s\n", email
       if (!has_servers) printf "\tservers {\n\t\tprotocols h1 h2\n\t}\n"
@@ -147,7 +148,7 @@ lens_caddy_ensure_global() {
       if (first && code(line[first]) ~ /^\{[[:space:]]*$/) {
         start = first; depth = 0
         for (i = start; i <= NR; i++) {
-          s = code(line[i]); sub(/[[:space:]]#.*$/, "", s)
+          s = code(line[i])
           if (i > start && depth == 1) {
             if (s ~ /^email([[:space:]]|$)/) has_email = 1
             if (s ~ /^servers([[:space:]{]|$)/) has_servers = 1
@@ -175,8 +176,11 @@ lens_caddy_ensure_global() {
   if cmp -s -- "$out" "$file"; then
     rm -f -- "$out"
   else
-    chmod --reference="$file" -- "$out" 2>/dev/null || chmod 0644 -- "$out"
-    mv -f -- "$out" "$file" || { rm -f -- "$out"; return 1; }
+    # Keep the mode and the owner/group: a root:caddy 0640 file must stay
+    # readable by the caddy user after the swap.
+    chmod --reference="$file" -- "$out" && chown --reference="$file" -- "$out" &&
+      mv -f -- "$out" "$file" || { rm -f -- "$out"; return 1; }
+    if command -v restorecon >/dev/null 2>&1; then restorecon -- "$file" >/dev/null 2>&1 || true; fi
   fi
   return "$rc"
 }
