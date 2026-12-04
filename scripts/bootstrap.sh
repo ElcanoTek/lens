@@ -59,6 +59,10 @@ set -- "${ORIG_ARGS[@]}"
 . "$SRC_DIR/scripts/lib/release.sh"
 # shellcheck source=lib/hostname.sh
 . "$SRC_DIR/scripts/lib/hostname.sh"
+# Sourced now, not at the Caddy step: run from $INSTALL_SRC_DIR, step 3 moves
+# this checkout to the release it installs, which may predate these helpers.
+# shellcheck source=lib/caddy-site.sh
+. "$SRC_DIR/scripts/lib/caddy-site.sh"
 # runuser keeps the caller's working directory. Started from /root, the service
 # user's podman fails on the unreadable cwd (and so did uv on the Python
 # release: "failed to open file /root/uv.toml: Permission denied"). update.sh
@@ -418,18 +422,23 @@ if [[ "$SETUP_CADDY" == "y" ]]; then
   # Use a directory this Caddyfile already imports, including Fedora's default
   # Caddyfile.d/*.caddyfile. Checking only for "any import line" left the site
   # in an unimported conf.d on stock Fedora, so Caddy never served Lens or
-  # requested a certificate. Same helper and contract as Explorer.
-  # shellcheck source=lib/caddy-site.sh
-  . "$SRC_DIR/scripts/lib/caddy-site.sh"
+  # requested a certificate. Same helper and contract as Explorer
+  # (scripts/lib/caddy-site.sh, sourced at the top).
   caddyfile=/etc/caddy/Caddyfile
   lens_caddy_plan "$caddyfile" || die "no safe Caddy site path is available"
   if [[ "$LENS_CADDY_ADD_IMPORT" == 1 ]]; then
     { echo ""; echo "# Managed by Elcano service bootstraps"; echo "import conf.d/*.caddy"; } >> "$caddyfile"
   fi
-  if [[ -n "$LE_EMAIL" ]] && ! grep -qE '^[[:space:]]*email[[:space:]]' /etc/caddy/Caddyfile; then
-    tmp=$(mktemp); printf '{\n\temail %s\n}\n\n' "$LE_EMAIL" > "$tmp"
-    cat /etc/caddy/Caddyfile >> "$tmp"; install -m 0644 "$tmp" /etc/caddy/Caddyfile; rm -f "$tmp"
-  fi
+  # One global options block: HTTP/1.1 + HTTP/2 only (the firewall below opens
+  # TCP 443, never UDP 443, so HTTP/3 would only make browsers time out on
+  # QUIC first), plus the ACME email. Extends an existing block; idempotent.
+  ensure_rc=0
+  lens_caddy_ensure_global "$caddyfile" "$LE_EMAIL" || ensure_rc=$?
+  case $ensure_rc in
+    0) ;;
+    3) warn "$caddyfile has a hand-written global 'servers' option without 'protocols'; add 'protocols h1 h2' to it so Caddy stops advertising HTTP/3" ;;
+    *) die "could not update the global options block in $caddyfile" ;;
+  esac
 
   tmp=$(mktemp)
   sed "s/{{HOSTNAME}}/$HOSTNAME_FOR_TLS/g" "$PRIV_DIR/tree/deploy/lens.caddy" > "$tmp"

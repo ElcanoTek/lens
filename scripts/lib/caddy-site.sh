@@ -119,3 +119,68 @@ lens_caddy_adapted_has_site() {
         .upstreams[]?.dial] | index($upstream) != null))
   ' "$json" >/dev/null
 }
+
+# lens_caddy_ensure_global FILE [EMAIL] keeps one global options block (the
+# bare `{ ... }` that must come first in the Caddyfile) holding
+# `servers { protocols h1 h2 }`, plus `email EMAIL` when given and no email is
+# set yet. HTTP/1.1 and HTTP/2 only: Caddy otherwise advertises HTTP/3 (Alt-Svc
+# h3) on UDP 443, which bootstrap's firewall (the https service: TCP 443) never
+# opens, so every browser tries QUIC, times out and falls back on each fresh
+# visit. An existing global block is extended, never duplicated (Caddy rejects
+# two), and the file is rewritten only when something changes. Returns 3,
+# leaving the protocols alone, when the block already has a `servers` option
+# without `protocols`: that is hand-written and is not guessed at.
+lens_caddy_ensure_global() {
+  local file=$1 email=${2:-} out rc=0
+  out=$(mktemp "$(dirname -- "$file")/.Caddyfile.XXXXXX") || return 1
+  awk -v email="$email" '
+    # code: the line without its comment (# at the start or after a space).
+    function code(s) { sub(/(^|[[:space:]])#.*$/, "", s); sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    function block() {
+      if (email != "" && !has_email) printf "\temail %s\n", email
+      if (!has_servers) printf "\tservers {\n\t\tprotocols h1 h2\n\t}\n"
+    }
+    { line[NR] = $0 }
+    END {
+      first = 0
+      for (i = 1; i <= NR; i++) if (code(line[i]) != "") { first = i; break }
+      start = 0; end = 0
+      if (first && code(line[first]) ~ /^\{[[:space:]]*$/) {
+        start = first; depth = 0
+        for (i = start; i <= NR; i++) {
+          s = code(line[i])
+          if (i > start && depth == 1) {
+            if (s ~ /^email([[:space:]]|$)/) has_email = 1
+            if (s ~ /^servers([[:space:]{]|$)/) has_servers = 1
+          }
+          if (s ~ /^protocols([[:space:]]|$)/) has_protocols = 1
+          depth += gsub(/\{/, "{", s) - gsub(/\}/, "}", s)
+          if (depth == 0) { end = i; break }
+        }
+        if (!end) { start = 0 }
+      }
+      if (has_servers && !has_protocols) exitcode = 3
+      if (start) {
+        for (i = 1; i < end; i++) print line[i]
+        block()
+        for (i = end; i <= NR; i++) print line[i]
+      } else {
+        for (i = 1; i < first; i++) print line[i]
+        print "{"; block(); print "}"
+        if (first) { print ""; for (i = first; i <= NR; i++) print line[i] }
+      }
+      exit exitcode
+    }
+  ' "$file" > "$out" || rc=$?
+  if [[ $rc != 0 && $rc != 3 ]]; then rm -f -- "$out"; return 1; fi
+  if cmp -s -- "$out" "$file"; then
+    rm -f -- "$out"
+  else
+    # Keep the mode and the owner/group: a root:caddy 0640 file must stay
+    # readable by the caddy user after the swap.
+    chmod --reference="$file" -- "$out" && chown --reference="$file" -- "$out" &&
+      mv -f -- "$out" "$file" || { rm -f -- "$out"; return 1; }
+    if command -v restorecon >/dev/null 2>&1; then restorecon -- "$file" >/dev/null 2>&1 || true; fi
+  fi
+  return "$rc"
+}

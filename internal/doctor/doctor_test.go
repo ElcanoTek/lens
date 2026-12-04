@@ -569,3 +569,31 @@ func contains(list []string, v string) bool {
 func mapEnv(m map[string]string) func(string) string {
 	return func(k string) string { return m[k] }
 }
+
+// TestCaddyHTTP3Warning — bootstrap opens only TCP 443, so a Caddyfile whose
+// global block does not limit protocols to h1 h2 is a warning whose remedy
+// runs bootstrap's helper and reloads Caddy.
+func TestCaddyHTTP3Warning(t *testing.T) {
+	stock := "http:// {\n\tfile_server\n}\n"
+	for _, tc := range []struct{ name, caddyfile, status string }{
+		{"no global block", stock, StatusWarn},
+		{"email only", "{\n\temail ops@example.org\n}\n\n" + stock, StatusWarn},
+		{"h1 h2", "# note\n{\n\temail ops@example.org # contact\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n" + stock, StatusOK},
+		{"h3 kept", "{\n\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n\n" + stock, StatusWarn},
+		{"protocols outside the global block", "{\n\temail ops@example.org\n}\n\nsite {\n\tprotocols h1 h2\n}\n", StatusWarn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), tc.caddyfile, 0o644)
+			f := &fakeHost{look: map[string]bool{"caddy": true}}
+			f.run = func(RunOptions, []string) (int, string) { return 0, "" }
+			c := byName(Diagnose(context.Background(), Options{App: root, Src: "/opt/lens-src", User: "lens"}, f.host(root)))["caddy-http3"]
+			if c.Status != tc.status {
+				t.Fatalf("%+v", c)
+			}
+			if tc.status == StatusWarn && !strings.Contains(c.Detail, ". /opt/lens-src/scripts/lib/caddy-site.sh && lens_caddy_ensure_global /etc/caddy/Caddyfile") {
+				t.Fatalf("remedy = %q", c.Detail)
+			}
+		})
+	}
+}
