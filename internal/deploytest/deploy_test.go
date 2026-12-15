@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -116,8 +118,38 @@ func TestBootstrapBuildsOutsideTheServiceTree(t *testing.T) {
 		strings.Contains(src, `"$APP_DIR/deploy/`) {
 		t.Error("bootstrap.sh builds in, or copies root's binary from, the service-owned tree")
 	}
-	if build, chown := strings.Index(src, `lens_build "$PRIV_DIR/tree"`), strings.Index(src, `chown -R "$APP_USER:$APP_USER" "$APP_DIR"`+"\n# bin/"); build < 0 || chown < build {
-		t.Error("bootstrap.sh hands $APP_DIR to the service user before building root's binary")
+}
+
+// $APP_DIR is root's. Handing it (or anything root later runs, writes or
+// chowns by name in it) to the service user lets a compromised service plant
+// a link root follows: .env to /etc/shadow, bin/ to its own binary.
+func TestDeployNeverHandsTheAppDirToTheServiceUser(t *testing.T) {
+	for _, script := range []string{"scripts/bootstrap.sh", "scripts/update.sh", "scripts/lib/deploy.sh"} {
+		for i, line := range strings.Split(read(t, script), "\n") {
+			code := strings.TrimSpace(line)
+			if strings.HasPrefix(code, "#") {
+				continue
+			}
+			if strings.Contains(code, "chown") && strings.Contains(code, "APP_USER") {
+				t.Errorf("%s:%d chowns to the service user: %s", script, i+1, code)
+			}
+		}
+	}
+	boot, update := read(t, "scripts/bootstrap.sh"), read(t, "scripts/update.sh")
+	secure := `lens_secure_app_dir "$APP_DIR" "$APP_USER" root:root`
+	if i := strings.Index(boot, secure); i < 0 || i > strings.Index(boot, `lens_build "$PRIV_DIR/tree"`) {
+		t.Error("bootstrap.sh must make $APP_DIR root's before it builds")
+	}
+	if strings.Count(boot, secure) != 2 {
+		t.Error("bootstrap.sh must restate $APP_DIR's owner after syncing the release into it")
+	}
+	// update.sh: first thing after the lock, before root runs bin/lens or git.
+	lock, sec := strings.Index(update, `lens_lock "$@"`), strings.Index(update, `lens_secure_app_dir "$APP_DIR" "$APP_USER" "$BIN_OWNER"`)
+	if lock < 0 || sec < lock || sec > strings.Index(update, `"$APP_DIR/bin/lens" --version`) || sec > strings.Index(update, "git rev-parse") {
+		t.Error("update.sh must make $APP_DIR root's right after taking the lock")
+	}
+	if !strings.Contains(update, `lens_require_owned_tree "$SRC_DIR"`) || !strings.Contains(boot, `lens_require_owned_tree "$INSTALL_SRC_DIR"`) {
+		t.Error("the deploy scripts must refuse a source checkout root does not own")
 	}
 }
 
@@ -662,5 +694,174 @@ func TestRootInstallsNoFileFromServiceOwnedTrees(t *testing.T) {
 				t.Errorf("%s:%d installs from a service-owned tree: %s", script, i+1, code)
 			}
 		}
+	}
+}
+
+// gitRepo makes a one-commit repository at dir.
+func gitRepo(t *testing.T, dir string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-q", dir},
+		{"-C", dir, "add", "-A"},
+		{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "c"},
+	} {
+		if r := runCmd(t, append([]string{"git"}, args...)); r.code != 0 {
+			t.Fatalf("git %v: %s", args, r.stderr)
+		}
+	}
+}
+
+// Root runs git in the source checkout. Its hooks and core.fsmonitor are
+// programs the checkout names, so neither may run: not through lens_git, nor
+// through scripts/version.sh's own git calls.
+func TestDeployGitNeverRunsTheCheckoutsHooksOrFsmonitor(t *testing.T) {
+	requireTools(t, "git")
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	write(t, filepath.Join(src, "scripts/version.sh"), read(t, "scripts/version.sh"), 0o755)
+	gitRepo(t, src)
+	marker := filepath.Join(dir, "ran")
+	for _, hook := range []string{"post-checkout", "reference-transaction", "pre-auto-gc"} {
+		stub(t, filepath.Join(src, ".git/hooks"), hook, "echo "+hook+" >> "+marker)
+	}
+	stub(t, dir, "fsmonitor", "echo fsmonitor >> "+marker)
+	if r := runCmd(t, []string{"git", "-C", src, "config", "core.fsmonitor", filepath.Join(dir, "fsmonitor")}); r.code != 0 {
+		t.Fatal(r.stderr)
+	}
+	r := bash(t, `source "$1"; lens_git "$2" status --porcelain >/dev/null
+lens_git "$2" checkout -q --detach HEAD
+lens_git "$2" tag v1
+(cd "$2" && bash scripts/version.sh describe >/dev/null)`, []string{lib(t), src})
+	if r.code != 0 {
+		t.Fatalf("git failed: %s", r.stderr)
+	}
+	if exists(marker) {
+		t.Fatalf("root ran the checkout's code: %s", readFile(t, marker))
+	}
+}
+
+func TestRequireOwnedTreeRefusesFilesOthersCanWrite(t *testing.T) {
+	requireTools(t, "find")
+	src := filepath.Join(t.TempDir(), "src")
+	write(t, filepath.Join(src, "Makefile"), "build:\n", 0o644)
+	write(t, filepath.Join(src, "scripts/x.sh"), "true\n", 0o755)
+	if err := os.Symlink("Makefile", filepath.Join(src, "link")); err != nil {
+		t.Fatal(err)
+	}
+	check := `source "$1"; lens_require_owned_tree "$2"`
+	if r := bash(t, check, []string{lib(t), src}); r.code != 0 {
+		t.Fatalf("a tree the runner owns was refused: %s", r.stderr)
+	}
+	for _, rel := range []string{"scripts/x.sh", "scripts"} {
+		path := filepath.Join(src, rel)
+		fi, _ := os.Stat(path)
+		if err := os.Chmod(path, fi.Mode().Perm()|0o002); err != nil {
+			t.Fatal(err)
+		}
+		r := bash(t, check, []string{lib(t), src})
+		if r.code == 0 || !strings.Contains(r.stderr, path) {
+			t.Fatalf("world-writable %s accepted: %d %s", rel, r.code, r.stderr)
+		}
+		if err := os.Chmod(path, fi.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// lens_build checks its tree before make runs the Makefile.
+	bin := t.TempDir()
+	stub(t, bin, "make", "echo MAKE RAN >&2")
+	if err := os.Chmod(filepath.Join(src, "Makefile"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	r := bash(t, `source "$1"; lens_build "$2"`, []string{lib(t), src},
+		extend("PATH="+bin+":"+os.Getenv("PATH"), "LENS_BUILD_CACHE="+filepath.Join(t.TempDir(), "c")))
+	if r.code == 0 || strings.Contains(r.stderr, "MAKE RAN") {
+		t.Fatalf("lens_build ran make in a tree others can write: %d %s", r.code, r.stderr)
+	}
+	if r := bash(t, check, []string{lib(t), filepath.Join(src, "link")}); r.code == 0 {
+		t.Fatal("a symlink was accepted as the tree")
+	}
+}
+
+// chownLogger is a chown stub that logs its arguments and runs the real one.
+func chownLogger(t *testing.T, bin, log string) {
+	t.Helper()
+	chown, err := exec.LookPath("chown")
+	if err != nil {
+		t.Skip("needs chown")
+	}
+	stub(t, bin, "chown", `echo "$*" >> "`+log+`"; exec "`+chown+`" "$@"`)
+}
+
+func secureAppDir(t *testing.T, app string, kv ...string) result {
+	t.Helper()
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bash(t, `source "$1"; lens_secure_app_dir "$2" "$3" "$3"`, []string{lib(t), app, u.Username}, extend(kv...))
+}
+
+func TestSecureAppDirMakesTheTreeRootsAndKeepsTheServiceDirs(t *testing.T) {
+	requireTools(t, "stat", "install")
+	dir := t.TempDir()
+	app := filepath.Join(dir, "lens")
+	write(t, filepath.Join(app, ".env"), "K=v\n", 0o600)
+	write(t, filepath.Join(app, "managed-files/outputs/_jobs.json"), "{}", 0o600)
+	write(t, filepath.Join(app, ".local/share/containers/x"), "layer", 0o600)
+	if err := os.Chmod(app, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	bin, log := filepath.Join(dir, "bin"), filepath.Join(dir, "chown.log")
+	chownLogger(t, bin, log)
+	if r := secureAppDir(t, app, "PATH="+bin+":"+os.Getenv("PATH")); r.code != 0 {
+		t.Fatalf("lens_secure_app_dir: %s", r.stderr)
+	}
+	modes := map[string]os.FileMode{"": 0o755, ".env": 0o640, "managed-files": 0o755, ".local": 0o755, ".config": 0o700, ".cache": 0o700}
+	for rel, want := range modes {
+		fi, err := os.Lstat(filepath.Join(app, rel))
+		if err != nil || fi.Mode().Perm() != want {
+			t.Errorf("%q: %v %v, want mode %v", rel, fi, err, want)
+		}
+	}
+	if readFile(t, filepath.Join(app, "managed-files/outputs/_jobs.json")) != "{}" {
+		t.Fatal("service state touched")
+	}
+	// Only APP itself and .env, never a recursive chown into the service's trees.
+	calls := strings.Split(strings.TrimSpace(readFile(t, log)), "\n")
+	if len(calls) != 2 || strings.Contains(readFile(t, log), "-R") ||
+		!strings.HasSuffix(calls[0], " "+app) || !strings.HasSuffix(calls[1], " -- "+app+"/.env") {
+		t.Fatalf("chown calls:\n%s", readFile(t, log))
+	}
+}
+
+// Planted in place of .env or a service directory before root takes $APP_DIR
+// back: refused, and nothing it points at is chowned or chmodded.
+func TestSecureAppDirRefusesPlantedLinks(t *testing.T) {
+	requireTools(t, "stat", "install")
+	cases := map[string]func(t *testing.T, app, victim string){
+		".env symlink":   func(t *testing.T, app, victim string) { must(t, os.Symlink(victim, filepath.Join(app, ".env"))) },
+		".env hard link": func(t *testing.T, app, victim string) { must(t, os.Link(victim, filepath.Join(app, ".env"))) },
+		"managed-files symlink": func(t *testing.T, app, victim string) {
+			must(t, os.Symlink(filepath.Dir(victim), filepath.Join(app, "managed-files")))
+		},
+		".cache file": func(t *testing.T, app, _ string) { write(t, filepath.Join(app, ".cache"), "", 0o600) },
+	}
+	for name, plant := range cases {
+		dir := t.TempDir()
+		app, victim := filepath.Join(dir, "lens"), filepath.Join(dir, "victim", "shadow")
+		write(t, victim, "secret", 0o604)
+		must(t, os.MkdirAll(app, 0o755))
+		plant(t, app, victim)
+		r := secureAppDir(t, app)
+		if fi, _ := os.Stat(victim); r.code == 0 || fi.Mode().Perm() != 0o604 || !strings.Contains(r.stderr, "refusing") {
+			t.Errorf("%s: code %d, victim mode %v, stderr %q", name, r.code, fi.Mode().Perm(), r.stderr)
+		}
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

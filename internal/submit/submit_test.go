@@ -23,7 +23,7 @@ func testRunner(t *testing.T) (*Runner, *bytes.Buffer, *bytes.Buffer) {
 	r := &Runner{
 		Geteuid:    func() int { return 1000 },
 		LookupUser: func(string) (int, int, error) { return 990, 990, nil },
-		Chown:      func(string, int, int) error { t.Fatal("unexpected chown"); return nil },
+		Fchown:     func(*os.File, int, int) error { t.Fatal("unexpected chown"); return nil },
 		Executable: func() (string, error) { return "/opt/lens/bin/lens", nil },
 		Exec:       func([]string, []string) error { t.Fatal("unexpected exec"); return nil },
 		AsServiceUser: func([]string) (bool, int) {
@@ -176,11 +176,11 @@ func TestOperatorAsRootSpoolsAndHandsOffToTheServiceUser(t *testing.T) {
 
 	r.Geteuid = func() int { return 0 }
 	var chowned []string
-	r.Chown = func(path string, uid, gid int) error {
+	r.Fchown = func(f *os.File, uid, gid int) error {
 		if uid != 990 || gid != 990 {
-			t.Fatalf("chown %s to %d:%d", path, uid, gid)
+			t.Fatalf("chown %s to %d:%d", f.Name(), uid, gid)
 		}
-		chowned = append(chowned, filepath.Base(path))
+		chowned = append(chowned, filepath.Base(f.Name()))
 		return nil
 	}
 	var handed []string
@@ -206,7 +206,8 @@ func TestOperatorAsRootSpoolsAndHandsOffToTheServiceUser(t *testing.T) {
 		}
 	}
 	slices.Sort(chowned)
-	if !reflect.DeepEqual(chowned, []string{"categories.json", "my sites.csv", entries[0].Name()}) {
+	// "." is the entry itself, owned through the descriptor root holds on it.
+	if !reflect.DeepEqual(chowned, []string{".", "categories.json", "my sites.csv"}) {
 		t.Fatalf("chowned %v", chowned)
 	}
 	want := []string{"submit", "--entry", entry, "--input", "my sites.csv", "--name", "deal sites",
@@ -221,6 +222,106 @@ func TestOperatorAsRootSpoolsAndHandsOffToTheServiceUser(t *testing.T) {
 	opts, rest, err := parseFlags(handed[1:], &bytes.Buffer{}, true)
 	if err != nil || len(rest) != 0 || opts.name != "deal sites" || !opts.ctv || opts.entry != entry || opts.timeout != 30 {
 		t.Fatalf("opts %+v %v %v", opts, rest, err)
+	}
+}
+
+// rootSubmit is a root `lens submit` of a small file against r's Lens home,
+// with the hand-off to the service user stubbed out.
+func rootSubmit(t *testing.T, r *Runner) int {
+	t.Helper()
+	r.Geteuid = func() int { return 0 }
+	r.Fchown = func(*os.File, int, int) error { return nil }
+	r.AsServiceUser = func([]string) (bool, int) { return true, 0 }
+	file := filepath.Join(t.TempDir(), "sites.csv")
+	if err := os.WriteFile(file, []byte("Domain\na.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return r.Main([]string{file})
+}
+
+// The spool belongs to the service user. A compromised service can replace
+// it (or managed-files) with a link; root must refuse it, not create, write
+// and chown files wherever it points.
+func TestOperatorRefusesASymlinkedSpool(t *testing.T) {
+	for _, link := range []string{"managed-files/spool", "managed-files"} {
+		r, _, errOut := testRunner(t)
+		victim := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(victim, "spool"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(victim, "spool")
+		if link == "managed-files" {
+			target = victim
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(r.AppDir, link)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(r.AppDir, link)); err != nil {
+			t.Fatal(err)
+		}
+		code := rootSubmit(t, r)
+		entries, _ := os.ReadDir(filepath.Join(victim, "spool"))
+		if code != 1 || len(entries) != 0 || !strings.Contains(errOut.String(), "refusing") {
+			t.Fatalf("%s: code %d, victim holds %v, stderr %q", link, code, entries, errOut)
+		}
+	}
+}
+
+// Between creating the entry and opening it, the service user can rename it
+// away and put a link (to a directory outside the spool) or its own
+// directory (holding a link named like the input) in its place. Root must
+// write nothing through either.
+func TestOperatorRefusesASwappedSpoolEntry(t *testing.T) {
+	swaps := map[string]func(t *testing.T, entry, victim string){
+		"link out of the spool": func(t *testing.T, entry, victim string) {
+			if err := os.Symlink(victim, entry); err != nil {
+				t.Fatal(err)
+			}
+		},
+		// Not 0700, so not what this command made.
+		"directory holding a link": func(t *testing.T, entry, victim string) {
+			if err := os.Mkdir(entry, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(victim, "passwd"), filepath.Join(entry, "sites.csv")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		// Indistinguishable from the real entry here (in production its
+		// owner gives it away): O_EXCL still refuses to write through.
+		"0700 directory holding a link": func(t *testing.T, entry, victim string) {
+			if err := os.Mkdir(entry, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(victim, "passwd"), filepath.Join(entry, "sites.csv")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, swap := range swaps {
+		r, _, _ := testRunner(t)
+		spool := filepath.Join(r.AppDir, "managed-files", "spool")
+		if err := os.MkdirAll(spool, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		victim := t.TempDir()
+		if err := os.WriteFile(filepath.Join(victim, "passwd"), []byte("root:x:0:0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testHookEntryMade = func(entry string) {
+			path := filepath.Join(spool, entry)
+			if err := os.Rename(path, path+".moved"); err != nil {
+				t.Fatal(err)
+			}
+			swap(t, path, victim)
+		}
+		code := rootSubmit(t, r)
+		testHookEntryMade = func(string) {}
+		raw, _ := os.ReadFile(filepath.Join(victim, "passwd"))
+		left, _ := os.ReadDir(victim)
+		if code != 1 || string(raw) != "root:x:0:0\n" || len(left) != 1 {
+			t.Fatalf("%s: code %d, victim passwd %q, victim dir %v", name, code, raw, left)
+		}
 	}
 }
 
@@ -239,7 +340,7 @@ func TestOperatorFailedHandOffRemovesTheEntry(t *testing.T) {
 	spool := filepath.Join(r.AppDir, "managed-files", "spool")
 	_ = os.MkdirAll(spool, 0o700)
 	r.Geteuid = func() int { return 0 }
-	r.Chown = func(string, int, int) error { return nil }
+	r.Fchown = func(*os.File, int, int) error { return nil }
 	r.AsServiceUser = func([]string) (bool, int) { return true, 127 }
 	file := filepath.Join(t.TempDir(), "sites.csv")
 	_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)

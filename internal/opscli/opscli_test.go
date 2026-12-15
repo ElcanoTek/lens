@@ -26,8 +26,7 @@ type harness struct {
 	*CLI
 	execs  []execCall
 	runs   [][]string
-	chowns []string
-	chmods []string
+	owns   []string
 	stdout bytes.Buffer
 	stderr bytes.Buffer
 }
@@ -51,12 +50,9 @@ func newHarness(t *testing.T, euid int, env map[string]string) *harness {
 			return nil
 		},
 		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
-		Chown: func(path string, uid, gid int) error {
-			h.chowns = append(h.chowns, strings.Join([]string{path, strconv.Itoa(uid), strconv.Itoa(gid)}, " "))
-			return nil
-		},
-		Chmod: func(path string, mode os.FileMode) error {
-			h.chmods = append(h.chmods, path+" "+mode.String())
+		// Records the call; a real fchown to root needs root.
+		Own: func(f *os.File, uid, gid int, mode os.FileMode) error {
+			h.owns = append(h.owns, strings.Join([]string{f.Name(), strconv.Itoa(uid), strconv.Itoa(gid), mode.String()}, " "))
 			return nil
 		},
 		Doctor: func(args []string) int { h.runs = append(h.runs, append([]string{"doctor"}, args...)); return 0 },
@@ -207,9 +203,9 @@ func TestEnvShowAsRootAndViaSudo(t *testing.T) {
 	}
 }
 
-// The editor may replace the inode (vim does), leaving a root-owned .env that
-// every job then fails to open; edit must hand it back to the service user.
-func TestEnvEditReturnsOwnershipToTheServiceUser(t *testing.T) {
+// The editor may replace the inode (vim does), leaving a root:root 0600 .env
+// that every job then fails to open; edit must make it root:lens 0640 again.
+func TestEnvEditGivesTheServiceGroupReadAccess(t *testing.T) {
 	app := t.TempDir()
 	env := filepath.Join(app, ".env")
 	if err := os.WriteFile(env, []byte("OPENROUTER_API_KEY=present\n"), 0o600); err != nil {
@@ -224,11 +220,8 @@ func TestEnvEditReturnsOwnershipToTheServiceUser(t *testing.T) {
 	if code := h.Main("env", []string{"edit"}); code != 0 {
 		t.Fatalf("exit %d: %s", code, h.stderr.String())
 	}
-	if len(h.chowns) != 1 || h.chowns[0] != env+" 987 986" {
-		t.Fatalf("chowns = %v", h.chowns)
-	}
-	if len(h.chmods) != 1 || h.chmods[0] != env+" -rw-------" {
-		t.Fatalf("chmods = %v", h.chmods)
+	if len(h.owns) != 1 || h.owns[0] != env+" 0 986 -rw-r-----" {
+		t.Fatalf("owns = %v", h.owns)
 	}
 	raw, _ := os.ReadFile(env)
 	if string(raw) != "OPENROUTER_API_KEY=edited\n" {
@@ -240,6 +233,110 @@ func TestEnvEditReturnsOwnershipToTheServiceUser(t *testing.T) {
 	h.Main("env", []string{"edit"})
 	if got := strings.Join(h.lastExec(t).argv, " "); got != sudoPrefix+" /opt/lens/bin/lens env edit" {
 		t.Fatalf("exec = %s", got)
+	}
+}
+
+// envEditBox is an app dir holding a victim file root must never touch and
+// an EDITOR stub that would append to whatever it is handed.
+func envEditBox(t *testing.T) (app, victim, editor string) {
+	t.Helper()
+	app = t.TempDir()
+	victim = filepath.Join(t.TempDir(), "shadow")
+	if err := os.WriteFile(victim, []byte("root:x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	editor = filepath.Join(t.TempDir(), "ed")
+	if err := os.WriteFile(editor, []byte("#!/bin/sh\necho EDITED >> \"$1\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return app, victim, editor
+}
+
+func (h *harness) assertVictimUntouched(t *testing.T, code int, victim string) {
+	t.Helper()
+	fi, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(victim)
+	if code != 1 || fi.Mode().Perm() != 0o644 || string(raw) != "root:x\n" || len(h.owns) != 0 || len(h.runs) != 0 {
+		t.Fatalf("code %d, victim %v %q, owns %v, editor runs %v, stderr %q",
+			code, fi.Mode().Perm(), raw, h.owns, h.runs, h.stderr.String())
+	}
+}
+
+// A .env the service account replaced with a link: root's editor would
+// write through it and the chown would hand the target to the service.
+func TestEnvEditRefusesASymlinkedEnvFile(t *testing.T) {
+	app, victim, editor := envEditBox(t)
+	if err := os.Symlink(victim, filepath.Join(app, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
+	h.assertVictimUntouched(t, h.Main("env", []string{"edit"}), victim)
+	if !strings.Contains(h.stderr.String(), "symlink") {
+		t.Fatalf("stderr = %q", h.stderr.String())
+	}
+}
+
+// A second name for the same inode: chowning .env would chown the target.
+func TestEnvEditRefusesAHardLinkedEnvFile(t *testing.T) {
+	app, _, editor := envEditBox(t)
+	env := filepath.Join(app, ".env")
+	if err := os.WriteFile(env, []byte("K=v\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(env, filepath.Join(t.TempDir(), "other")); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
+	if code := h.Main("env", []string{"edit"}); code != 1 || len(h.owns) != 0 || len(h.runs) != 0 ||
+		!strings.Contains(h.stderr.String(), "hard links") {
+		t.Fatalf("code %d owns %v runs %v stderr %q", code, h.owns, h.runs, h.stderr.String())
+	}
+}
+
+// While the service account can write the directory it could swap .env for
+// a link at any moment of the edit, so root does not start one.
+func TestEnvEditRefusesADirectoryTheServiceUserCanWrite(t *testing.T) {
+	app, _, editor := envEditBox(t)
+	if err := os.WriteFile(filepath.Join(app, ".env"), []byte("K=v\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
+	// The test's own account plays the service user, so it owns the app dir.
+	h.LookupUser = func(string) (int, int, error) { return os.Getuid(), os.Getgid(), nil }
+	if code := h.Main("env", []string{"edit"}); code != 1 || len(h.owns) != 0 || len(h.runs) != 0 ||
+		!strings.Contains(h.stderr.String(), "can write "+app) {
+		t.Fatalf("code %d owns %v runs %v stderr %q", code, h.owns, h.runs, h.stderr.String())
+	}
+	// World-writable is no better, whoever owns it.
+	h = newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
+	if err := os.Chmod(app, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.Main("env", []string{"edit"}); code != 1 || len(h.runs) != 0 {
+		t.Fatalf("world-writable dir: code %d runs %v", code, h.runs)
+	}
+}
+
+// bootstrap.sh runs `lens env set` as root: reading through a planted link
+// would copy the target (say /etc/shadow) into a .env the service reads.
+func TestEnvSetNeverReadsThroughASymlink(t *testing.T) {
+	app, victim, _ := envEditBox(t)
+	env := filepath.Join(app, ".env")
+	if err := os.Symlink(victim, env); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0, map[string]string{"NEW_KEY": "v"})
+	if code := h.Main("env", []string{"set", env, "NEW_KEY"}); code != 1 {
+		t.Fatalf("code %d", code)
+	}
+	if fi, err := os.Lstat(env); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf(".env replaced: %v %v", fi, err)
+	}
+	if raw, _ := os.ReadFile(victim); string(raw) != "root:x\n" {
+		t.Fatalf("victim = %q", raw)
 	}
 }
 

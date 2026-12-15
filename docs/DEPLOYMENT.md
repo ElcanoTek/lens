@@ -144,13 +144,16 @@ Seven steps, in order:
    when `sshd -T` shows public-key login off.
    `LENS_KEEP_SSH_PASSWORDS=1` skips it.
 2. **User, directory and source** — creates the `lens` *system* user with home
-   `/opt/lens` and shell `/usr/sbin/nologin`. Then the rootless-podman
+   `/opt/lens` and shell `/usr/sbin/nologin`, and makes `/opt/lens` root's
+   (see [Ownership](#ownership-what-root-owns-and-what-the-service-owns)).
+   Then the rootless-podman
    prerequisites: subuid/subgid ranges `200000-265535` (system users get none
    by default, and without them image unpacking fails), `loginctl
    enable-linger lens` so `/run/user/<uid>` survives without a login session,
    `podman system migrate` to clear any stale pause process, and a pre-pull of
    the Chrome image so the first deep crawl doesn't stall on a large
-   download. Finally it seeds `/opt/lens-src` (keeping `.git`) and rsyncs it to
+   download. Finally it seeds `/opt/lens-src` (keeping `.git`, owned by root
+   whoever cloned the checkout bootstrap ran from) and rsyncs it to
    `/opt/lens` with `--delete`, preserving `.git`, `.env*`, `config.json`,
    `managed-files`, the legacy `data` directory during migration, a
    Python-era `.venv`, CLI run files, and podman's `.local`/`.config`/`.cache`.
@@ -167,14 +170,14 @@ Seven steps, in order:
    `bin/` is owned by root: root runs this binary for every operator command,
    so the service account must not be able to rewrite it.
 4. **Configuration and state** — writes `.env` with `lens env set` (values
-   travel through the environment, never argv), owned `lens:lens`, mode
-   `0600`, then creates `/var/lib/lens` and atomically migrates the legacy
+   travel through the environment, never argv), owned `root:lens`, mode
+   `0640`, then creates `/var/lib/lens` and atomically migrates the legacy
    `/opt/lens/data/access.db` when present (`lens migrate-access-db`). A
    custom `LENS_ACCESS_DB` is never moved or rewritten.
 5. **Unit and CLI** — installs `lens.service` and installs `/usr/local/bin/lens`
    as a root-owned copy of the binary (replacing the copied bash script a
-   Python release installed there). It is a copy, not a link into `/opt/lens`,
-   because that tree belongs to the service user and root runs the CLI.
+   Python release installed there). It is a copy, not a link into `/opt/lens`:
+   root runs the CLI, and on older releases the service user owned that tree.
 6. **Start** — enables and starts the service, polls
    `http://127.0.0.1:8808/health` for up to 15 s and, if Lens never becomes
    ready, stops it and fails the installation. Once it is ready, a Python-era
@@ -202,17 +205,17 @@ again to fill missing configuration; use `lens env edit` to change existing valu
 ## Layout and identity
 
 ```
-/opt/lens-src/          git checkout — the only place `lens update` fetches into
-/opt/lens/              runtime install and Lens home (owned by lens:lens)
-  ├── bin/lens          the release: one static binary (owned by root)
+/opt/lens-src/          git checkout, root's; the only place `lens update` fetches into
+/opt/lens/              runtime install and Lens home (root:root 0755)
+  ├── bin/lens          the release: one static binary (root's)
   ├── .deployed-revision   commit the running release was built from
-  ├── .env              secrets, 0600 lens:lens
-  ├── managed-files/
+  ├── .env              secrets, root:lens 0640
+  ├── managed-files/    the service's (lens:lens)
   │   ├── inputs/       uploaded CSV/XLSX lists
   │   ├── outputs/      per-job output.csv, progress.json, .log, plus _jobs.json
   │   └── spool/        lens submit hand-off (0700)
-  ├── .local/ .config/ .cache/   rootless podman storage (holds the pulled images)
-  └── (release tree, rsynced from /opt/lens-src; the binary needs none of it)
+  ├── .local/ .config/ .cache/   the service's: rootless podman storage (holds the pulled images)
+  └── (release tree, root's, rsynced from /opt/lens-src; the binary needs none of it)
 /var/lib/lens/          persistent application state (owned by lens:lens, 0750)
   ├── access.db         central allowlist, hashed sessions and revocation state, 0600
   └── api_tokens.db     API token hashes and the download-link key (once minted)
@@ -497,7 +500,8 @@ long to wait for the service, default 30). It prints the job id once the
 service has queued it.
 
 The hand-off goes through `/opt/lens/managed-files/spool/` (mode 0700, owned by
-the service user): the CLI copies the file in as root, then validation and the
+the service user): the CLI copies the file in as root, through descriptors that
+never follow a link the service planted, then validation and the
 request run as the service user. The service checks the spool every two
 seconds and applies the same file checks as an upload. If the service is down,
 the request waits in the spool and is queued when it starts. Jobs run one at a
@@ -519,10 +523,45 @@ hashes are stored, in `/var/lib/lens/api_tokens.db` (`LENS_API_TOKEN_DB`).
 Set `LENS_PUBLIC_URL` so download links name the public host. The contract
 is in [API.md](API.md).
 
+### Ownership: what root owns and what the service owns
+
+Root reads, writes, chowns and runs files under `/opt/lens` by name (`.env`,
+`bin/lens`, `.deployed-revision`, the release tree), and the operator commands
+`lens env edit` and `lens submit` run as root. In a directory the service
+account can write, a compromised service could swap any of those names for a
+link to a host file (`.env` → `/etc/shadow`) that root would then write or
+chown to `lens`. Linux's `fs.protected_symlinks` does not stop that, because the
+directory is not sticky. So:
+
+- `/opt/lens` itself, `bin/`, the release tree and `/opt/lens-src` are root's
+  (`0755`, nothing writable by anyone else). `lens update` refuses a source
+  checkout that is not (`lens_require_owned_tree`); fix one with
+  `chown -R root:root /opt/lens-src && chmod -R go-w /opt/lens-src`, after
+  checking nothing in it was changed.
+- The service keeps only what it writes: `managed-files/` and rootless
+  Podman's `.local/`, `.config/` and `.cache/` (its `$HOME` is `/opt/lens`).
+  Root never chowns into them recursively.
+- `.env` is `root:lens 0640`: root writes it, the service group reads it.
+- Every root `git` runs with `core.hooksPath=/dev/null` and
+  `core.fsmonitor=false`, so the checkout's hooks never run as root.
+
+Bootstrap and every update apply this first (`lens_secure_app_dir` in
+`scripts/lib/deploy.sh`), so the first update of a box installed by an older
+release converts it in place; `managed-files` keeps its path and contents. The
+update refuses to continue, with the live install untouched, when `.env`, or
+one of the service's directories, is a symlink or (for `.env`) has extra hard
+links. `lens env edit` refuses a `.env` that is a link or sits in a directory
+the service account can write. `lens submit` works in the spool through
+descriptors (`os.Root`, `O_EXCL`, fchown) and refuses a spool or spool entry
+replaced by a link. `lens doctor` reports `app-dir` when the service account
+can write `/opt/lens`.
+
 ## Updating and rolling back
 
 `lens update` runs `scripts/update.sh`, which is deliberately staged so a bad
-build cannot take down a working install:
+build cannot take down a working install. Before anything else it makes
+`/opt/lens` root's and checks the source checkout is
+([Ownership](#ownership-what-root-owns-and-what-the-service-owns)).
 
 1. **Fetch.** By default (signed-release mode), resolves the latest published
    `vYYYY.MM.DD.N` release tag (or `--tag vYYYY.MM.DD.N`), fetches tags with
@@ -719,13 +758,16 @@ root, it also warns when `sshd -T` reports `passwordauthentication yes` or
 `env-permissions` only checks that `.env` is mode 0600 or 0640. `env-readable` checks that the service user can open it. A root-owned
 0600 file passes the mode check, the dashboard still starts (systemd reads
 EnvironmentFile as root), and every job crashes because the analyzer loads
-`.env` as `lens`. `lens env edit` puts ownership back afterwards. `--public-url` also checks HTTPS and certificate validation.
+`.env` as `lens`. `lens env edit` makes it `root:lens 0640` again afterwards.
+`app-dir` fails when the service user can write `/opt/lens` itself (`lens update`
+fixes it). `--public-url` also checks HTTPS and certificate validation.
 Missing optional containers are warnings; `--strict` makes warnings fail the check.
 The Podman probe runs from the service user's application directory, so root
 operators can invoke doctor from `/root` without causing a permissions false alarm.
 Git checks and deployment use a command-scoped `safe.directory` for the configured
-checkout; they work with legacy service-owned checkouts even when a systemd
-deployment has no `HOME`, without changing global Git configuration.
+checkout, so they work even when a systemd deployment has no `HOME`, without
+changing global Git configuration; `lens update` still refuses a checkout root
+does not own.
 It reports installed optional tool versions, not remote patch availability; use
 `lens host check` for DNF updates. DNF's “updates available” exit 100 is normalized
 to success, while repository failures remain errors.

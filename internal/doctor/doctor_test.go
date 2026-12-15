@@ -320,7 +320,7 @@ func TestFlagsEnvTheServiceUserCannotRead(t *testing.T) {
 	writeFile(t, env, "OPENROUTER_API_KEY=x\n", 0o600)
 	f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
 	checks := byName(Diagnose(context.Background(), Options{App: dir, Src: dir, User: "lens"}, f.host(dir)))
-	if c := checks["env-readable"]; c.Status != StatusFail || !strings.Contains(c.Detail, "chown lens:lens "+env) {
+	if c := checks["env-readable"]; c.Status != StatusFail || !strings.Contains(c.Detail, "chown root:lens "+env) {
 		t.Fatalf("env-readable = %+v", c)
 	}
 	if checks["env-permissions"].Status != StatusOK {
@@ -595,5 +595,39 @@ func TestCaddyHTTP3Warning(t *testing.T) {
 				t.Fatalf("remedy = %q", c.Detail)
 			}
 		})
+	}
+}
+
+// The service account may write managed-files, never the Lens home itself:
+// there it could swap .env or bin/ for a link root follows.
+func TestAppDirMustNotBeWritableByTheServiceUser(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	diag := func(acct *Account) Check {
+		f := &fakeHost{acct: acct}
+		return byName(Diagnose(context.Background(), Options{App: dir, Src: dir, User: "lens"}, f.host(dir)))["app-dir"]
+	}
+	other := &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}
+	if c := diag(other); c.Status != StatusOK {
+		t.Fatalf("root-style 0755 home: %+v", c)
+	}
+	// The service account owns it, as releases before this one left it.
+	if c := diag(selfAccount()); c.Status != StatusFail || !strings.Contains(c.Detail, "run lens update") {
+		t.Fatalf("service-owned home: %+v", c)
+	}
+	// Group-writable for the service's group, or world-writable.
+	if err := os.Chmod(dir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if c := diag(&Account{UID: os.Getuid() + 1, GID: os.Getgid()}); c.Status != StatusFail {
+		t.Fatalf("group-writable home: %+v", c)
+	}
+	if err := os.Chmod(dir, 0o757); err != nil {
+		t.Fatal(err)
+	}
+	if c := diag(other); c.Status != StatusFail {
+		t.Fatalf("world-writable home: %+v", c)
 	}
 }

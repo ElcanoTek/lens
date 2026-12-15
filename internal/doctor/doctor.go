@@ -76,6 +76,7 @@ func Diagnose(ctx context.Context, opts Options, h Host) []Check {
 	d.binary()
 	d.assets()
 	d.pythonLeftovers()
+	d.appDir()
 	env := d.configuration()
 	d.authDatabases(env)
 	d.service()
@@ -278,6 +279,27 @@ func ServiceUserCanRead(fi FileInfo, acct Account) bool {
 	return fi.Mode&0o004 != 0
 }
 
+// appDir checks that the service account cannot write the Lens home itself
+// (it keeps managed-files and its Podman directories). Root reads, writes and
+// chowns files there by name (.env, bin/, .deployed-revision); in a directory
+// the service could write, it could swap any of them for a link root follows.
+func (d *diagnosis) appDir() {
+	acct, err := d.h.LookupUser(d.opts.User)
+	if err != nil {
+		return
+	}
+	fi, err := d.h.Stat(d.opts.App)
+	if err != nil {
+		return // disk reports a missing application directory
+	}
+	perm := fi.Mode.Perm()
+	writable := fi.UID == acct.UID || perm&0o002 != 0 ||
+		(perm&0o020 != 0 && (fi.GID == acct.GID || containsInt(acct.Groups, fi.GID)))
+	d.add("app-dir", !writable, d.opts.User+" cannot write "+d.opts.App,
+		fmt.Sprintf("%[1]s can write %[2]s and could plant links root follows; run lens update, which makes it root:root 0755 "+
+			"and leaves %[1]s only managed-files and its Podman directories", d.opts.User, d.opts.App), false)
+}
+
 func (d *diagnosis) configuration() *envReport {
 	envFile := d.app(".env")
 	fi, err := d.h.Stat(envFile)
@@ -286,14 +308,14 @@ func (d *diagnosis) configuration() *envReport {
 		return nil
 	}
 	perm := fi.Mode.Perm()
-	d.add("env-permissions", perm == 0o600 || perm == 0o640, "private", "chmod 600 "+envFile, false)
+	d.add("env-permissions", perm == 0o600 || perm == 0o640, "private", "chmod 640 "+envFile, false)
 	// Mode 0600 owned by root still looks "private" and still crashes every
 	// job: the web process gets the variables from EnvironmentFile, and the
 	// analyzer opens the file as the service user.
 	acct, aerr := d.h.LookupUser(d.opts.User)
 	d.add("env-readable", aerr == nil && ServiceUserCanRead(fi, acct),
 		d.opts.User+" can read .env",
-		fmt.Sprintf("chown %[1]s:%[1]s %[2]s && chmod 600 %[2]s. "+
+		fmt.Sprintf("chown root:%[1]s %[2]s && chmod 640 %[2]s. "+
 			"Jobs run as the service user and load .env themselves. "+
 			"A root-owned 0600 file passes the mode check and crashes every run.", d.opts.User, envFile), false)
 	env, err := inspectEnv(envFile)

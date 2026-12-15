@@ -386,3 +386,73 @@ func TestUpdateScriptNeverPrunesVolumes(t *testing.T) {
 		t.Fatal("update.sh prunes every unused volume; remove only Firecrawl's own")
 	}
 }
+
+// Releases before this one gave the service user all of /opt/lens. The first
+// update after them takes it back for root: $APP_DIR 0755, the release files
+// root's, .env readable by the service group only, the service's own
+// directories left to it, and no chown that hands anything to the service.
+func TestUpdateMakesTheAppDirRootsAndNeverChownsToTheServiceUser(t *testing.T) {
+	b := newUpdateBox(t)
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(b.app, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(b.dir, "chown.log")
+	chownLogger(t, b.stubs, log)
+	// A numeric owner tells root's chowns apart from the service user's name.
+	if r := b.run(t, "LENS_BIN_OWNER="+u.Uid); r.code != 0 {
+		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	for rel, want := range map[string]os.FileMode{"": 0o755, ".env": 0o640, "managed-files": 0o755, ".config": 0o700, ".cache": 0o700} {
+		fi, err := os.Lstat(filepath.Join(b.app, rel))
+		if err != nil || fi.Mode().Perm() != want {
+			t.Errorf("%q: %v %v, want mode %v", rel, fi, err, want)
+		}
+	}
+	for _, call := range strings.Split(strings.TrimSpace(readFile(t, log)), "\n") {
+		owner := strings.Fields(strings.TrimPrefix(call, "-R "))[0]
+		if strings.HasPrefix(owner, u.Username) {
+			t.Errorf("chown to the service user: %s", call)
+		}
+	}
+	b.assertState(t)
+}
+
+// A link the service user planted as .env before the update: the update
+// stops before touching anything, instead of writing or chowning through it.
+func TestUpdateRefusesAPlantedEnvLink(t *testing.T) {
+	b := newUpdateBox(t)
+	victim := filepath.Join(b.dir, "shadow")
+	write(t, victim, "AUTH_SIGNING_PUBKEY=abc\n", 0o604)
+	must(t, os.Remove(filepath.Join(b.app, ".env")))
+	must(t, os.Symlink(victim, filepath.Join(b.app, ".env")))
+	r := b.run(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "refusing") || !strings.Contains(r.stderr, "live install untouched") {
+		t.Fatalf("update went on (code %d):\n%s", r.code, r.stderr)
+	}
+	if fi, _ := os.Stat(victim); fi.Mode().Perm() != 0o604 {
+		t.Fatalf("victim mode changed to %v", fi.Mode().Perm())
+	}
+	if exists(b.systemctlLog) {
+		t.Fatalf("systemctl ran: %s", readFile(t, b.systemctlLog))
+	}
+	b.assertPythonRelease(t)
+}
+
+// Root runs git, scripts and make from the checkout: one another account
+// could have written is refused before any of them runs.
+func TestUpdateRefusesASourceCheckoutOthersCanWrite(t *testing.T) {
+	b := newUpdateBox(t)
+	must(t, os.Chmod(filepath.Join(b.src, "Makefile"), 0o666))
+	r := b.run(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "is not root's — live install untouched") {
+		t.Fatalf("update went on (code %d):\n%s", r.code, r.stderr)
+	}
+	if exists(b.systemctlLog) {
+		t.Fatalf("systemctl ran: %s", readFile(t, b.systemctlLog))
+	}
+	b.assertPythonRelease(t)
+}

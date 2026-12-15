@@ -73,9 +73,10 @@ type CLI struct {
 	// status (127 when it cannot start).
 	Run      func(ctx context.Context, argv []string) int
 	LookPath func(string) (string, error)
-	Chown    func(path string, uid, gid int) error
-	Chmod    func(path string, mode os.FileMode) error
-	Doctor   func(args []string) int
+	// Own sets an open file's owner and mode (fchown, fchmod): through the
+	// descriptor, never a name a link could redirect.
+	Own    func(f *os.File, uid, gid int, mode os.FileMode) error
+	Doctor func(args []string) int
 	// Root prefixes fixed host paths (/etc/caddy/...) for tests.
 	Root string
 
@@ -94,8 +95,7 @@ func New() *CLI {
 		Executable: executable,
 		Exec:       execReplace,
 		LookPath:   exec.LookPath,
-		Chown:      os.Chown,
-		Chmod:      os.Chmod,
+		Own:        ownFile,
 		Doctor:     doctor.Main,
 		Stdin:      os.Stdin,
 		Stdout:     os.Stdout,

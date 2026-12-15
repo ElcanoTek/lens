@@ -75,6 +75,17 @@ die()  { printf '%s✗ %s%s\n' "$c_red" "$*" "$c_reset" >&2; exit 1; }
 [[ -d "$APP_DIR" ]]      || die "no existing install at $APP_DIR"
 lens_lock "$@"
 
+# $APP_DIR is root's; the service user keeps only its own directories and
+# reads .env through its group (lens_secure_app_dir). Releases before this one
+# gave the service user all of $APP_DIR, where it could plant a link that root
+# then wrote or chowned through. This runs first, before root reads, runs or
+# writes anything there, and refuses a planted link instead of following it.
+lens_secure_app_dir "$APP_DIR" "$APP_USER" "$BIN_OWNER" \
+  || die "could not make $APP_DIR root's — live install untouched"
+# Root runs git, scripts and make from the checkout: refuse one the service
+# user (or anyone but root) could have written.
+lens_require_owned_tree "$SRC_DIR" || die "source checkout $SRC_DIR is not root's — live install untouched"
+
 step "1/4  Fetching latest"
 cd "$SRC_DIR"
 git() { lens_git "$SRC_DIR" "$@"; }
@@ -118,7 +129,10 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
       RELEASE_TAG="$(lens_release_latest_tag)" || die "could not determine latest published release tag from GitHub"
     fi
     [[ "$RELEASE_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || die "invalid release tag: $RELEASE_TAG"
-    if [[ -x "$APP_DIR/bin/lens" ]]; then
+    # Only a binary root owns: on a box from before lens_secure_app_dir, bin/
+    # may be a directory the service user planted.
+    if [[ -x "$APP_DIR/bin/lens" && -O "$APP_DIR/bin" && -O "$APP_DIR/bin/lens" &&
+          ! -L "$APP_DIR/bin" && ! -L "$APP_DIR/bin/lens" ]]; then
       current_ver="$("$APP_DIR/bin/lens" --version 2>/dev/null | awk '{print $2}' || true)"
       if [[ -n "$current_ver" ]] && lens_release_older "$RELEASE_TAG" "$current_ver"; then
         if [[ "$EXPLICIT_TAG" != "1" && "$ALLOW_DOWNGRADE" != "1" ]]; then
@@ -260,9 +274,10 @@ ensure_auth_pubkey() {
     printf '%s?%s Paste it now (run `auth pubkey` on the auth host; blank to skip): ' "$c_cyan" "$c_reset"
     local pubkey_in; read -r pubkey_in
     if [[ -n "$pubkey_in" ]]; then
-      [[ -f "$APP_DIR/.env" ]] || install -o "$APP_USER" -g "$APP_USER" -m 0600 /dev/null "$APP_DIR/.env"
+      # $APP_DIR is root's and .env was checked (lens_secure_app_dir), so
+      # this appends to the real file, which keeps root:<service group> 0640.
+      [[ -f "$APP_DIR/.env" ]] || install -o "${BIN_OWNER%%:*}" -g "$(id -g "$APP_USER")" -m 0640 /dev/null "$APP_DIR/.env"
       printf 'AUTH_SIGNING_PUBKEY="%s"\n' "$pubkey_in" >> "$APP_DIR/.env"
-      chown "$APP_USER:$APP_USER" "$APP_DIR/.env"; chmod 0600 "$APP_DIR/.env"
       ok "AUTH_SIGNING_PUBKEY written to $APP_DIR/.env"
     else
       warn "skipped — set it later with: lens env edit   (then: lens restart)"
@@ -344,17 +359,15 @@ fi
 # stopped yet, so this is the last cheap exit.
 built="$("$STAGING/bin/lens" --version 2>/dev/null || true)"
 [[ "$built" == *"$after_sha"* ]] || die "staged bin/lens does not report ${after_sha:0:12} (got: ${built:-nothing}) — live install untouched"
-# Take root's copy while the staging tree is still root-owned: from the chown
-# below the service user owns $STAGING and could swap its bin/ entry, so
-# nothing root executes may come from there.
+# Root's own copies of what it executes (the binary) and installs into the
+# system (the unit, whose directives run as root, and the motd), kept apart
+# from the tree that becomes the live release.
 install -m 0755 "$STAGING/bin/lens" "$PRIV_DIR/lens"
-# Likewise every file root installs into the system: the unit (its
-# directives run as root) and the motd.
 install -d -m 0755 "$PRIV_DIR/deploy"
 install -m 0644 "$STAGING/deploy/lens.service" "$STAGING/deploy/motd" "$PRIV_DIR/deploy/"
 chown -R "$BIN_OWNER" "$PRIV_DIR"
-chown -R "$APP_USER:$APP_USER" "$STAGING"
-chown -R "$BIN_OWNER" "$STAGING/bin"
+# The release stays root's: rsync -a carries this ownership into $APP_DIR.
+chown -R "$BIN_OWNER" "$STAGING"
 ok "staging release ready: $built"
 
 step "3/4  Swapping + restarting"
@@ -413,13 +426,15 @@ fi
 rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \
   "$STAGING/" "$APP_DIR/"
 chown -R "$BIN_OWNER" "$APP_DIR/bin"
+# rsync gave $APP_DIR the staging directory's owner and mode; restate both.
+lens_secure_app_dir "$APP_DIR" "$APP_USER" "$BIN_OWNER" || die "could not make $APP_DIR root's"
 if command -v restorecon >/dev/null 2>&1; then
   restorecon -RF "$APP_DIR/bin" || warn "restorecon failed for $APP_DIR/bin"
 fi
 
 install -m 0644 "$PRIV_DIR/deploy/lens.service" "$UNIT_DIR/"
 # The operator CLI is the binary itself, as a root-owned copy outside the
-# service-owned tree (see lens_install_cli); it replaces the copied bash
+# release tree (see lens_install_cli); it replaces the copied bash
 # script a Python release installed here.
 lens_install_cli "$PRIV_DIR/lens" "$CLI_TARGET" "$BIN_OWNER"
 

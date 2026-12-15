@@ -21,11 +21,101 @@ LENS_STATE_EXCLUDES=(
 # (systemd and sudo -i differ), and reruns reuse the downloaded modules.
 LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
 
+# Root runs git in the source checkout: through lens_git, and inside
+# scripts/version.sh. Hooks and core.fsmonitor are programs the checkout
+# names, so they are off for every git this deploy starts, not only lens_git's.
+export GIT_CONFIG_COUNT=2 \
+  GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null \
+  GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
+
 lens_git() {
   local source="$1"; shift
-  # Legacy installs have a service-owned checkout. Scope trust to this command
-  # instead of writing root's global config (HOME may be unset under systemd).
-  command git -c "safe.directory=$source" -C "$source" "$@"
+  # Scope trust to this command instead of writing root's global config (HOME
+  # may be unset under systemd); lens_require_owned_tree is what makes the
+  # checkout trustworthy. Never run the checkout's hooks or fsmonitor.
+  command git -c "safe.directory=$source" -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+    -C "$source" "$@"
+}
+
+# lens_require_owned_tree DIR — succeed only when the user running the deploy
+# (root in production) owns DIR and everything in it, and nothing in it is
+# writable by anyone else (world-writable, or group-writable by a group other
+# than the runner's). Root builds from, runs scripts from and runs git in the
+# source checkout, so a file the service user could write there is a file it
+# could make root execute. Symlinks' own modes do not matter and are skipped.
+lens_require_owned_tree() {
+  local dir="$1" uid gid found
+  uid="$(id -u)" && gid="$(id -g)" || return
+  if [[ -L "$dir" || ! -d "$dir" ]]; then
+    echo "$dir is not a directory" >&2
+    return 1
+  fi
+  found="$(find -P "$dir" \( ! -uid "$uid" -o \( ! -type l \( -perm -0002 -o \( -perm -0020 ! -gid "$gid" \) \) \) \) \
+    -print -quit)" || { echo "could not check the ownership of $dir" >&2; return 1; }
+  if [[ -n "$found" ]]; then
+    printf '%s holds files another account owns or can write (first: %s); check nothing in it was changed, then run: chown -R %s:%s %s && chmod -R go-w %s\n' \
+      "$dir" "$found" "$(id -un)" "$(id -gn)" "$dir" "$dir" >&2
+    return 1
+  fi
+}
+
+# What the service writes under $APP_DIR, which is also its $HOME: uploads,
+# outputs, the job state and the `lens submit` spool (managed-files), and
+# rootless Podman's storage, config and cache. Everything else under $APP_DIR
+# belongs to root; see lens_secure_app_dir.
+LENS_SERVICE_DIRS=(managed-files .local .config .cache)
+
+# lens_secure_app_dir APP USER OWNER — make $APP_DIR root's: APP itself OWNER
+# (root:root in production), mode 0755, so the service user can no longer
+# add, rename or replace anything directly in it, and root can then open
+# APP/<name> without following a link the service planted. The service keeps
+# its own directories (LENS_SERVICE_DIRS, created USER-owned when missing) and
+# reads .env through its group (lens_secure_env_file). Never chown -R: the
+# service user owns those trees, and root changes nothing inside them.
+# Refuses (fails) when one of those names is a symlink or not a directory.
+# Idempotent; bootstrap.sh and update.sh run it before anything else touches
+# $APP_DIR.
+lens_secure_app_dir() {
+  local app="$1" user="$2" owner="$3" gid name path
+  gid="$(id -g "$user")" || return
+  if [[ -L "$app" || ! -d "$app" ]]; then
+    echo "$app is not a directory" >&2
+    return 1
+  fi
+  chown "$owner" "$app" && chmod 0755 "$app" || return
+  for name in "${LENS_SERVICE_DIRS[@]}"; do
+    path="$app/$name"
+    if [[ -L "$path" ]] || [[ -e "$path" && ! -d "$path" ]]; then
+      echo "refusing to continue: $path is not a directory (a symlink or file stands in its place); inspect and remove it" >&2
+      return 1
+    fi
+    if [[ ! -d "$path" ]]; then
+      local mode=0700
+      [[ "$name" == managed-files ]] && mode=0755
+      install -d -o "$user" -g "$gid" -m "$mode" "$path" || return
+    fi
+  done
+  lens_secure_env_file "$app/.env" "${owner%%:*}" "$gid"
+}
+
+# lens_secure_env_file ENV OWNER GID — .env is OWNER:GID mode 0640: root
+# writes it, the service group reads it (each job loads it as the service
+# user). Refuses a symlink, a non-regular file or a file with other hard
+# links: chown or chmod would act on whatever it points at. Call it only once
+# the directory holding ENV is root's (lens_secure_app_dir). Absent is fine.
+lens_secure_env_file() {
+  local env="$1" owner="$2" gid="$3" links
+  [[ -e "$env" || -L "$env" ]] || return 0
+  if [[ -L "$env" || ! -f "$env" ]]; then
+    echo "refusing to continue: $env is not a regular file (a symlink or something else stands in its place); inspect and replace it" >&2
+    return 1
+  fi
+  links="$(stat -c %h -- "$env")" || return
+  if [[ "$links" != 1 ]]; then
+    echo "refusing to continue: $env has $links hard links; copy it to a fresh file first" >&2
+    return 1
+  fi
+  chown "$owner:$gid" -- "$env" && chmod 0640 -- "$env"
 }
 
 lens_lock() {
@@ -58,6 +148,8 @@ lens_health() {
 lens_build() {
   local tree="$1" commit="${2:-}" version="${3:-}" cache="$LENS_BUILD_CACHE"
   local -a vars=()
+  # make runs the tree's Makefile as root: never one the service could write.
+  lens_require_owned_tree "$tree" || return
   [[ -n "$commit" ]] && vars+=("COMMIT=$commit")
   [[ -n "$version" ]] && vars+=("VERSION=$version")
   install -d -m 0700 "$cache" || return
@@ -81,9 +173,9 @@ lens_ensure_go() {
 
 # lens_install_cli SRC CLI OWNER — install the operator CLI as a copy of
 # SRC owned by OWNER (root:root in production). Never a symlink into the
-# release tree: /opt/lens belongs to the service user, who could rename the
-# root-owned bin/ out of the way and plant a binary that root then runs on
-# the next `lens update`. rm first so a previous symlink is not written
+# release tree: on releases before lens_secure_app_dir the service user owned
+# /opt/lens and could rename the root-owned bin/ out of the way and plant a
+# binary that root then ran on the next `lens update`. rm first so a previous symlink is not written
 # through; install to a temp name and rename so the CLI is never half-written.
 lens_install_cli() {
   local src="$1" cli="$2" owner="$3"

@@ -188,8 +188,13 @@ step "2/7  Preparing $APP_DIR + '$APP_USER' user"
 if ! id -u "$APP_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin "$APP_USER"
 fi
-mkdir -p "$APP_DIR"
-chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+# $APP_DIR is root's (0755); the service user gets only the directories it
+# writes (managed-files, and rootless Podman's .local/.config/.cache under
+# its $HOME) and reads .env through its group. A service-owned $APP_DIR would
+# let a compromised service plant links that root later writes or chowns
+# through (scripts/lib/deploy.sh: lens_secure_app_dir).
+install -d -m 0755 "$APP_DIR"
+lens_secure_app_dir "$APP_DIR" "$APP_USER" root:root || die "could not make $APP_DIR root's"
 
 # ── rootless podman for the deep-scrape container ───────────────────────
 # System users get no subuid/subgid ranges, so rootless podman can't unpack
@@ -235,11 +240,15 @@ if [[ ! -d "$INSTALL_SRC_DIR/.git" || "$PINNED_SRC_CHECKOUT" == "1" || "$FROM_SO
   [[ -d "$SRC_DIR/.git" ]] || die "bootstrap must run from a git checkout (no .git at $SRC_DIR)"
   mkdir -p "$INSTALL_SRC_DIR"
   if [[ "$(cd "$SRC_DIR" && pwd -P)" != "$(cd "$INSTALL_SRC_DIR" && pwd -P)" ]]; then
-    rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$INSTALL_SRC_DIR/"
+    # Root's, whoever cloned $SRC_DIR: root builds and runs scripts from it.
+    rsync -a --no-owner --no-group --chmod=go-w --delete "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$INSTALL_SRC_DIR/"
     # .git is needed for subsequent updates, but local instance data is not.
-    rsync -a --delete "$SRC_DIR/.git/" "$INSTALL_SRC_DIR/.git/"
+    rsync -a --no-owner --no-group --chmod=go-w --delete "$SRC_DIR/.git/" "$INSTALL_SRC_DIR/.git/"
   fi
 fi
+# Root runs git, scripts and make from the checkout: refuse one the service
+# user (or anyone but root) could have written.
+lens_require_owned_tree "$INSTALL_SRC_DIR" || die "source checkout $INSTALL_SRC_DIR is not root's"
 
 step "3/7  Building bin/lens"
 if [[ "$FROM_SOURCE" != "1" ]]; then
@@ -256,9 +265,10 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
 fi
 deploy_sha="$(lens_git "$INSTALL_SRC_DIR" rev-parse HEAD)"
 deploy_describe="$( (cd "$INSTALL_SRC_DIR" && bash "$INSTALL_SRC_DIR/scripts/version.sh" describe) 2>/dev/null || lens_git "$INSTALL_SRC_DIR" describe --tags --always --dirty 2>/dev/null || printf '%s' "${deploy_sha:0:12}")"
-# Build in a root-only tree, never in $APP_DIR: that tree belongs to the
-# service user, and on a bootstrap re-run the service is still running, so
-# it could swap sources or bin/ while root builds. Root executes this binary
+# Build in a root-only tree, never in $APP_DIR: on a re-run over a release
+# from before lens_secure_app_dir that tree still belongs to the service user,
+# and the service is running, so it could swap sources or bin/ while root
+# builds. Root executes this binary
 # below (env helpers, migrate-access-db) and installs it as the CLI.
 rm -rf "${APP_DIR}".deploybin.* 2>/dev/null || true
 PRIV_DIR="$(mktemp -d "${APP_DIR}.deploybin.XXXXXX")"
@@ -279,7 +289,9 @@ fi
 # (.local/.config/.cache hold the pre-seeded Chrome image).
 rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \
   "$INSTALL_SRC_DIR/" "$APP_DIR/"
-chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+# The release files are root's (rsync -a kept the checkout's owner); restate
+# $APP_DIR's own owner and mode, which rsync copied from the checkout.
+lens_secure_app_dir "$APP_DIR" "$APP_USER" root:root || die "could not make $APP_DIR root's"
 # bin/ is root:root (the service only executes it). It is assembled in the
 # root-only directory and renamed into place: a rename onto anything the
 # service user planted at that name fails instead of writing through it.
@@ -360,10 +372,10 @@ export AUTH_CLIENT_ID="${AUTH_CLIENT_ID:-}" AUTH_CLIENT_SECRET="${AUTH_CLIENT_SE
   LENS_ACCESS_DB OPENROUTER_API_KEY TYPESAFE_API_KEY AUTH_ISSUER_URL \
   LENS_PUBLIC_URL AUTH_CLIENT_ID AUTH_CLIENT_SECRET \
   || die "could not write $ENV_FILE"
-chown "$APP_USER:$APP_USER" "$ENV_FILE"
-# Owner-only: the file carries the session secret, the central-auth client
-# secret, and the OpenRouter key.
-chmod 0600 "$ENV_FILE"
+# root:lens 0640: the file carries the session secret, the central-auth
+# client secret and the OpenRouter key. Root writes it; the service group only
+# reads it (systemd reads EnvironmentFile as root, each job loads it as lens).
+lens_secure_env_file "$ENV_FILE" root "$(id -g "$APP_USER")" || die "could not secure $ENV_FILE"
 ok "env seeded"
 
 # Persistent auth state must not live beneath APP_DIR: release syncs replace
@@ -378,11 +390,11 @@ systemctl stop lens.service 2>/dev/null || true
   || die "could not prepare persistent Lens access database"
 
 step "5/7  Installing systemd units + CLI"
-# From the root-only build tree: $APP_DIR is service-owned, and a unit's
-# directives run as root.
+# From the root-only build tree, never $APP_DIR (see the build step): a
+# unit's directives run as root.
 install -m 0644 "$PRIV_DIR/tree/deploy/lens.service" /etc/systemd/system/
 # The operator CLI is the binary itself, as a root-owned copy outside the
-# service-owned tree (see lens_install_cli in scripts/lib/deploy.sh).
+# release tree (see lens_install_cli in scripts/lib/deploy.sh).
 lens_install_cli "$LENS_BIN" "$CLI_TARGET" root:root
 systemctl daemon-reload
 ok "units + CLI installed"

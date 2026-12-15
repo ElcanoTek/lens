@@ -7,12 +7,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/ElcanoTek/lens/internal/dotenv"
 )
@@ -106,38 +108,122 @@ func RedactEnv(w io.Writer, r io.Reader) error {
 	return sc.Err()
 }
 
+// envMode is .env's mode: root (its owner) writes it, the service group
+// reads it. systemd reads EnvironmentFile as root, but every job subprocess
+// runs as the service user and loads .env itself.
+const envMode = 0o640
+
 func (c *CLI) envEdit() int {
 	// bootstrap.sh / update.sh point operators here to paste
 	// AUTH_SIGNING_PUBKEY or the OpenRouter key.
 	// The editor is a child, not an exec: a rewrite (vim, most GUI editors)
-	// replaces the inode and leaves .env owned by root. The dashboard still
+	// replaces the inode and leaves .env root:root 0600. The dashboard still
 	// starts, because systemd reads EnvironmentFile as root, but every job
 	// opens the file as the service user and dies on a permission error. So
 	// ownership and mode are put back after the editor exits.
 	path := c.envFile()
-	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+	if _, err := os.Lstat(path); err != nil {
 		return c.missingEnv()
 	}
-	editor := firstNonEmpty(c.Getenv("EDITOR"), "vi")
-	// EDITOR may carry flags ("code --wait"), as with the shell's unquoted
-	// expansion in the bash CLI.
-	argv := append(strings.Fields(editor), path)
-	status := c.Run(context.Background(), argv)
 	name := c.serviceUser()
 	uid, gid, err := c.LookupUser(name)
 	if err != nil {
 		fmt.Fprintf(c.Stderr, "lens env edit: service account %q missing: %v\n", name, err)
 		return 1
 	}
-	if err := c.Chown(path, uid, gid); err != nil {
-		fmt.Fprintf(c.Stderr, "lens env edit: chown %s:%s %s: %v\n", name, name, path, err)
+	// Root's editor opens .env by name, and root re-owns it afterwards, so
+	// the name has to stay the real file throughout: the service account
+	// must not be able to write the directory (it could swap .env for a link
+	// to /etc/shadow mid-edit), and .env must not be a link already.
+	if err := serviceCannotWrite(filepath.Dir(path), name, uid, gid); err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
 		return 1
 	}
-	if err := c.Chmod(path, 0o600); err != nil {
-		fmt.Fprintf(c.Stderr, "lens env edit: chmod 0600 %s: %v\n", path, err)
+	f, err := openEnvFile(path)
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
+		return 1
+	}
+	_ = f.Close()
+	editor := firstNonEmpty(c.Getenv("EDITOR"), "vi")
+	// EDITOR may carry flags ("code --wait"), as with the shell's unquoted
+	// expansion in the bash CLI.
+	argv := append(strings.Fields(editor), path)
+	status := c.Run(context.Background(), argv)
+	// The editor may have replaced the file; own whatever is there now
+	// through its descriptor, never by name.
+	if f, err = openEnvFile(path); err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
+		return 1
+	}
+	defer func() { _ = f.Close() }()
+	if err := c.Own(f, 0, gid, envMode); err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: chown root:%s and chmod %o %s: %v\n", name, envMode, path, err)
 		return 1
 	}
 	return status
+}
+
+// ownFile is CLI.Own: fchown then fchmod.
+func ownFile(f *os.File, uid, gid int, mode os.FileMode) error {
+	if err := f.Chown(uid, gid); err != nil {
+		return err
+	}
+	return f.Chmod(mode)
+}
+
+// openEnvFile opens the .env at path for reading without following a
+// symlink in its place, and only when it is a regular file with no other
+// hard link: root reads it, and chowns or chmods it through the returned
+// descriptor, so either would otherwise reach whatever file it stands for.
+// O_NONBLOCK keeps a FIFO in its place from hanging the open.
+func openEnvFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // the instance's .env, opened without following links
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("refusing %s: it is a symlink; replace it with the real file", path)
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = fmt.Errorf("refusing %s: not a regular file", path)
+	}
+	if st, ok := sysStat(fi); err == nil && ok && st.Nlink != 1 {
+		err = fmt.Errorf("refusing %s: it has %d hard links; copy it to a fresh file first", path, st.Nlink)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// serviceCannotWrite fails unless dir is a directory the service account
+// (uid, gid) cannot write to, i.e. cannot add, rename or replace names in.
+func serviceCannotWrite(dir, name string, uid, gid int) error {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	st, ok := sysStat(fi)
+	if !fi.IsDir() || !ok {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	perm := fi.Mode().Perm()
+	if int(st.Uid) == uid || (int(st.Gid) == gid && perm&0o020 != 0) || perm&0o002 != 0 {
+		return fmt.Errorf("refusing: the service account %s can write %s, so it could swap .env for a link "+
+			"root would follow; run lens update, which makes the directory root's", name, dir)
+	}
+	return nil
+}
+
+func sysStat(fi os.FileInfo) (*syscall.Stat_t, bool) {
+	if fi == nil {
+		return nil, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return st, ok
 }
 
 func (c *CLI) envDump0(path string) int {
@@ -185,9 +271,11 @@ func (c *CLI) envSet(path string, keys []string) int {
 // quotes escaped as \\ and \'), every other line is kept byte for byte, and a
 // missing key is appended, after a newline when the file did not end with one. A missing file is
 // created. The rewrite goes through a temporary file in the same directory
-// and a rename, with mode 0600.
+// and a rename, with mode 0600. An existing file is read without following a
+// symlink (see openEnvFile): root runs this, and a link would put another
+// file's contents into the new .env.
 func SetKey(path, key, value string) error {
-	raw, err := os.ReadFile(path) //nolint:gosec // operator-chosen .env path
+	raw, err := readEnvFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -240,6 +328,15 @@ func SetKey(path, key, value string) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+func readEnvFile(path string) ([]byte, error) {
+	f, err := openEnvFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
 }
 
 func splitKeepNewline(s string) []string {

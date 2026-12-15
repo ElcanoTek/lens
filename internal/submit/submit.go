@@ -11,7 +11,9 @@
 //
 //  1. Operator side (root, re-run under sudo when needed): make a fresh spool
 //     entry (mktemp -d semantics), copy the input and any categories file
-//     into it with mode 0640, chown it to the service user.
+//     into it with mode 0640, chown it to the service user. The spool belongs
+//     to the service user, so root does all of this through descriptors and
+//     never follows a link it may have planted (see newEntry).
 //  2. Client side, re-executed as the service user (never as root):
 //     validate the categories, write request.json, wait for the service's
 //     result.json, print the job id and the dashboard URL
@@ -23,15 +25,19 @@
 package submit
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ElcanoTek/lens/internal/categories"
@@ -52,7 +58,9 @@ var (
 type Runner struct {
 	Geteuid    func() int
 	LookupUser func(name string) (uid, gid int, err error)
-	Chown      func(path string, uid, gid int) error
+	// Fchown changes an open file's owner: through the descriptor, never a
+	// name in the service-owned spool that a link could redirect.
+	Fchown     func(f *os.File, uid, gid int) error
 	Executable func() (string, error)
 	// Exec replaces the process with argv (sudo re-run); it returns only on
 	// failure.
@@ -70,7 +78,7 @@ type Runner struct {
 // NewRunner returns a Runner wired to the real machine.
 func NewRunner() *Runner {
 	return &Runner{
-		Geteuid: os.Geteuid, LookupUser: lookupUser, Chown: os.Chown, Executable: os.Executable,
+		Geteuid: os.Geteuid, LookupUser: lookupUser, Fchown: (*os.File).Chown, Executable: os.Executable,
 		Exec: execReplace, AsServiceUser: opscli.AsServiceUser,
 		AppDir: opscli.AppDir(), ServiceUser: opscli.ServiceUser(),
 		Sleep: time.Sleep, Stdout: os.Stdout, Stderr: os.Stderr,
@@ -198,38 +206,51 @@ func (r *Runner) operator(args []string) int {
 		return r.sudo(file, opts)
 	}
 
-	spool := filepath.Join(r.AppDir, "managed-files", "spool")
-	if st, err := os.Stat(spool); err != nil || !st.IsDir() {
-		fmt.Fprintf(r.Stderr, "lens submit: %s missing; run lens update so the service creates it\n", spool)
+	spoolRel := filepath.Join("managed-files", "spool")
+	spoolPath := filepath.Join(r.AppDir, spoolRel)
+	spool, err := openSpool(r.AppDir, spoolRel)
+	if errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(r.Stderr, "lens submit: %s missing; run lens update so the service creates it\n", spoolPath)
 		return 1
 	}
-	// MkdirTemp creates the entry 0700 with a random suffix, as mktemp -d.
-	entry, err := os.MkdirTemp(spool, "submit-")
 	if err != nil {
 		fmt.Fprintf(r.Stderr, "lens submit: %v\n", err)
 		return 1
 	}
+	defer func() { _ = spool.Close() }()
+	// Every file root creates is handed to the service user only when root
+	// is the one running this (the service user itself owns them already).
+	own := func(*os.File) error { return nil }
+	if euid == 0 {
+		own = func(f *os.File) error { return r.Fchown(f, uid, gid) }
+	}
+	entryName, entryDir, err := newEntry(spool)
+	if err != nil {
+		fmt.Fprintf(r.Stderr, "lens submit: %v\n", err)
+		return 1
+	}
+	entry := filepath.Join(spoolPath, entryName)
 	fail := func(err error) int {
-		_ = os.RemoveAll(entry)
+		_ = entryDir.Close()
+		_ = spool.RemoveAll(entryName)
 		fmt.Fprintf(r.Stderr, "lens submit: %v\n", err)
 		return 1
 	}
 	if opts.categories != "" {
-		dst := filepath.Join(entry, "categories.json")
-		if err := install(opts.categories, dst); err != nil {
+		if err := install(opts.categories, entryDir, "categories.json", own); err != nil {
 			return fail(err)
 		}
-		opts.categories = dst
+		opts.categories = filepath.Join(entry, "categories.json")
 	}
 	name := filepath.Base(file)
-	if err := install(file, filepath.Join(entry, name)); err != nil {
+	if err := install(file, entryDir, name, own); err != nil {
 		return fail(err)
 	}
-	if euid == 0 {
-		if err := chownTree(r.Chown, entry, uid, gid); err != nil {
-			return fail(err)
-		}
+	// The entry itself last: until now only root could write in it.
+	if err := ownDir(entryDir, own); err != nil {
+		return fail(err)
 	}
+	_ = entryDir.Close()
 	if url, ok := envFileValue(filepath.Join(r.AppDir, ".env"), "LENS_PUBLIC_URL"); ok {
 		// Forwarded to the service-user re-run (opscli passes it through).
 		_ = os.Setenv("LENS_PUBLIC_URL", url)
@@ -245,9 +266,123 @@ func (r *Runner) operator(args []string) int {
 	}
 	// In production AsServiceUser only returns after a failed exec.
 	if code != 0 {
-		_ = os.RemoveAll(entry)
+		_ = spool.RemoveAll(entryName)
 	}
 	return code
+}
+
+// openSpool opens home/rel (managed-files/spool) as an os.Root, for root to
+// work in without following a link the service user planted: the Lens home
+// is root's, but managed-files and the spool are the service user's. Each
+// component must be a real directory (a symlink is refused, not followed),
+// the opened directory must be the one checked, and os.Root then keeps every
+// later step inside the spool.
+func openSpool(home, rel string) (*os.Root, error) {
+	h, err := os.OpenRoot(home)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = h.Close() }()
+	var last os.FileInfo
+	at := ""
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		at = filepath.Join(at, part)
+		if last, err = h.Lstat(at); err != nil {
+			return nil, err
+		}
+		if !last.IsDir() {
+			return nil, fmt.Errorf("refusing %s: not a directory (a symlink or file stands in its place)", filepath.Join(home, at))
+		}
+	}
+	spool, err := h.OpenRoot(at)
+	if err == nil {
+		err = sameDir(spool, last)
+		if err != nil {
+			_ = spool.Close()
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("refusing the spool: %w", err)
+	}
+	return spool, nil
+}
+
+// testHookEntryMade runs between creating a spool entry and opening it, the
+// window in which the service user could replace it.
+var testHookEntryMade = func(string) {}
+
+// newEntry makes a fresh spool entry, mode 0700, with a random name (mktemp
+// -d semantics) and opens it. The entry must be the directory this process
+// just made (its owner, a directory, 0700): anything the service user put in
+// its place is refused. From then on root holds the entry by descriptor, and
+// nobody else can write in it until ownDir hands it over.
+func newEntry(spool *os.Root) (string, *os.Root, error) {
+	for range 10000 {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", nil, err
+		}
+		name := "submit-" + hex.EncodeToString(b[:])
+		err := spool.Mkdir(name, 0o700)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		testHookEntryMade(name)
+		dir, err := spool.OpenRoot(name)
+		if err != nil {
+			return "", nil, fmt.Errorf("refusing spool entry %s: %w", name, err)
+		}
+		if err := ownedByMe(dir); err != nil {
+			_ = dir.Close()
+			return "", nil, fmt.Errorf("refusing spool entry %s: %w", name, err)
+		}
+		return name, dir, nil
+	}
+	return "", nil, errors.New("could not create a spool entry")
+}
+
+func stat(dir *os.Root) (os.FileInfo, error) {
+	f, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Stat()
+}
+
+func sameDir(dir *os.Root, want os.FileInfo) error {
+	got, err := stat(dir)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(got, want) {
+		return errors.New("it was replaced while being opened")
+	}
+	return nil
+}
+
+func ownedByMe(dir *os.Root) error {
+	fi, err := stat(dir)
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || !fi.IsDir() || int(st.Uid) != os.Geteuid() || fi.Mode().Perm() != 0o700 {
+		return errors.New("not the directory this command created")
+	}
+	return nil
+}
+
+func ownDir(dir *os.Root, own func(*os.File) error) error {
+	f, err := dir.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return own(f)
 }
 
 // sudo re-runs the whole command as root, as the bash CLI ran its spool
@@ -274,34 +409,30 @@ func (r *Runner) sudo(file string, opts *options) int {
 	return 0
 }
 
-// install copies src to dst with mode 0640 (install -m 0640).
-func install(src, dst string) error {
+// install copies src to a new file name in dir, mode 0640 (install -m
+// 0640), and owns it through its descriptor. O_EXCL: the file must be new.
+func install(src string, dir *os.Root, name string, own func(*os.File) error) error {
 	in, err := os.Open(src) //nolint:gosec // operator-chosen input file
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640) //nolint:gosec // inside a fresh spool entry
+	out, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
+	_, err = io.Copy(out, in)
+	if err == nil {
+		// The service user reads it; umask must not narrow it.
+		err = out.Chmod(0o640)
 	}
-	if err := out.Close(); err != nil {
-		return err
+	if err == nil {
+		err = own(out)
 	}
-	return os.Chmod(dst, 0o640) //nolint:gosec // install -m 0640: the service user reads it; umask must not narrow it
-}
-
-func chownTree(chown func(string, int, int) error, root string, uid, gid int) error {
-	return filepath.WalkDir(root, func(path string, _ os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		return chown(path, uid, gid)
-	})
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // envFileValue reads KEY=value from a .env the way the bash CLI's awk did:
