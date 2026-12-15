@@ -111,7 +111,7 @@ func parseFlags(args []string, stderr io.Writer, client bool) (*options, []strin
 	modelFlag(fs, &o.llmModel, "llm-model", "classification model override")
 	modelFlag(fs, &o.researchModel, "research-model", "research model override")
 	fs.BoolVar(&o.noResearchFallback, "no-research-fallback", false, "turn the research rung off")
-	fs.BoolVar(&o.deep, "deep", false, "enable the headless-Chrome retry pass")
+	fs.BoolVar(&o.deep, "deep", false, "enable the headless-Chrome retry pass (only where config.json allows it)")
 	fs.BoolVar(&o.noDeep, "no-deep", false, "skip the headless-Chrome retry; research failures directly (default)")
 	fs.BoolVar(&o.ctv, "ctv", false, "force the CTV workflow")
 	fs.Float64Var(&o.timeout, "timeout", 30, "seconds to wait for the service")

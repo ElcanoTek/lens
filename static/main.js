@@ -1026,11 +1026,11 @@ applySegmentWidths(document);
     if (saved && typeof saved === "object") {
       restoreSelect(modelSelect, saved.model);
       restoreSelect(researchModelSelect, saved.researchModel);
-      // A disabled box means config.json turned research off on this Lens.
+      // A disabled box means config.json turned that pass off on this Lens.
       if (typeof saved.research === "boolean" && !researchCheck.disabled) {
         researchCheck.checked = saved.research;
       }
-      if (deepCheck && typeof saved.deep === "boolean") {
+      if (deepCheck && typeof saved.deep === "boolean" && !deepCheck.disabled) {
         deepCheck.checked = saved.deep;
       }
       // Non-default choices restored: open the panel so they're visible,
@@ -1042,7 +1042,7 @@ applySegmentWidths(document);
         modelSelect.value !== modelSelect.options[0].value ||
         researchModelChanged ||
         (!researchCheck.checked && !researchCheck.disabled) ||
-        (deepCheck && deepCheck.checked)
+        (deepCheck && !deepCheck.disabled && deepCheck.checked !== deepCheck.defaultChecked)
       ) {
         advanced.setAttribute("open", "");
       }
@@ -1057,7 +1057,7 @@ applySegmentWidths(document);
           JSON.stringify({
             model: modelSelect.value,
             research: researchCheck.disabled && saved ? saved.research : researchCheck.checked,
-            deep: deepCheck ? deepCheck.checked : undefined,
+            deep: !deepCheck ? undefined : deepCheck.disabled && saved ? saved.deep : deepCheck.checked,
             researchModel: researchModelSelect ? researchModelSelect.value : undefined,
             modelEpoch,
             researchEpoch,

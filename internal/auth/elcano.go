@@ -154,11 +154,8 @@ func RequestURL(r *http.Request) string {
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
-	} else if forwarded.FromLocalProxy(r) {
-		proto := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]))
-		if proto == "http" || proto == "https" {
-			scheme = proto
-		}
+	} else if proto := forwarded.Proto(r); proto != "" {
+		scheme = proto
 	}
 	return scheme + "://" + r.Host + r.URL.RequestURI()
 }

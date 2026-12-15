@@ -276,14 +276,15 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 
 	// The checkbox posts "on" when checked and is absent when unchecked;
 	// its hidden companion posts "off", so the last value wins. API clients
-	// that omit both keep the server default (enabled).
+	// that omit both keep the server default. config.json is the master
+	// switch for both passes, as in the API: a job can only turn one off.
 	fallback, hasFallback := f.get("research_fallback")
 	deep, hasDeep := f.get("deep_retry")
 
 	_, err = s.manager.Create(jobs.NewJob{
 		InputFile: safeInput, Mode: mode, Name: jobs.NormalizeJobName(f.value("name")),
 		LLMModel: model, ResearchFallback: s.cfg.ResearchFallbackEnabled && (!hasFallback || fallback != "off"),
-		DeepRetry: hasDeep && deep == "on", ResearchModel: resModel,
+		DeepRetry: s.cfg.DeepRetryEnabled && (!hasDeep || deep != "off"), ResearchModel: resModel,
 		CustomCategories: cats, DecisionModel: decModel,
 	})
 	if err != nil {
@@ -937,7 +938,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 		progress = dashboardProgress(filepath.Join(s.dirs.Outputs, job.ProgressFile))
 	}
 	if job.LogFile != "" {
-		logLines = jobs.TailLines(filepath.Join(s.dirs.Outputs, job.LogFile), 50)
+		logLines = cost.WithoutSpendLines(jobs.TailLines(filepath.Join(s.dirs.Outputs, job.LogFile), 50))
 	}
 	writeJSON(w, http.StatusOK, liveResponse{
 		Job: &liveJob{

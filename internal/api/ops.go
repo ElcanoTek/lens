@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"github.com/ElcanoTek/lens/internal/catalog"
 	"github.com/ElcanoTek/lens/internal/categories"
 	"github.com/ElcanoTek/lens/internal/config"
+	"github.com/ElcanoTek/lens/internal/cost"
 	"github.com/ElcanoTek/lens/internal/jobs"
 	"github.com/ElcanoTek/lens/internal/resultcsv"
 )
@@ -589,10 +591,7 @@ func (a *API) DownloadLink(r *http.Request, token *apitoken.Token, jobID, kind a
 		return nil, apiErr(http.StatusNotFound, "file_missing", "Job %s (%s) has no %s file%s. Available: %s.",
 			job.ID, job.Status, k, yet, available)
 	}
-	size := st.Size()
-	if k == "output" {
-		size = downloadSize(path, size)
-	}
+	size := downloadSize(path, k, st.Size())
 	ticket, expires, err := a.tokens.SignDownload(ctxOf(r), token, job.ID, k, 0)
 	if err != nil {
 		return nil, err
@@ -670,15 +669,27 @@ func (a *API) GetOptions(ctx context.Context) (Body, error) {
 	}, nil
 }
 
-// downloadSize is the size of a results CSV as downloaded, without its
-// Cost_USD column; onDisk when the file can't be read.
-func downloadSize(path string, onDisk int64) int64 {
+// withoutSpend copies a job file of each kind as it is downloaded: without
+// the spend this Lens tracks internally (the results' Cost_USD column, the
+// run log's spend line). A kind not listed downloads as it is on disk.
+var withoutSpend = map[string]func(io.Writer, io.Reader) (int64, error){
+	"output": resultcsv.Copy,
+	"log":    cost.CopyWithoutSpend,
+}
+
+// downloadSize is the size of a job file of this kind as downloaded;
+// onDisk when nothing is left out or the file can't be read.
+func downloadSize(path, kind string, onDisk int64) int64 {
+	redact := withoutSpend[kind]
+	if redact == nil {
+		return onDisk
+	}
 	f, err := os.Open(path) //nolint:gosec // path built from a validated job filename
 	if err != nil {
 		return onDisk
 	}
 	defer func() { _ = f.Close() }()
-	n, err := resultcsv.Size(f)
+	n, err := redact(io.Discard, f)
 	if err != nil {
 		return onDisk
 	}

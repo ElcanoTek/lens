@@ -274,3 +274,50 @@ func TestDashboardJobsFollowTheResearchFallbackSwitch(t *testing.T) {
 		t.Fatal("the research checkbox is still offered")
 	}
 }
+
+// config.json's deep_retry_enabled is the master switch too, as the API
+// already enforces it: on a Lens that turned the headless-Chrome retry off,
+// a dashboard or `lens submit` job is recorded (and run) with it off and the
+// checkbox is not offered. Where it is on, it is the default.
+func TestDashboardJobsFollowTheDeepRetrySwitch(t *testing.T) {
+	off := config.Default()
+	off.DeepRetryEnabled = false
+	h := newHarness(t, false, func(o *Options) { o.Config = off })
+	h.writeInput("a.csv", "Domain\na.com\n")
+	if resp := h.postForm("/jobs", url.Values{"input_file": {"a.csv"}, "deep_retry": {"off", "on"}}); location(resp) != "/?message=Job+queued" {
+		t.Fatal(location(resp))
+	}
+	entry := h.spoolEntry("submit-deep", []byte("Domain\nexample.com\n"), map[string]any{"deep_retry": true})
+	h.srv.ProcessSpoolOnce()
+	if id, _ := spoolResult(t, entry)["job_id"].(string); id == "" {
+		t.Fatal("spooled job not created")
+	}
+	for _, job := range h.jobs() {
+		if job.DeepRetry {
+			t.Fatalf("job %s records a deep retry the switch turned off", job.ID)
+		}
+		if args := strings.Join(h.srv.Manager().Command(&job), " "); !strings.Contains(args, "--deep-retry off") {
+			t.Fatal(args)
+		}
+	}
+	_, page := h.get("/")
+	if !regexp.MustCompile(`<input type="checkbox" id="deep-retry-check" name="deep_retry" value="on" disabled>`).MatchString(page) {
+		t.Fatal("the deep retry checkbox is still offered")
+	}
+
+	on := config.Default()
+	on.DeepRetryEnabled = true
+	h = newHarness(t, false, func(o *Options) { o.Config = on })
+	h.writeInput("a.csv", "Domain\na.com\n")
+	h.postForm("/jobs", url.Values{"input_file": {"a.csv"}, "deep_retry": {"off", "on"}})
+	h.postForm("/jobs", url.Values{"input_file": {"a.csv"}, "deep_retry": {"off"}})
+	h.postForm("/jobs", url.Values{"input_file": {"a.csv"}})
+	list := h.oldestFirst()
+	if len(list) != 3 || !list[0].DeepRetry || list[1].DeepRetry || !list[2].DeepRetry {
+		t.Fatalf("checked, unchecked, left out: %+v", list)
+	}
+	_, page = h.get("/")
+	if !regexp.MustCompile(`<input type="checkbox" id="deep-retry-check" name="deep_retry" value="on" checked>`).MatchString(page) {
+		t.Fatal("the deep retry checkbox is not on by default where config.json turns it on")
+	}
+}

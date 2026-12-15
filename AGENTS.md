@@ -160,7 +160,7 @@ The web service (`lens serve`) runs each job as a `lens run` subprocess of its o
 | `internal/categories` | Custom-category definitions (`Spec`), validation, and the OpenRouter Decisions API client with the TypeSafe fallback; `pyjson` writes JSON byte-for-byte as Python's `json` did |
 | `internal/cost` | Per-run and per-item OpenRouter spend meters on the context |
 | `internal/resultcsv` | Results-CSV downloads without the `Cost_USD` column and with formula cells neutralised (byte-exact otherwise; the file on disk keeps both) |
-| `internal/forwarded` | `FromLocalProxy`: the one rule for when `X-Forwarded-*` headers count (a loopback peer, i.e. the local Caddy/nginx) |
+| `internal/forwarded` | The one rule for `X-Forwarded-*` headers: only from a loopback peer (the local Caddy/nginx), only the proxy's own last value, and a host only when it is a plain host |
 | `internal/progress` | Progress-file persistence: atomic write + rename after every item; resume skips successes |
 | `internal/report` | Plain progress/metrics lines and the optional JSONL attempt log |
 | `internal/logx` | `log/slog` with the Python release's line format (the dashboard's log view and operators' greps expect it) |
@@ -233,7 +233,7 @@ What no scrape backend can do is beat commercial anti-bot (Cloudflare/DataDome/P
 
 - `skip_deep_retry_on_block` (default on): the deep pass **skips** domains the direct pass proved are anti-bot blocked (401/403/429 or a block page). The deep crawler renders from the same IP, so it would fail identically while adding load. It still runs for non-block failures (timeouts, too-short/JS-only pages). Blocked domains go straight to the research fallback.
 - `retry_follow_redirects` (default on; the legacy `firecrawl_follow_redirects` key is honoured when it is unset): the deep retry pass follows cross-host redirects (the `direct` pass still rejects them, except same-site moves between a domain and its subdomains such as `example.com → home.example.com`). Publishers that redirect a brand domain to a parent (`foxnewsdigital.com → foxnews.com`, `abcnews.go.com → abcnews.com`) classify on the destination's content instead of failing.
-- `deep_retry_enabled` (default off): master switch for the deep retry pass; also togglable per job from the web UI ("Retry with headless Chrome"), `lens submit --deep` / `--no-deep` and `--deep-retry on|off`. The deep crawler runs one browser per job, so it dominates run time on large lists and is off by default so failed sites go straight to research.
+- `deep_retry_enabled` (default off): master switch for the deep retry pass; also togglable per job from the web UI ("Retry with headless Chrome"), `lens submit --deep` / `--no-deep` and per run with `--deep-retry on|off`. The deep crawler runs one browser per job, so it dominates run time on large lists and is off by default so failed sites go straight to research. As with research, a dashboard, `lens submit` or API job can only turn it off: when config.json turns it off, the checkbox is disabled and jobs are recorded with it off; when it is on, the checkbox starts ticked.
 - `research_fallback_enabled` (default on): master switch for the research pass; also togglable per job from the web UI ("Research unscrapeable sites"), `lens submit --no-research-fallback` and per run with `--research-fallback on|off`. A job can only turn it off: when config.json turns it off, the dashboard checkbox is disabled and dashboard and `lens submit` jobs are recorded with it off (the API refuses an explicit `true`).
 
 Scraping the hardened sites through a residential proxy is not currently supported. Do not raise retry counts to "try harder" — that increases ban risk without helping.
@@ -291,15 +291,16 @@ and zip downloads, the API's `files/output` and its signed links) drops the
 `Cost_USD` column on the way out (`internal/resultcsv`: a byte-level cut,
 streamed one record at a time, that keeps the rest of the file exactly as
 written apart from formula neutralisation, below), and so does the API's
-results preview (`get_job_results`). Dashboard log downloads drop the run's
-spend line (`cost.CopyWithoutSpend`, keyed on `cost.RunSpendMessage`, which
-the orchestrator writes), and progress files (`*_progress.json`, which hold the
+results preview (`get_job_results`). Every log download (the dashboard's,
+the API's `files/log` and its signed links) and the dashboard's live log view
+drop the run's spend line (`cost.CopyWithoutSpend` / `cost.WithoutSpendLines`,
+keyed on `cost.RunSpendMessage`, which the orchestrator writes), and progress files (`*_progress.json`, which hold the
 run's spend) are never downloadable from the dashboard (`jobs.IsPrivateOutput`;
 they are still deleted with their run). Those responses carry no
 `Last-Modified` and are `no-store`, so a client's pre-change copy can't
 revalidate to a 304, and a signed link's `size_bytes` is the downloaded size.
-The CSV on disk, the progress file, the run log, and the API's job view and
-`log` file keep the cost.
+The CSV on disk, the progress file, the run log and the API's job view
+(`cost_usd`, `log_tail`) keep the cost.
 
 Results downloads also neutralise spreadsheet formulas: a cell starting with
 `=`, `+`, `-`, `@`, a tab or a carriage return (other than a plain number such

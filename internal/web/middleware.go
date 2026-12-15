@@ -85,27 +85,17 @@ func proxyHeaders(next http.Handler) http.Handler {
 			scheme = "https"
 		}
 		ctx := r.Context()
-		if forwarded.FromLocalProxy(r) {
-			if proto := lastToken(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-				switch strings.ToLower(proto) {
-				case "http", "https":
-					scheme = strings.ToLower(proto)
-				}
-			}
-			if client := lastToken(r.Header.Get("X-Forwarded-For")); client != "" {
-				ctx = context.WithValue(ctx, clientIPKey, client)
-			}
+		if proto := forwarded.Proto(r); proto != "" {
+			scheme = proto
+		}
+		if client := forwarded.ClientIP(r); client != "" {
+			ctx = context.WithValue(ctx, clientIPKey, client)
 		}
 		r = r.WithContext(ctx)
 		r.URL.Scheme = scheme
 		r.URL.Host = r.Host
 		next.ServeHTTP(w, r)
 	})
-}
-
-func lastToken(header string) string {
-	parts := strings.Split(header, ",")
-	return strings.TrimSpace(parts[len(parts)-1])
 }
 
 // hookWriter runs before() once, just before the status line goes out, so

@@ -21,6 +21,7 @@ import (
 
 	"github.com/ElcanoTek/lens/internal/api"
 	"github.com/ElcanoTek/lens/internal/catalog"
+	"github.com/ElcanoTek/lens/internal/cost"
 )
 
 func TestRESTRejectsMissingAndBadCredentials(t *testing.T) {
@@ -688,10 +689,22 @@ func TestPublicBaseURL(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.Host = "lens.internal"
 		req.RemoteAddr = remote
-		req.Header.Set("X-Forwarded-Host", "lens.example.com, proxy")
+		// The proxy's own value is the last one; the client's comes first.
+		req.Header.Set("X-Forwarded-Host", "evil.example, lens.example.com")
 		req.Header.Set("X-Forwarded-Proto", "http")
 		if got := api.PublicBaseURL(req); got != want {
 			t.Errorf("forwarded from %s: %s, want %s", remote, got, want)
+		}
+	}
+	// A forwarded host that is not a host is ignored, even from the proxy:
+	// it would put a path or userinfo into every link.
+	for _, bad := range []string{"evil.example/x", "lens.example.com@evil.example", "evil.example?x", "evil.example#x"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = "lens.internal"
+		req.RemoteAddr = "127.0.0.1:5000"
+		req.Header.Set("X-Forwarded-Host", bad)
+		if got := api.PublicBaseURL(req); got != "https://lens.internal" {
+			t.Errorf("forwarded host %q: %s", bad, got)
 		}
 	}
 	t.Setenv("LENS_PUBLIC_URL", " https://lens.example.org/ ")
@@ -761,6 +774,39 @@ func TestOutputDownloadDropsCostColumn(t *testing.T) {
 	}
 	if asked := h.do(http.MethodGet, "/api/v1/jobs/"+job.ID+"/results?columns=Domain,Cost_USD", raw, nil); asked.Code != 400 || strings.Contains(asked.Body.String(), "0.0012") {
 		t.Fatalf("explicit Cost_USD column: %d %s", asked.Code, asked.Body)
+	}
+	if kept, _ := os.ReadFile(path); string(kept) != onDisk {
+		t.Fatalf("file on disk changed: %q", kept)
+	}
+}
+
+// The run log downloads without its spend line, by bearer token and by
+// signed link (which anyone holding it can open); the file on disk keeps it.
+func TestLogDownloadDropsSpendLine(t *testing.T) {
+	h := newHarness(t)
+	raw := h.token()
+	job := h.queued()
+	h.finish(job.ID, rows)
+	onDisk := "2026-12-15 10:00:00,000 - orchestration - INFO - Processing 3 items\n" +
+		"2026-12-15 10:00:09,000 - orchestration - INFO - " + cost.RunSpendMessage + "$0.0123 over 4 calls\n" +
+		"2026-12-15 10:00:09,001 - orchestration - INFO - Done\n"
+	want := "2026-12-15 10:00:00,000 - orchestration - INFO - Processing 3 items\n" +
+		"2026-12-15 10:00:09,001 - orchestration - INFO - Done\n"
+	path := filepath.Join(h.manager.Dirs.Outputs, job.ID+".log")
+	if err := os.WriteFile(path, []byte(onDisk), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := h.do(http.MethodGet, "/api/v1/jobs/"+job.ID+"/files/log", raw, nil)
+	if got.Code != 200 || got.Body.String() != want || got.Header().Get("Last-Modified") != "" || got.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("bearer download: %d %q %v", got.Code, got.Body, got.Header())
+	}
+	link := h.do(http.MethodPost, "/api/v1/jobs/"+job.ID+"/files/log/link", raw, nil).json(t)
+	if link["size_bytes"] != float64(len(want)) {
+		t.Fatalf("size_bytes %v, want the downloaded size %d", link["size_bytes"], len(want))
+	}
+	signed := strings.SplitN(link["url"].(string), lensHost, 2)[1]
+	if got := h.do(http.MethodGet, signed, "", nil); got.Code != 200 || got.Body.String() != want {
+		t.Fatalf("signed download: %d %q", got.Code, got.Body)
 	}
 	if kept, _ := os.ReadFile(path); string(kept) != onDisk {
 		t.Fatalf("file on disk changed: %q", kept)

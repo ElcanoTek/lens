@@ -29,3 +29,18 @@ func TestCopyWithoutSpendDropsOnlyTheSpendLine(t *testing.T) {
 		}
 	}
 }
+
+func TestWithoutSpendLines(t *testing.T) {
+	spend := "2026-12-15 10:00:09,000 - orchestration - INFO - " + RunSpendMessage + "$0.0012 over 2 calls"
+	lines := []string{"a", spend, "b", "a note that mentions " + RunSpendMessage + "without the logger prefix"}
+	got := WithoutSpendLines(lines)
+	if strings.Join(got, "|") != "a|b|"+lines[3] {
+		t.Fatalf("got %q", got)
+	}
+	if lines[1] != spend {
+		t.Fatal("the caller's slice was changed")
+	}
+	if plain := []string{"a", "b"}; &WithoutSpendLines(plain)[0] != &plain[0] {
+		t.Fatal("a slice without a spend line should come back as is")
+	}
+}

@@ -16,13 +16,16 @@ import (
 // record, and lines that are empty or hold only spaces/tabs are skipped
 // (skip_blank_lines). A quoted field still open at the end of the input is
 // closed there; pandas raised "EOF inside string" instead. More than
-// maxCSVCells cells is ErrTooLarge.
+// maxCSVCells cells is ErrTooLarge, counted as the table is materialised:
+// every row padded to the widest one, so a wide header over many short lines
+// counts in full.
 func tokenize(text string, delim byte) ([][]string, error) {
 	var (
 		records [][]string
 		record  []string
 		field   strings.Builder
-		cells   int
+		cells   int // fields read so far
+		width   int // widest finished record
 	)
 	const (
 		startRecord = iota
@@ -40,12 +43,16 @@ func tokenize(text string, delim byte) ([][]string, error) {
 	endRecord := func() {
 		endField()
 		records = append(records, record)
+		width = max(width, len(record))
 		record = nil
 		state = startRecord
 	}
+	tooLarge := func() bool {
+		return cells > maxCSVCells || int64(len(records))*int64(width) > int64(maxCSVCells)
+	}
 	n := len(text)
 	for i := 0; i < n; i++ {
-		if cells > maxCSVCells {
+		if tooLarge() {
 			return nil, fmt.Errorf("%w: more than %d cells", ErrTooLarge, maxCSVCells)
 		}
 		c := text[i]
@@ -117,7 +124,7 @@ func tokenize(text string, delim byte) ([][]string, error) {
 	if state != startRecord {
 		endRecord()
 	}
-	if cells > maxCSVCells {
+	if tooLarge() {
 		return nil, fmt.Errorf("%w: more than %d cells", ErrTooLarge, maxCSVCells)
 	}
 	return records, nil

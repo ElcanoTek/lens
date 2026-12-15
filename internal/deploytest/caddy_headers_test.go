@@ -21,3 +21,17 @@ func TestCaddyReferrerPolicyIsOnlyADefault(t *testing.T) {
 		t.Fatal("lens.caddy overwrites Lens's Referrer-Policy")
 	}
 }
+
+// Lens builds the links it hands out (signed downloads, dashboard_url) from
+// X-Forwarded-Host when the local proxy sends it, so nginx must set it from
+// the request's own host rather than pass on a value the client chose.
+// (Caddy's reverse_proxy already replaces it unless trusted_proxies is set.)
+func TestNginxSetsTheForwardedHost(t *testing.T) {
+	nginx := read(t, "deploy/nginx-lens.conf")
+	if !regexp.MustCompile(`(?m)^\s*proxy_set_header X-Forwarded-Host \$host;$`).MatchString(nginx) {
+		t.Fatal("nginx-lens.conf passes the client's X-Forwarded-Host through")
+	}
+	if regexp.MustCompile(`(?m)^\s*trusted_proxies\b`).MatchString(read(t, "deploy/lens.caddy")) {
+		t.Fatal("lens.caddy trusts incoming X-Forwarded-* headers")
+	}
+}

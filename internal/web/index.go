@@ -99,6 +99,7 @@ type indexPage struct {
 	FilesScope                        string
 	CSRFToken                         string
 	ResearchFallbackEnabled           bool
+	DeepRetryEnabled                  bool
 }
 
 const displayLayout = "Jan 02, 2006 15:04 UTC"
@@ -570,6 +571,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		FilesScope:                        lastQuery("files_scope"),
 		CSRFToken:                         s.auth.CSRFToken(r),
 		ResearchFallbackEnabled:           s.cfg.ResearchFallbackEnabled,
+		DeepRetryEnabled:                  s.cfg.DeepRetryEnabled,
 	}
 	s.render(w, "index.html", page)
 }

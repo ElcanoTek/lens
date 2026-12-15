@@ -271,9 +271,10 @@ func ConfiguredPublicURL() string {
 
 // PublicBaseURL is the URL people and Fleet reach this Lens at, for links in
 // responses: LENS_PUBLIC_URL when set, otherwise the request's host. The
-// X-Forwarded-Host and X-Forwarded-Proto headers count only when the local
-// reverse proxy sent the request; from any other peer they would let a
-// caller point the links this Lens hands out at a host of their choosing.
+// X-Forwarded-Host and X-Forwarded-Proto headers count only as package
+// forwarded reads them (the local reverse proxy's own value, a plain host);
+// otherwise a caller could point the links this Lens hands out at a host of
+// their choosing.
 // r may be nil.
 func PublicBaseURL(r *http.Request) string {
 	if configured := ConfiguredPublicURL(); configured != "" {
@@ -282,21 +283,15 @@ func PublicBaseURL(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	host, scheme := r.Host, ""
-	if forwarded.FromLocalProxy(r) {
-		if fwd := r.Header.Get("X-Forwarded-Host"); fwd != "" {
-			host = fwd
-		}
-		scheme = r.Header.Get("X-Forwarded-Proto")
+	host := forwarded.Host(r)
+	if host == "" {
+		host = strings.TrimSpace(r.Host)
 	}
-	host, _, _ = strings.Cut(host, ",")
-	host = strings.TrimSpace(host)
 	if host == "" {
 		return ""
 	}
-	scheme, _, _ = strings.Cut(scheme, ",")
-	scheme = strings.ToLower(strings.TrimSpace(scheme))
-	if scheme != "http" && scheme != "https" {
+	scheme := forwarded.Proto(r)
+	if scheme == "" {
 		scheme = "https"
 		if isLoopbackName(hostname(host)) {
 			scheme = "http"

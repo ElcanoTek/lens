@@ -208,7 +208,7 @@
                 </label>
                 <input type="hidden" name="deep_retry" value="off">
                 <label class="field run-advanced-field run-advanced-check">
-                  <input type="checkbox" id="deep-retry-check" name="deep_retry" value="on">
+                  <input type="checkbox" id="deep-retry-check" name="deep_retry" value="on" {{ if .DeepRetryEnabled }}checked{{ else }}disabled{{ end }}>
                   <span>
                     <span class="run-advanced-label">{{tr "Retry with headless Chrome"}}</span>
                     <span class="caption">{{tr "Sites the fast fetch can't read get one more try in a real browser (one at a time, ~15 s each). Off by default so failed sites go straight to research."}}</span>

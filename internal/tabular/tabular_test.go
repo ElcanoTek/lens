@@ -425,6 +425,12 @@ func TestCSVCellLimit(t *testing.T) {
 	if _, err := ParseCSV(semi, "semi.csv", nil); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("sniffed delimiter: err = %v", err)
 	}
+	// Short rows are padded to the widest one: a wide header over many
+	// one-field lines is rows x width cells, not the fields written.
+	ragged := []byte("Domain" + strings.Repeat(",c", 99) + "\n" + strings.Repeat("a\n", 20))
+	if _, err := ParseCSV(ragged, "ragged.csv", nil); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("ragged: err = %v", err)
+	}
 	f, err := ParseCSV([]byte("Domain\n"+strings.Repeat("a.com\n", 998)), "fits.csv", nil)
 	if err != nil || f.NumRows() != 998 {
 		t.Fatalf("a file within the budget: %v", err)

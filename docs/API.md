@@ -65,7 +65,7 @@ re-checks the scope.
 | `get_job` | `jobs:read` | Status, progress, `eta_seconds`, spend, settings, available files, queue position, and the log tail for failed or running jobs, plus a `next_step` hint |
 | `list_jobs` | `jobs:read` | Recent jobs from every source, optionally filtered by `status` |
 | `get_job_results` | `jobs:read` | Whole-file summary (by quality tier, content type, and top IAB tier 1) plus a page of rows; filter by `quality`, pick `columns`, page with `offset`/`limit` (≤200). The internal `Cost_USD` column is never listed or returned. Works while running |
-| `get_download_link` | `jobs:read` | 15-minute signed URL for one file: `output` (CSV, without `Cost_USD`), `log`, `input`, or `categories` |
+| `get_download_link` | `jobs:read` | 15-minute signed URL for one file: `output` (CSV, without `Cost_USD`), `log` (without the run's spend line), `input`, or `categories` |
 | `cancel_job` | `jobs:run` | Cancel a queued, running, or paused job |
 | `pause_job` | `jobs:run` | Pause a queued or running job (keeps progress and frees the worker slot) |
 | `resume_job` | `jobs:run` | Re-queue a paused job from its saved progress (`front`: optional bool) |
@@ -104,7 +104,8 @@ agent can read and act on them. Codes include `unauthorized`, `forbidden`,
   fetches it into the workspace, so the CSV never passes through the model.
   Links point at `LENS_PUBLIC_URL` when it is set, otherwise at the `Host`
   the request came in on (`X-Forwarded-Host` / `X-Forwarded-Proto` count only
-  when the local reverse proxy sent the request).
+  when the local reverse proxy sent the request, and then only its own last
+  value and only a plain host).
 
 ## REST
 
@@ -122,7 +123,7 @@ shape. A `401` carries `WWW-Authenticate: Bearer`.
 | `POST /api/v1/jobs/{id}/resume` | run | Optional JSON `{"front": true}`; `409 not_resumable` if not paused |
 | `POST /api/v1/jobs/{id}/prioritize` | run | Optional JSON `{"position": 1}`; `409 not_queued` if not queued |
 | `GET /api/v1/jobs/{id}/results?offset=&limit=&quality=&columns=a,b` | read | Same body as `get_job_results` |
-| `GET /api/v1/jobs/{id}/files/{output\|log\|input\|categories}` | read | Streams the file (the `output` CSV without its internal `Cost_USD` column) |
+| `GET /api/v1/jobs/{id}/files/{output\|log\|input\|categories}` | read | Streams the file (the `output` CSV without its internal `Cost_USD` column, the `log` without the run's spend line) |
 | `POST /api/v1/jobs/{id}/files/{kind}/link` | read | Signed link, as in `get_download_link` |
 | `GET /api/v1/downloads/{ticket}` | none | Serves a signed link; `403 invalid_link` when expired, forged or revoked |
 | `GET /api/v1/inputs` | read | |

@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/ElcanoTek/lens/internal/catalog"
+	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/jobs"
 )
 
@@ -508,7 +509,9 @@ func TestEnqueueErrorRedirectIsURLEncoded(t *testing.T) {
 }
 
 func TestEnqueueModelAndResearchOptions(t *testing.T) {
-	h := newHarness(t, false)
+	cfg := config.Default()
+	cfg.DeepRetryEnabled = true // a job can only turn a pass on where config.json allows it
+	h := newHarness(t, false, func(o *Options) { o.Config = cfg })
 	h.catalog.cat = catalog.Catalog{
 		Classify: []catalog.Option{{ID: "cheap/model", Label: "Cheap Model"}},
 		Research: []catalog.Option{{ID: "perplexity/sonar-pro", Label: "Sonar Pro"}},
@@ -707,13 +710,13 @@ func TestFilenameRules(t *testing.T) {
 	}
 }
 
-// Run spend is tracked in the progress file but the dashboard's page and
-// progress JSON never carry it. (The run log keeps its spend line.)
+// Run spend is tracked in the progress file and the run log, but the
+// dashboard's page, progress JSON and live log view never carry it.
 func TestDashboardNeverShowsRunCost(t *testing.T) {
 	h := newHarness(t, true, func(o *Options) {
 		m := jobs.NewManager(o.Home)
 		m.Executable = fakeExecutable(t, o.Home, `for a in "$@"; do case "$prev" in --progress-file) p="$a";; --log-file) l="$a";; esac; prev="$a"; done
-printf '{"summary": {"processed": 3, "total_domains": 10}, "cost": {"usd": 1.2345, "calls": 7, "unpriced_calls": 0}}' > "$p"; printf 'line1\nline2\n' > "$l"; trap 'exit 0' INT; sleep 30 & wait`)
+printf '{"summary": {"processed": 3, "total_domains": 10}, "cost": {"usd": 1.2345, "calls": 7, "unpriced_calls": 0}}' > "$p"; printf 'line1\n2026-12-15 10:00:09,000 - orchestration - INFO - OpenRouter spend for this run: $1.2345 over 7 calls\nline2\n' > "$l"; trap 'exit 0' INT; sleep 30 & wait`)
 		m.BaseArgs = nil
 		o.Manager = m
 	})
@@ -739,6 +742,9 @@ printf '{"summary": {"processed": 3, "total_domains": 10}, "cost": {"usd": 1.234
 	progressJSON, _ := json.Marshal(payload.Progress)
 	_, queue := h.get("/api/jobs/queue")
 	_, page := h.get("/")
+	if strings.Contains(live, "spend for this run") || !strings.Contains(live, "line1") {
+		t.Errorf("live log lines: %s", live)
+	}
 	for name, body := range map[string]string{"live progress": string(progressJSON), "queue": queue, "page": page} {
 		for _, leak := range []string{"cost_", "1.2345", "$1.23", "queue-progress-cost"} {
 			if strings.Contains(body, leak) {
