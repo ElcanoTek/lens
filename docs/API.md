@@ -49,7 +49,10 @@ shows it on the run's row as `via API: <label>`.
 `POST /mcp` with `Authorization: Bearer lens_…`. The server is stateless: no
 `Mcp-Session-Id` is issued, each POST carries one JSON-RPC message, responses
 are `application/json`, and notifications get `202`. `GET`/`DELETE` return
-`405`. Requests from a browser `Origin` other than the Lens host are refused.
+`405`. A request with a browser `Origin` is refused unless that origin is
+`LENS_PUBLIC_URL` (or, when it is unset, a page on this machine such as
+`http://localhost:6274`); the request's own `Host` is not evidence, since a
+DNS-rebinding page names its own host in both.
 Supported protocol versions are 2025-11-25, 2025-06-18 and 2025-03-26 (the
 Streamable HTTP ones). 2024-11-05's HTTP+SSE transport is not served.
 
@@ -61,7 +64,7 @@ re-checks the scope.
 | `create_job` | `jobs:run` | Queue a job from `items` (≤10,000 identifiers), `content_base64` + `filename` (CSV/XLSX), or `input_file` (a library file). Optional: `name`, `ctv`, `custom_categories`, `research_fallback`, `deep_retry` and model overrides |
 | `get_job` | `jobs:read` | Status, progress, `eta_seconds`, spend, settings, available files, queue position, and the log tail for failed or running jobs, plus a `next_step` hint |
 | `list_jobs` | `jobs:read` | Recent jobs from every source, optionally filtered by `status` |
-| `get_job_results` | `jobs:read` | Whole-file summary (by quality tier, content type, and top IAB tier 1) plus a page of rows; filter by `quality`, pick `columns`, page with `offset`/`limit` (≤200). Works while running |
+| `get_job_results` | `jobs:read` | Whole-file summary (by quality tier, content type, and top IAB tier 1) plus a page of rows; filter by `quality`, pick `columns`, page with `offset`/`limit` (≤200). The internal `Cost_USD` column is never listed or returned. Works while running |
 | `get_download_link` | `jobs:read` | 15-minute signed URL for one file: `output` (CSV, without `Cost_USD`), `log`, `input`, or `categories` |
 | `cancel_job` | `jobs:run` | Cancel a queued, running, or paused job |
 | `pause_job` | `jobs:run` | Pause a queued or running job (keeps progress and frees the worker slot) |
@@ -100,7 +103,8 @@ agent can read and act on them. Codes include `unauthorized`, `forbidden`,
   for one file only, and expires in 15 minutes. Fleet's `download_url` tool
   fetches it into the workspace, so the CSV never passes through the model.
   Links point at `LENS_PUBLIC_URL` when it is set, otherwise at the `Host`
-  the request came in on.
+  the request came in on (`X-Forwarded-Host` / `X-Forwarded-Proto` count only
+  when the local reverse proxy sent the request).
 
 ## REST
 

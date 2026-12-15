@@ -11,7 +11,9 @@
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
-		Referrer-Policy "strict-origin-when-cross-origin"
+		# A default only: Lens sets its own policy on every response, and
+		# /auth/callback sends no-referrer so its one-use code never leaks.
+		?Referrer-Policy "strict-origin-when-cross-origin"
 	}
 
 	log {

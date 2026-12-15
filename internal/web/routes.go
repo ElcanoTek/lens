@@ -15,11 +15,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/ElcanoTek/lens/internal/catalog"
 	"github.com/ElcanoTek/lens/internal/categories"
+	"github.com/ElcanoTek/lens/internal/cost"
 	"github.com/ElcanoTek/lens/internal/i18n"
 	"github.com/ElcanoTek/lens/internal/jobs"
 	"github.com/ElcanoTek/lens/internal/resultcsv"
@@ -119,6 +121,54 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// crossOrigin refuses a browser request that says it came from another
+// origin: Sec-Fetch-Site other than same-origin/none, or else an Origin
+// whose host is not this one. A sibling subdomain is "same-site" for
+// SameSite=Lax cookies (the parent-domain elcano_auth among them), so it is
+// refused too. Requests with neither header (non-browser clients) pass on to
+// the token check.
+var crossOrigin = http.NewCrossOriginProtection()
+
+// requireSameOrigin answers 403 for a cross-origin browser POST.
+func requireSameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if err := crossOrigin.Check(r); err != nil {
+		writeDetail(w, http.StatusForbidden, "")
+		return false
+	}
+	return true
+}
+
+// action guards a state-changing dashboard route: a signed-in browser
+// (401), a same-origin request (403) and this session's CSRF token in the
+// form (403), before the handler sees anything. The parsed form stays on
+// the request for the handler.
+func (s *Server) action(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireAuth(w, r) || !requireSameOrigin(w, r) {
+			return
+		}
+		f, err := parseForm(w, r)
+		if err != nil || !s.auth.ValidCSRF(r, f.value(csrfField)) {
+			writeDetail(w, http.StatusForbidden, "")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// streamingAction is action for the upload route, whose handler reads the
+// multipart body itself and checks the token before reading any file.
+func (s *Server) streamingAction(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.requireAuth(w, r) && requireSameOrigin(w, r) {
+			next(w, r)
+		}
+	}
+}
+
+// csrfField is the form field carrying the CSRF token.
+const csrfField = "csrf_token"
+
 // queryLast is Starlette's request.query_params.get: the last value.
 func queryLast(r *http.Request, key string) string {
 	if v := r.URL.Query()[key]; len(v) > 0 {
@@ -149,9 +199,6 @@ func pySuffix(name string) string {
 // ---- jobs -----------------------------------------------------------------
 
 func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	f, err := parseForm(w, r)
 	if err != nil {
 		writeDetail(w, http.StatusBadRequest, "")
@@ -235,7 +282,7 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 
 	_, err = s.manager.Create(jobs.NewJob{
 		InputFile: safeInput, Mode: mode, Name: jobs.NormalizeJobName(f.value("name")),
-		LLMModel: model, ResearchFallback: !hasFallback || fallback != "off",
+		LLMModel: model, ResearchFallback: s.cfg.ResearchFallbackEnabled && (!hasFallback || fallback != "off"),
 		DeepRetry: hasDeep && deep == "on", ResearchModel: resModel,
 		CustomCategories: cats, DecisionModel: decModel,
 	})
@@ -253,9 +300,6 @@ func (s *Server) allowedModel(r *http.Request, kind, id string) bool {
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	err := s.manager.Cancel(r.PathValue("id"))
 	switch {
 	case errors.Is(err, jobs.ErrUnknownJob):
@@ -268,9 +312,6 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	err := s.manager.Pause(r.PathValue("id"))
 	switch {
 	case errors.Is(err, jobs.ErrUnknownJob):
@@ -283,9 +324,6 @@ func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	front := false
 	if f, err := parseForm(w, r); err == nil {
 		front = f.value("front") == "on" || f.value("front") == "1" || f.value("front") == "true"
@@ -302,9 +340,6 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePrioritize(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	pos := 1
 	if f, err := parseForm(w, r); err == nil {
 		if raw, ok := f.get("position"); ok {
@@ -325,9 +360,6 @@ func (s *Server) handlePrioritize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	err := s.manager.Delete(r.PathValue("id"))
 	switch {
 	case errors.Is(err, jobs.ErrUnknownJob):
@@ -351,9 +383,6 @@ type uploadOutcome struct {
 // MaxUploadBytes while it is read, so an oversized upload is refused
 // without buffering it.
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	reader, err := r.MultipartReader()
 	if err != nil {
 		missingField(w, "destination", "file")
@@ -364,6 +393,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	var outcomes []uploadOutcome
 	var stored []string
 	seenFile := false
+	tokenOK := false
 	pending := 0 // bytes of files read before the destination field
 	store := func(o uploadOutcome) uploadOutcome {
 		// o.filename passed ValidateInputFilename in readUpload; re-derive
@@ -397,7 +427,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		_, params, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
 		field := part.FormName()
 		rawName, isFile := params["filename"]
+		if isFile && !tokenOK {
+			// The page sends its token first; a file ahead of a valid
+			// token is never read, let alone stored.
+			writeDetail(w, http.StatusForbidden, "")
+			return
+		}
 		switch {
+		case field == csrfField && !isFile:
+			value, _ := io.ReadAll(io.LimitReader(part, 256))
+			tokenOK = tokenOK || s.auth.ValidCSRF(r, string(value))
 		case field == "destination" && !isFile:
 			value, _ := io.ReadAll(io.LimitReader(part, 4096))
 			destination, haveDestination = string(value), true
@@ -423,6 +462,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = io.Copy(io.Discard, part)
 		_ = part.Close()
+	}
+	if !tokenOK {
+		writeDetail(w, http.StatusForbidden, "")
+		return
 	}
 	if !haveDestination || destination == "" || !seenFile {
 		var missing []string
@@ -495,9 +538,6 @@ func (s *Server) readUpload(part io.Reader, rawName string, limitMB int) uploadO
 }
 
 func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	f, err := parseForm(w, r)
 	if err != nil {
 		writeDetail(w, http.StatusBadRequest, "")
@@ -607,7 +647,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	safeName, err := jobs.SafeFilename(r.PathValue("filename"))
-	if err != nil || jobs.IsProtectedOutput(destination, safeName) {
+	if err != nil || jobs.IsPrivateOutput(destination, safeName) {
 		writeDetail(w, http.StatusNotFound, "")
 		return
 	}
@@ -629,38 +669,49 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Disposition", contentDisposition(safeName))
-	if isResultCSV(destination, safeName) {
-		serveWithoutCost(w, r, file)
+	if redact := withoutSpend(destination, safeName); redact != nil {
+		serveWithoutCost(w, r, file, redact)
 		return
 	}
 	http.ServeContent(w, r, safeName, st.ModTime(), file)
 }
 
-// serveWithoutCost streams a results CSV without its Cost_USD column. The
-// response is a new representation of the file, so it carries no
-// Last-Modified (a client holding a pre-change copy must not get a 304 that
-// keeps the cost) and is not cached; Range requests get the whole file.
-func serveWithoutCost(w http.ResponseWriter, r *http.Request, file io.Reader) {
+// serveWithoutCost streams a managed file through redact. The response is a
+// new representation of the file, so it carries no Last-Modified (a client
+// holding a pre-change copy must not get a 304 that keeps the cost) and is
+// not cached; Range requests get the whole file.
+func serveWithoutCost(w http.ResponseWriter, r *http.Request, file io.Reader, redact copyFunc) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := resultcsv.Copy(w, file); err != nil {
+	if _, err := redact(w, file); err != nil {
 		logger.Warn("download: " + err.Error())
 	}
 }
 
-// isResultCSV reports whether a managed file is a results CSV, which is
-// downloaded without its Cost_USD column (the file on disk keeps it).
-func isResultCSV(destination, filename string) bool {
-	return destination == "outputs" && strings.EqualFold(pySuffix(filename), ".csv")
+// copyFunc copies a file's download representation from src to dst.
+type copyFunc func(dst io.Writer, src io.Reader) (int64, error)
+
+// withoutSpend is how a managed file is downloaded without the OpenRouter
+// spend it records (the file on disk keeps it): results CSVs lose their
+// Cost_USD column and run logs their spend line. nil for every other file,
+// which is served as is.
+func withoutSpend(destination, filename string) copyFunc {
+	if destination != "outputs" {
+		return nil
+	}
+	switch strings.ToLower(pySuffix(filename)) {
+	case ".csv":
+		return resultcsv.Copy
+	case ".log":
+		return cost.CopyWithoutSpend
+	}
+	return nil
 }
 
 func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	f, err := parseForm(w, r)
 	if err != nil {
 		writeDetail(w, http.StatusBadRequest, "")
@@ -722,9 +773,6 @@ func selectedFiles(dir, destination string, names []string) []string {
 }
 
 func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	f, err := parseForm(w, r)
 	if err != nil {
 		writeDetail(w, http.StatusBadRequest, "")
@@ -765,9 +813,6 @@ func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 // handleBatchDownload streams a zip of the selection straight to the
 // client.
 func (s *Server) handleBatchDownload(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAuth(w, r) {
-		return
-	}
 	f, err := parseForm(w, r)
 	if err != nil {
 		writeDetail(w, http.StatusBadRequest, "")
@@ -788,7 +833,9 @@ func (s *Server) handleBatchDownload(w http.ResponseWriter, r *http.Request) {
 		writeDetail(w, http.StatusBadRequest, "No files selected")
 		return
 	}
-	selected := selectedFiles(dir, destination, names)
+	selected := selectedFiles(dir, destination, slices.DeleteFunc(slices.Clone(names), func(name string) bool {
+		return jobs.IsPrivateOutput(destination, filepath.Base(name))
+	}))
 	if len(selected) == 0 {
 		writeDetail(w, http.StatusNotFound, "No valid files found")
 		return
@@ -799,7 +846,7 @@ func (s *Server) handleBatchDownload(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	bundle := zip.NewWriter(w)
 	for _, path := range selected {
-		if err := addToZip(bundle, path, isResultCSV(destination, filepath.Base(path))); err != nil {
+		if err := addToZip(bundle, path, withoutSpend(destination, filepath.Base(path))); err != nil {
 			logger.Warn("batch download: " + err.Error())
 		}
 	}
@@ -808,7 +855,7 @@ func (s *Server) handleBatchDownload(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func addToZip(bundle *zip.Writer, path string, stripCost bool) error {
+func addToZip(bundle *zip.Writer, path string, redact copyFunc) error {
 	file, err := os.Open(path) //nolint:gosec // path from selectedFiles
 	if err != nil {
 		// Deleted between selection and archiving; skip it.
@@ -829,8 +876,8 @@ func addToZip(bundle *zip.Writer, path string, stripCost bool) error {
 	if err != nil {
 		return err
 	}
-	if stripCost {
-		_, err = resultcsv.Copy(dst, file)
+	if redact != nil {
+		_, err = redact(dst, file)
 		return err
 	}
 	_, err = io.Copy(dst, file)

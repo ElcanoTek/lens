@@ -676,11 +676,23 @@ func TestPublicBaseURL(t *testing.T) {
 			t.Errorf("%s: got %s, want %s", host, got, want)
 		}
 	}
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Forwarded-Host", "lens.example.com, proxy")
-	req.Header.Set("X-Forwarded-Proto", "http")
-	if got := api.PublicBaseURL(req); got != "http://lens.example.com" {
-		t.Errorf("forwarded: %s", got)
+	// Forwarded headers count only from the local reverse proxy; anyone
+	// else could point the links this Lens hands out at their own host.
+	for remote, want := range map[string]string{
+		"127.0.0.1:5000":    "http://lens.example.com",
+		"[::1]:5000":        "http://lens.example.com",
+		"203.0.113.9:5000":  "https://lens.internal",
+		"10.0.0.2:5000":     "https://lens.internal",
+		"lens.example.test": "https://lens.internal",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = "lens.internal"
+		req.RemoteAddr = remote
+		req.Header.Set("X-Forwarded-Host", "lens.example.com, proxy")
+		req.Header.Set("X-Forwarded-Proto", "http")
+		if got := api.PublicBaseURL(req); got != want {
+			t.Errorf("forwarded from %s: %s, want %s", remote, got, want)
+		}
 	}
 	t.Setenv("LENS_PUBLIC_URL", " https://lens.example.org/ ")
 	if got := api.PublicBaseURL(nil); got != "https://lens.example.org" {
@@ -739,6 +751,16 @@ func TestOutputDownloadDropsCostColumn(t *testing.T) {
 	signed := strings.SplitN(link["url"].(string), lensHost, 2)[1]
 	if got := h.do(http.MethodGet, signed, "", nil); got.Code != 200 || got.Body.String() != want {
 		t.Fatalf("signed download: %d %q", got.Code, got.Body)
+	}
+	// The results preview (REST and MCP get_job_results) is the same file:
+	// no Cost_USD column listed, returned or selectable.
+	results := h.do(http.MethodGet, "/api/v1/jobs/"+job.ID+"/results", raw, nil).json(t)
+	if !reflect.DeepEqual(results["columns"], []any{"Domain", "Quality"}) ||
+		!reflect.DeepEqual(results["rows"], []any{map[string]any{"Domain": "example.com", "Quality": "Premium"}}) {
+		t.Fatalf("results = %v", results)
+	}
+	if asked := h.do(http.MethodGet, "/api/v1/jobs/"+job.ID+"/results?columns=Domain,Cost_USD", raw, nil); asked.Code != 400 || strings.Contains(asked.Body.String(), "0.0012") {
+		t.Fatalf("explicit Cost_USD column: %d %s", asked.Code, asked.Body)
 	}
 	if kept, _ := os.ReadFile(path); string(kept) != onDisk {
 		t.Fatalf("file on disk changed: %q", kept)

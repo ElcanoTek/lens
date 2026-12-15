@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/ElcanoTek/lens/internal/jobs"
+	"github.com/ElcanoTek/lens/internal/resultcsv"
 )
 
 // summaryKey identifies one version of an output file: a file still being
@@ -149,7 +150,9 @@ func (a *API) summarise(path string) (*summary, error) {
 	}
 	err = csvRows(path, func(h []string) {
 		if h != nil {
-			s.fieldnames = h
+			// Spend is internal: the preview, like every results
+			// download, has no Cost_USD column to list or select.
+			s.fieldnames = slices.DeleteFunc(slices.Clone(h), func(name string) bool { return name == resultcsv.CostColumn })
 		}
 	}, func(row map[string]string) bool {
 		s.totalRows++

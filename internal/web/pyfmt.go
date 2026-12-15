@@ -67,10 +67,10 @@ func urlencode(params []param) string {
 // the HTML-significant characters escaped, safe inside any attribute quote.
 func htmlSafeJSON(v any) string {
 	return strings.NewReplacer(
-		"<", `<`,
-		">", `>`,
-		"&", `&`,
-		"'", `'`,
+		"<", `\u003c`,
+		">", `\u003e`,
+		"&", `\u0026`,
+		"'", `\u0027`,
 	).Replace(pyjson.Dumps(v))
 }
 

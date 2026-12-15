@@ -222,8 +222,26 @@ func TestRejectsForeignBrowserOrigins(t *testing.T) {
 	if rec := h.post(raw, ping, "Origin", "https://"+lensHost); rec.Code != 200 {
 		t.Fatalf("own origin: %d", rec.Code)
 	}
-	if rec := h.post(raw, ping, "Origin", "http://example.com"); rec.Code != 200 { // httptest's Host
+	// A DNS-rebinding page names its own host in both Origin and Host, so
+	// matching the request's Host proves nothing: only the configured
+	// public origin counts.
+	if rec := h.post(raw, ping, "Origin", "http://example.com"); rec.Code != 403 { // httptest's Host
 		t.Fatalf("host origin: %d", rec.Code)
+	}
+	// Without LENS_PUBLIC_URL (local development) only loopback pages may
+	// call from a browser.
+	t.Setenv("LENS_PUBLIC_URL", "")
+	for origin, want := range map[string]int{
+		"http://localhost:6274":   200,
+		"http://127.0.0.1:8808":   200,
+		"http://[::1]:8808":       200,
+		"http://example.com":      403,
+		"https://" + lensHost:     403,
+		"http://localhost.evil.x": 403,
+	} {
+		if rec := h.post(raw, ping, "Origin", origin); rec.Code != want {
+			t.Errorf("unconfigured, %s: %d, want %d", origin, rec.Code, want)
+		}
 	}
 }
 

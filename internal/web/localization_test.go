@@ -92,7 +92,7 @@ func TestLocalizedDashboardPreservesJobsFilesAndPayloads(t *testing.T) {
 		if !strings.Contains(live, `"status":"queued"`) || !strings.Contains(live, `"input_file":"customer.csv"`) {
 			t.Fatal(live)
 		}
-		_, invalid := h.send(http.MethodPost, "/jobs?lang="+tc.lang, strings.NewReader(""), "application/x-www-form-urlencoded")
+		_, invalid := h.send(http.MethodPost, "/jobs?lang="+tc.lang, strings.NewReader(url.Values{"csrf_token": {h.csrf()}}.Encode()), "application/x-www-form-urlencoded")
 		if !strings.Contains(invalid, tc.field) || !strings.Contains(invalid, `"type":"missing"`) || !strings.Contains(invalid, `"loc":["body","input_file"]`) {
 			t.Fatal(invalid)
 		}
@@ -110,7 +110,7 @@ func TestLocalizedDashboardPreservesJobsFilesAndPayloads(t *testing.T) {
 func TestPreferenceCookieAndLocalizedFileAction(t *testing.T) {
 	h := newHarness(t, false)
 	h.writeInput("raw.csv", "Domain\nexample.com\n")
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, h.ts.URL+"/files/batch-delete?lang=pt", strings.NewReader(url.Values{"destination": {"inputs"}, "filenames": {"raw.csv"}}.Encode()))
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, h.ts.URL+"/files/batch-delete?lang=pt", strings.NewReader(withToken(url.Values{"destination": {"inputs"}, "filenames": {"raw.csv"}}, h.csrf()).Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reply, _ := roundTrip(t, h.client, req)
 	target, err := url.Parse(reply.Header.Get("Location"))

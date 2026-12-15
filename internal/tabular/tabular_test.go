@@ -405,6 +405,32 @@ func TestXLSXRealWorkbooks(t *testing.T) {
 	}
 }
 
+// A CSV is held to the same cell budget as a workbook: a file of nothing but
+// delimiters would otherwise allocate a string header per empty cell, many
+// gigabytes for a file under the byte cap.
+func TestCSVCellLimit(t *testing.T) {
+	saved := maxCSVCells
+	maxCSVCells = 1000
+	defer func() { maxCSVCells = saved }()
+	wide := []byte("Domain" + strings.Repeat(",", 1000) + "\n")
+	if _, err := ParseCSV(wide, "wide.csv", nil); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("wide header: err = %v", err)
+	}
+	tall := []byte("Domain\n" + strings.Repeat("a.com\n", 1000))
+	if _, err := ParseCSV(tall, "tall.csv", nil); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("tall: err = %v", err)
+	}
+	// The ';' re-read is held to the same budget.
+	semi := []byte("Domain;Name\n" + strings.Repeat("a.com;x\n", 600))
+	if _, err := ParseCSV(semi, "semi.csv", nil); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("sniffed delimiter: err = %v", err)
+	}
+	f, err := ParseCSV([]byte("Domain\n"+strings.Repeat("a.com\n", 998)), "fits.csv", nil)
+	if err != nil || f.NumRows() != 998 {
+		t.Fatalf("a file within the budget: %v", err)
+	}
+}
+
 func TestXLSXLimits(t *testing.T) {
 	big := strings.Repeat(`<row><c t="inlineStr"><is><t>example.com</t></is></c></row>`, 2000)
 	data := workbook(t, map[string]string{"xl/worksheets/sheet1.xml": sheetXML(big)})

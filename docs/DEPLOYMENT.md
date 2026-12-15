@@ -303,7 +303,7 @@ the same list grouped by concern.
 | `deep_scrape_wait_after_load` | `1.0` | Settle time after page load |
 | `deep_scrape_keep_container` | `false` | Leave the container up after a run and reuse it by its fixed name and port (one job at a time) |
 | `deep_scrape_pull_policy` | `always` | Refresh Chrome every run |
-| `research_fallback_enabled` | `true` | Classify blocked sites from public research instead of failing them |
+| `research_fallback_enabled` | `true` | Classify blocked sites from public research instead of failing them. Off turns the pass off for every job: the dashboard checkbox is disabled and jobs can only turn it off |
 | `research_model` | `perplexity/sonar` | Needs built-in web search. `perplexity/sonar-pro` is also supported. |
 | `research_temperature` | `0.2` | — |
 | `research_max_tokens` | `1500` | — |

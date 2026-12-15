@@ -116,6 +116,14 @@ func IsProtectedOutput(destination, filename string) bool {
 	return destination == "outputs" && filename == JobsStateFilename
 }
 
+// IsPrivateOutput reports whether a managed file is never downloaded: the
+// job-state file, and each run's progress file, which records the run's
+// OpenRouter spend. Progress files are still deleted with their run.
+func IsPrivateOutput(destination, filename string) bool {
+	return IsProtectedOutput(destination, filename) ||
+		(destination == "outputs" && strings.HasSuffix(filename, "_progress.json"))
+}
+
 // ValidateInputFilename sanitizes name and requires .csv or .xlsx.
 func ValidateInputFilename(name string) (string, error) {
 	cleaned, err := SafeFilename(name)

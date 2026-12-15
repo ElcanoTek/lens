@@ -95,6 +95,8 @@ type Options struct {
 	Catalog ModelCatalog
 	// Manager runs jobs; default jobs.NewManager(Home).
 	Manager *jobs.Manager
+	// Config is the Lens home's config.json; default config.Load from Home.
+	Config *config.Config
 	// Mounts are extra handlers (API, MCP).
 	Mounts []MountFunc
 	// Now is the clock (tests).
@@ -114,6 +116,7 @@ type Server struct {
 	auth          AuthProvider
 	catalog       ModelCatalog
 	manager       *jobs.Manager
+	cfg           *config.Config
 	templates     map[string]*template.Template
 	staticVersion string
 	mux           *http.ServeMux
@@ -220,8 +223,12 @@ func New(opts Options) (*Server, error) {
 	if now == nil {
 		now = time.Now
 	}
+	cfg := opts.Config
+	if cfg == nil {
+		cfg = config.Load(filepath.Join(home, "config.json"))
+	}
 	s := &Server{
-		home: home, dirs: manager.Dirs, auth: provider, catalog: cat, manager: manager,
+		home: home, dirs: manager.Dirs, auth: provider, catalog: cat, manager: manager, cfg: cfg,
 		staticVersion: StaticVersion(staticFS), now: now, spoolInterval: opts.SpoolInterval,
 		maxUpload: jobs.MaxUploadBytes,
 	}
@@ -287,25 +294,34 @@ func (s *Server) routes(staticFS fs.FS) {
 	post := func(h http.HandlerFunc) methods { return methods{http.MethodPost: h} }
 
 	mux.Handle("/{$}", get(s.handleIndex))
-	mux.Handle("/logout", post(func(w http.ResponseWriter, r *http.Request) { s.auth.Logout(w, r) }))
+	// Every state-changing browser POST goes through action (sign-in,
+	// same-origin, CSRF token). /logout checks its own token in central
+	// mode and is only a redirect in elcano mode; the back-channel logout is
+	// Auth's server-to-server call and carries a signed token instead.
+	action := func(h http.HandlerFunc) methods { return post(s.action(h)) }
+	mux.Handle("/logout", post(func(w http.ResponseWriter, r *http.Request) {
+		if requireSameOrigin(w, r) {
+			s.auth.Logout(w, r)
+		}
+	}))
 	mux.Handle("/signed-out", get(s.handleSignedOut))
 	login := get(func(w http.ResponseWriter, r *http.Request) { s.auth.Login(w, r) })
 	mux.Handle("/login", login)
 	mux.Handle("/auth/login", login)
 	mux.Handle("/auth/callback", get(func(w http.ResponseWriter, r *http.Request) { s.auth.Callback(w, r) }))
 	mux.Handle("/auth/backchannel-logout", post(func(w http.ResponseWriter, r *http.Request) { s.auth.BackchannelLogout(w, r) }))
-	mux.Handle("/jobs", post(s.handleEnqueue))
-	mux.Handle("/jobs/{id}/pause", post(s.handlePause))
-	mux.Handle("/jobs/{id}/resume", post(s.handleResume))
-	mux.Handle("/jobs/{id}/prioritize", post(s.handlePrioritize))
-	mux.Handle("/jobs/{id}/cancel", post(s.handleCancel))
-	mux.Handle("/jobs/{id}/delete", post(s.handleDeleteJob))
-	mux.Handle("/files/upload", post(s.handleUpload))
-	mux.Handle("/files/rename", post(s.handleRename))
+	mux.Handle("/jobs", action(s.handleEnqueue))
+	mux.Handle("/jobs/{id}/pause", action(s.handlePause))
+	mux.Handle("/jobs/{id}/resume", action(s.handleResume))
+	mux.Handle("/jobs/{id}/prioritize", action(s.handlePrioritize))
+	mux.Handle("/jobs/{id}/cancel", action(s.handleCancel))
+	mux.Handle("/jobs/{id}/delete", action(s.handleDeleteJob))
+	mux.Handle("/files/upload", post(s.streamingAction(s.handleUpload)))
+	mux.Handle("/files/rename", action(s.handleRename))
 	mux.Handle("/files/download/{destination}/{filename}", get(s.handleDownload))
-	mux.Handle("/files/delete", post(s.handleDeleteFile))
-	mux.Handle("/files/batch-delete", post(s.handleBatchDelete))
-	mux.Handle("/files/batch-download", post(s.handleBatchDownload))
+	mux.Handle("/files/delete", action(s.handleDeleteFile))
+	mux.Handle("/files/batch-delete", action(s.handleBatchDelete))
+	mux.Handle("/files/batch-download", action(s.handleBatchDownload))
 	mux.Handle("/api/jobs/live", get(s.handleLive))
 	mux.Handle("/api/jobs/queue", get(s.handleQueue))
 	mux.Handle("/health", get(s.handleHealth))
@@ -371,7 +387,7 @@ func serve(args []string, stderr io.Writer, ready func(addr string)) int {
 	for _, w := range cfg.Warnings {
 		logger.Warn(w)
 	}
-	s, err := New(Options{Home: home, Catalog: src, Mounts: []MountFunc{APIMounts(src, cfg)}})
+	s, err := New(Options{Home: home, Catalog: src, Config: cfg, Mounts: []MountFunc{APIMounts(src, cfg)}})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "lens serve: %v\n", err)
 		return 1

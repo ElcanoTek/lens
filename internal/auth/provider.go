@@ -66,6 +66,43 @@ func (p *ElcanoProvider) UnauthenticatedResponse(w http.ResponseWriter, r *http.
 // LogoutURL is the auth service's logout page.
 func (p *ElcanoProvider) LogoutURL() string { return p.Verifier.LoginURL + "/logout" }
 
+// CSRFToken is the dashboard form token for this request's elcano_auth
+// session ("" when signed out). The cookie is shared by every Elcano app on
+// the parent domain, so the token is derived under a Lens-only label.
+func (p *ElcanoProvider) CSRFToken(r *http.Request) string {
+	cookie, err := r.Cookie(p.Verifier.CookieName)
+	if err != nil {
+		return ""
+	}
+	if _, ok := p.Verifier.VerifySession(cookie.Value); !ok {
+		return ""
+	}
+	return ElcanoCSRFToken(cookie.Value)
+}
+
+// ValidCSRF checks a submitted form token against the session in constant
+// time.
+func (p *ElcanoProvider) ValidCSRF(r *http.Request, submitted string) bool {
+	return sameToken(p.CSRFToken(r), submitted)
+}
+
+// ElcanoCSRFToken derives the form token for an elcano_auth cookie value.
+func ElcanoCSRFToken(cookie string) string {
+	return csrfToken(cookie, "lens-elcano-csrf-v1")
+}
+
+// CSRFProvider is a provider whose sessions carry a form token that every
+// state-changing browser POST must echo (both modes implement it).
+type CSRFProvider interface {
+	CSRFToken(r *http.Request) string
+	ValidCSRF(r *http.Request, submitted string) bool
+}
+
+var (
+	_ CSRFProvider = (*ElcanoProvider)(nil)
+	_ CSRFProvider = (*CentralProvider)(nil)
+)
+
 // loginTransaction is what rides in the signed lens_ui cookie between
 // /auth/login and /auth/callback.
 type loginTransaction struct {
@@ -266,12 +303,13 @@ func (p *CentralProvider) CSRFToken(r *http.Request) string {
 // ValidCSRF checks a submitted form token against the session in constant
 // time.
 func (p *CentralProvider) ValidCSRF(r *http.Request, submitted string) bool {
-	token := p.sessionToken(r)
-	if token == "" || submitted == "" {
-		return false
-	}
-	expected := CSRFTokenForSession(token)
-	return expected != "" && subtle.ConstantTimeCompare([]byte(expected), []byte(submitted)) == 1
+	return sameToken(p.CSRFToken(r), submitted)
+}
+
+// sameToken compares a submitted form token with the expected one in
+// constant time; an empty expected token (no session) never matches.
+func sameToken(expected, submitted string) bool {
+	return expected != "" && submitted != "" && subtle.ConstantTimeCompare([]byte(expected), []byte(submitted)) == 1
 }
 
 // LogoutURL is Auth's RP-initiated logout for this client.

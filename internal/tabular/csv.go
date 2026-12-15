@@ -15,12 +15,14 @@ import (
 // quotes elsewhere are literal, "\n", "\r\n" and a lone "\r" all end a
 // record, and lines that are empty or hold only spaces/tabs are skipped
 // (skip_blank_lines). A quoted field still open at the end of the input is
-// closed there; pandas raised "EOF inside string" instead.
-func tokenize(text string, delim byte) [][]string {
+// closed there; pandas raised "EOF inside string" instead. More than
+// maxCSVCells cells is ErrTooLarge.
+func tokenize(text string, delim byte) ([][]string, error) {
 	var (
 		records [][]string
 		record  []string
 		field   strings.Builder
+		cells   int
 	)
 	const (
 		startRecord = iota
@@ -33,6 +35,7 @@ func tokenize(text string, delim byte) [][]string {
 	endField := func() {
 		record = append(record, field.String())
 		field.Reset()
+		cells++
 	}
 	endRecord := func() {
 		endField()
@@ -42,6 +45,9 @@ func tokenize(text string, delim byte) [][]string {
 	}
 	n := len(text)
 	for i := 0; i < n; i++ {
+		if cells > maxCSVCells {
+			return nil, fmt.Errorf("%w: more than %d cells", ErrTooLarge, maxCSVCells)
+		}
 		c := text[i]
 		isNL := c == '\n' || c == '\r'
 		switch state {
@@ -111,7 +117,10 @@ func tokenize(text string, delim byte) [][]string {
 	if state != startRecord {
 		endRecord()
 	}
-	return records
+	if cells > maxCSVCells {
+		return nil, fmt.Errorf("%w: more than %d cells", ErrTooLarge, maxCSVCells)
+	}
+	return records, nil
 }
 
 // decodeText strips a UTF-8 BOM and, when the bytes are not valid UTF-8,
@@ -163,17 +172,23 @@ func sniffCandidates(header string) []byte {
 // parseCSV parses decoded CSV text, re-reading with a sniffed delimiter
 // when a comma parse yields a single header cell holding ';' or a tab. It
 // reports the delimiter used.
-func parseCSV(text string) (*Frame, byte) {
-	records := tokenize(text, ',')
+func parseCSV(text string) (*Frame, byte, error) {
+	records, err := tokenize(text, ',')
+	if err != nil {
+		return nil, 0, err
+	}
 	if len(records) > 0 && len(records[0]) == 1 {
 		for _, d := range sniffCandidates(records[0][0]) {
-			alt := tokenize(text, d)
+			alt, err := tokenize(text, d)
+			if err != nil {
+				return nil, 0, err
+			}
 			if len(alt) > 0 && len(alt[0]) > 1 {
-				return fromRecords(alt), d
+				return fromRecords(alt), d, nil
 			}
 		}
 	}
-	return fromRecords(records), ','
+	return fromRecords(records), ',', nil
 }
 
 // skipLF returns the index of the last byte of the line break at i: i+1

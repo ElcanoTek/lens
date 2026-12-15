@@ -156,7 +156,7 @@ func (s *Server) spoolJob(entry string) (*jobs.Job, string, error) {
 	s.dirs.Breakdown(filepath.Join(s.dirs.Inputs, stored))
 	job, err := s.manager.Create(jobs.NewJob{
 		InputFile: stored, Mode: mode, Name: jobName, LLMModel: llm, ResearchModel: research,
-		DecisionModel: decision, ResearchFallback: spoolBool(request, "research_fallback", true),
+		DecisionModel: decision, ResearchFallback: s.cfg.ResearchFallbackEnabled && spoolBool(request, "research_fallback", true),
 		DeepRetry: spoolBool(request, "deep_retry", false), CustomCategories: cats,
 	})
 	if err != nil {

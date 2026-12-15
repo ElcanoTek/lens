@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/ElcanoTek/lens/internal/forwarded"
 	"github.com/ElcanoTek/lens/internal/i18n"
 )
 
@@ -71,14 +72,6 @@ func newNonce() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// trustedProxy mirrors uvicorn's --forwarded-allow-ips=127.0.0.1: only the
-// local reverse proxy (Caddy/nginx on the same host) may say which scheme
-// and client the browser used.
-func trustedProxy(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	return err == nil && host == "127.0.0.1"
-}
-
 // proxyHeaders fills r.URL.Scheme and r.URL.Host the way Starlette's
 // request.url saw them behind uvicorn --proxy-headers, so the Elcano login
 // redirect's return_to and public base URLs name the https origin the
@@ -92,7 +85,7 @@ func proxyHeaders(next http.Handler) http.Handler {
 			scheme = "https"
 		}
 		ctx := r.Context()
-		if trustedProxy(r) {
+		if forwarded.FromLocalProxy(r) {
 			if proto := lastToken(r.Header.Get("X-Forwarded-Proto")); proto != "" {
 				switch strings.ToLower(proto) {
 				case "http", "https":
