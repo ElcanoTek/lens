@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/scrape/webdriver"
 	"github.com/ElcanoTek/lens/internal/scrape/webdriver/wdtest"
 )
@@ -88,11 +90,24 @@ func deepOptions(podman *fakePodman, endpoint string) Options {
 	o.Runner = podman
 	o.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	o.ChromeEndpoint = endpoint
+	o.LookupNetIP = fakeLookup
 	return o
 }
 
+// fakeLookup resolves without DNS: names under internal.attacker.example
+// point at loopback, as a hostile DNS zone could, and anything else at a
+// public address.
+func fakeLookup(_ context.Context, host string) ([]netip.Addr, error) {
+	if strings.HasSuffix(host, "internal.attacker.example") {
+		return []netip.Addr{netip.MustParseAddr("93.184.215.14"), netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
+}
+
 func TestEachRunClaimsItsOwnNameAndPorts(t *testing.T) {
-	c := New(deepOptions(newFakePodman(), ""))
+	o := deepOptions(newFakePodman(), "")
+	o.ChromeVNCPort = 7900 // opted in
+	c := New(o)
 	if err := c.claimPrivateContainer(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -106,11 +121,20 @@ func TestEachRunClaimsItsOwnNameAndPorts(t *testing.T) {
 	if c.ChromeEndpoint() != fmt.Sprintf("http://127.0.0.1:%d", port) {
 		t.Errorf("endpoint %s", c.ChromeEndpoint())
 	}
+	// Neither WebDriver nor noVNC is published beyond the host's loopback.
+	run := strings.Join(c.runCommand("always"), " ")
+	for _, want := range []string{fmt.Sprintf(" -p 127.0.0.1:%d:4444 ", port), fmt.Sprintf(" -p 127.0.0.1:%d:7900 ", vnc)} {
+		if !strings.Contains(run, want) {
+			t.Errorf("run command lacks %q: %s", want, run)
+		}
+	}
 }
 
-func TestVNCStaysOffWhenDisabled(t *testing.T) {
+func TestVNCIsOffByDefault(t *testing.T) {
+	if DefaultOptions().ChromeVNCPort != 0 || config.Default().DeepScrapeVNCPort != 0 {
+		t.Fatal("VNC is on by default")
+	}
 	o := deepOptions(newFakePodman(), "")
-	o.ChromeVNCPort = 0
 	c := New(o)
 	if err := c.claimPrivateContainer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -160,7 +184,7 @@ func TestKeepContainerUsesTheConfiguredName(t *testing.T) {
 	if port, _ := c.ChromePorts(); c.ContainerName() != "elcano-lens-chromedriver" || port != 4444 {
 		t.Errorf("name %s port %d", c.ContainerName(), port)
 	}
-	want := "run --pull=always --rm -d --name elcano-lens-chromedriver -p 4444:4444 -p 7900:7900 docker.io/selenium/standalone-chrome:latest"
+	want := "run --pull=always --rm -d --name elcano-lens-chromedriver --network=pasta:--no-map-gw -p 127.0.0.1:4444:4444 docker.io/selenium/standalone-chrome:latest"
 	if !slices.Contains(podman.commands(), want) {
 		t.Errorf("commands %v", podman.commands())
 	}

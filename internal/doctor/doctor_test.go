@@ -597,3 +597,31 @@ func TestCaddyHTTP3Warning(t *testing.T) {
 		})
 	}
 }
+
+// TestCaddyAdminWarning: Caddy's admin API (localhost:2019 by default, no
+// authentication) must be off in the global block; the remedy runs
+// bootstrap's helper and restarts, since there is no reload without it.
+func TestCaddyAdminWarning(t *testing.T) {
+	stock := "http:// {\n\tfile_server\n}\n"
+	for _, tc := range []struct{ name, caddyfile, status string }{
+		{"no global block", stock, StatusWarn},
+		{"default admin", "{\n\temail ops@example.org\n}\n\n" + stock, StatusWarn},
+		{"admin on another address", "{\n\tadmin localhost:2020\n}\n\n" + stock, StatusWarn},
+		{"admin off", "{\n\temail ops@example.org\n\tadmin off # no API\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n" + stock, StatusOK},
+		{"admin off outside the global block", "{\n\temail ops@example.org\n}\n\nsite {\n\tadmin off\n}\n", StatusWarn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), tc.caddyfile, 0o644)
+			f := &fakeHost{look: map[string]bool{"caddy": true}}
+			f.run = func(RunOptions, []string) (int, string) { return 0, "" }
+			c := byName(Diagnose(context.Background(), Options{App: root, Src: "/opt/lens-src", User: "lens"}, f.host(root)))["caddy-admin"]
+			if c.Status != tc.status {
+				t.Fatalf("%+v", c)
+			}
+			if tc.status == StatusWarn && !strings.Contains(c.Detail, "lens_caddy_ensure_global /etc/caddy/Caddyfile' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart") {
+				t.Fatalf("remedy = %q", c.Detail)
+			}
+		})
+	}
+}

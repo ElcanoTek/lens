@@ -229,14 +229,22 @@ func (c *Client) isContainerRunning(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// runCommand starts the Chrome container. WebDriver (and noVNC, when a VNC
+// port is configured) is published on the host's loopback only: neither has
+// authentication, and anyone who can reach WebDriver can drive the browser
+// from inside this host's network. The container gets rootless podman's
+// pasta network without the gateway mapping (--no-map-gw), so connecting to
+// the gateway address does not reach the host's own loopback services; what
+// the browser itself may fetch is limited by chromeEgressArgs.
 func (c *Client) runCommand(policy string) []string {
 	args := []string{
 		"run", "--pull=" + policy, "--rm", "-d",
 		"--name", c.containerName,
-		"-p", fmt.Sprintf("%d:4444", c.chromePort),
+		"--network=pasta:--no-map-gw",
+		"-p", fmt.Sprintf("127.0.0.1:%d:4444", c.chromePort),
 	}
 	if c.vncPort != 0 {
-		args = append(args, "-p", fmt.Sprintf("%d:7900", c.vncPort))
+		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:7900", c.vncPort))
 	}
 	args = append(args, c.opts.ChromeExtraArgs...)
 	return append(args, c.opts.ChromeImage)
@@ -406,7 +414,7 @@ func (c *Client) createWebdriver(ctx context.Context) (*webdriver.Session, error
 	// the article DOM rendered long ago; ChromeWaitAfterLoad still gives
 	// client-side JS a beat to paint.
 	caps := webdriver.ChromeCapabilities(webdriver.ChromeOptions{
-		Args: []string{
+		Args: append([]string{
 			"--headless=new",
 			"--disable-gpu",
 			"--no-sandbox",
@@ -419,7 +427,7 @@ func (c *Client) createWebdriver(ctx context.Context) (*webdriver.Session, error
 			"--disable-blink-features=AutomationControlled",
 			"--window-size=1920,1080",
 			"--lang=en-US",
-		},
+		}, chromeEgressArgs()...),
 		ExcludeSwitches:  []string{"enable-automation"},
 		PageLoadStrategy: "eager",
 		PageLoadTimeout:  c.opts.RequestTimeout,
@@ -466,7 +474,7 @@ func (c *Client) scrapeWithChrome(ctx context.Context, s *Session, target string
 	}
 	var wdErr *webdriver.Error
 	if !errors.As(err, &wdErr) {
-		return nil, err // the redirect policy, not the browser
+		return nil, err // the redirect or address policy, not the browser
 	}
 	if allowRecovery && c.shouldRestartChrome(ctx, err) {
 		log.Warn(fmt.Sprintf("Chrome driver error encountered (%s). Attempting recovery...", err))
@@ -494,12 +502,19 @@ func (c *Client) chromeFetch(ctx context.Context, driver *webdriver.Session, tar
 			return nil, err
 		}
 	}
+	// Where the navigation landed is checked before the page is read: the
+	// browser's own guard (chromeEgressArgs) should already have refused a
+	// non-public destination, and this keeps such a page out of the results
+	// if anything slipped past it.
+	current, err := driver.CurrentURL(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.checkLandingHost(ctx, current); err != nil {
+		return nil, err
+	}
 	finalURL := target
 	if !c.opts.AllowCrossHostRedirects {
-		current, err := driver.CurrentURL(ctx)
-		if err != nil {
-			return nil, err
-		}
 		if err := c.ensureSameHost(target, current); err != nil {
 			return nil, err
 		}

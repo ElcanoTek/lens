@@ -183,7 +183,7 @@ func Default() *Config {
 		DeepScrapeImage:         "docker.io/selenium/standalone-chrome:latest",
 		DeepScrapeContainerName: "elcano-lens-chromedriver",
 		DeepScrapePort:          4444,
-		DeepScrapeVNCPort:       7900,
+		DeepScrapeVNCPort:       0, // noVNC is opt-in, and loopback-only when on
 		DeepScrapeExtraArgs:     []string{},
 		DeepScrapeStartup:       45,
 		DeepScrapeWaitAfterLoad: 1.0,

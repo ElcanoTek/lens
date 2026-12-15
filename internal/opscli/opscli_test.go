@@ -391,9 +391,11 @@ func TestTLSStatusFindsEitherSiteLocation(t *testing.T) {
 		t.Fatalf("code=%d stderr=%q", code, h.stderr.String())
 	}
 
+	// Caddy runs with its admin API off, so `caddy reload` cannot work;
+	// reload applies the Caddyfile by restarting.
 	h = newHarness(t, 1000, nil)
 	h.Main("tls", []string{"reload"})
-	if got := strings.Join(h.lastExec(t).argv, " "); got != sudoPrefix+" caddy reload --config /etc/caddy/Caddyfile" {
+	if got := strings.Join(h.lastExec(t).argv, " "); got != sudoPrefix+" systemctl restart caddy.service" {
 		t.Fatalf("exec = %s", got)
 	}
 }

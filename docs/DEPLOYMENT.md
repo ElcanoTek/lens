@@ -297,8 +297,8 @@ the same list grouped by concern.
 | `deep_scrape_image` | `docker.io/selenium/standalone-chrome:latest` | Fully qualified on purpose — Podman refuses short names without a TTY |
 | `deep_scrape_container_name` | `elcano-lens-chromedriver` | Container name prefix; each run uses `<name>-<pid>` on free ports so parallel jobs never share a browser |
 | `deep_scrape_port` | `4444` | ChromeDriver port, used only with `deep_scrape_keep_container` |
-| `deep_scrape_vnc_port` | `7900` | noVNC port for watching a scrape |
-| `deep_scrape_extra_args` | `[]` | Extra `podman run` arguments |
+| `deep_scrape_vnc_port` | `0` | noVNC port for watching a scrape, published on `127.0.0.1` only; `0` leaves it off |
+| `deep_scrape_extra_args` | `[]` | Extra `podman run` arguments (not `--network`: the container runs on `pasta:--no-map-gw`) |
 | `deep_scrape_startup_timeout` | `45` | Seconds to wait for ChromeDriver |
 | `deep_scrape_wait_after_load` | `1.0` | Settle time after page load |
 | `deep_scrape_keep_container` | `false` | Leave the container up after a run and reuse it by its fixed name and port (one job at a time) |
@@ -341,7 +341,7 @@ are ignored.
 ### Caddy (recommended, and what bootstrap installs)
 
 Give bootstrap a hostname and it does the rest: `dnf install caddy`, writes the
-ACME contact email and `servers { protocols h1 h2 }` into the one global
+ACME contact email, `admin off` and `servers { protocols h1 h2 }` into the one global
 options block (`lens_caddy_ensure_global` in `scripts/lib/caddy-site.sh`), and renders `deploy/lens.caddy` with
 `{{HOSTNAME}}` substituted into a directory `/etc/caddy/Caddyfile` already
 imports. On stock Fedora that is `/etc/caddy/Caddyfile.d/lens.caddyfile`; when
@@ -356,17 +356,23 @@ reverse-proxies to `127.0.0.1:8808` and sets HSTS, `X-Content-Type-Options`,
 HTTP/3 is off because the firewall opens only TCP 443 (firewalld's `https`
 service), never UDP 443: with Caddy's default, every response advertised
 `Alt-Svc: h3` and browsers tried QUIC, timed out and fell back to TCP on each
-fresh visit. `lens update` does not touch Caddy, so a box bootstrapped before
-this change keeps HTTP/3 on until the operator runs (as root) the command
-`lens doctor` prints for `caddy-http3`:
+fresh visit. The admin API is off because Caddy otherwise serves it on
+`localhost:2019` with no authentication, and it returns and replaces the whole
+configuration for anything on the box that can be made to send it a request.
+Nothing in Lens uses it; the cost is that there is no live `caddy reload`, so
+bootstrap and `lens tls reload` apply a changed Caddyfile by restarting Caddy.
+`lens update` does not touch Caddy, so a box bootstrapped before these changes
+keeps HTTP/3 or the admin API on until the operator runs (as root) the command
+`lens doctor` prints for `caddy-http3` or `caddy-admin`:
 
 ```bash
 bash -c '. /opt/lens-src/scripts/lib/caddy-site.sh && lens_caddy_ensure_global /etc/caddy/Caddyfile' \
-  && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls reload
+  && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart
 ```
 
-The edit is idempotent and extends the existing global block; `lens tls
-reload` is a graceful Caddy reload.
+The edit is idempotent and extends the existing global block (an `admin`
+option already there is kept); `lens tls restart` drops open connections for
+the moment Caddy takes to restart.
 
 Answer "no" to Let's Encrypt and bootstrap injects `tls internal`, giving a
 Caddy-signed certificate — right for a private network or a host without
@@ -377,7 +383,7 @@ job to install.
 
 ```bash
 lens tls status     # hostname, certificate subject/issuer/dates, Caddy state
-lens tls reload     # caddy reload --config /etc/caddy/Caddyfile
+lens tls reload     # apply the Caddyfile: systemctl restart caddy (the admin API is off)
 lens tls restart    # systemctl restart caddy
 ```
 
@@ -410,8 +416,24 @@ sudo setsebool -P httpd_can_network_connect 1
 ## Deep scraping (headless Chrome)
 
 The second rung of the ladder (direct → deep → research) runs `docker.io/selenium/standalone-chrome` under
-rootless podman on `127.0.0.1:4444`, with noVNC on `7900` if you want to watch.
+rootless podman on `127.0.0.1:4444`, with noVNC on `127.0.0.1:<deep_scrape_vnc_port>` if you
+turn it on to watch (reach it over an SSH tunnel). Both ports are published on loopback only:
+neither WebDriver nor noVNC has authentication.
 Concurrency is forced to 1 — one Chrome session is all that is practical.
+
+Neither scraper fetches anything but public addresses, because the sites they
+fetch come from uploaded lists and from redirects those sites choose, and what
+they fetch is sent to the model and summarised into the results. The direct
+pass refuses to connect to loopback, private (RFC 1918), link-local (including
+the `169.254.169.254` metadata service), CGNAT, IPv6 unique-local, multicast
+and reserved addresses, checked on every connection after DNS, so redirects
+and names that resolve inside the network are caught too. In the deep pass,
+Chrome runs with a PAC script that refuses the same ranges and resolver rules
+for `localhost` and loopback, link-local and IPv6 literals (Chrome skips the
+PAC script for those), the container's network does not map the gateway to
+the host's loopback (`--network=pasta:--no-map-gw`), and Lens checks where
+each page landed before reading it. Such a site fails with `refusing to
+connect to non-public address …` and goes on to the research fallback.
 
 ```bash
 podman ps --filter name=elcano-lens-chromedriver   # is it up?
@@ -468,7 +490,7 @@ command.
 | `lens token create\|list\|revoke` | API tokens (see below) |
 | `lens --version` | Build version and full commit of this binary |
 | `lens tls status` | Hostname, certificate subject/issuer/validity, Caddy state |
-| `lens tls reload` | Reload the Caddyfile |
+| `lens tls reload` | Apply the Caddyfile (restarts Caddy; its admin API is off) |
 | `lens tls restart` | Restart Caddy |
 
 Overrides: `LENS_SRC_DIR` (default `/opt/lens-src`), `LENS_APP_DIR`
