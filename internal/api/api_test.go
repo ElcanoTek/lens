@@ -726,6 +726,24 @@ func TestOptionsReportTheConfiguredDecisionModel(t *testing.T) {
 	}
 }
 
+// get_options lists the output columns a caller can ask get_job_results
+// for: the internal Cost_USD column is never one of them.
+func TestOptionsDoNotListTheCostColumn(t *testing.T) {
+	h := newHarness(t)
+	columns := h.do(http.MethodGet, "/api/v1/options", h.token(), nil).json(t)["output_columns"].(map[string]any)
+	for _, kind := range []string{"standard", "ctv"} {
+		list, _ := columns[kind].([]any)
+		if len(list) == 0 {
+			t.Fatalf("%s columns missing: %v", kind, columns)
+		}
+		for _, c := range list {
+			if c == "Cost_USD" {
+				t.Errorf("%s columns list Cost_USD: %v", kind, list)
+			}
+		}
+	}
+}
+
 func TestListInputs(t *testing.T) {
 	h := newHarness(t)
 	if err := os.WriteFile(filepath.Join(h.manager.Dirs.Inputs, "chat list.csv"), []byte("Domain\na.com\nb.com\n"), 0o600); err != nil {

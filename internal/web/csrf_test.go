@@ -18,6 +18,7 @@ import (
 
 	"github.com/ElcanoTek/lens/internal/auth"
 	"github.com/ElcanoTek/lens/internal/config"
+	"github.com/ElcanoTek/lens/internal/jobs"
 )
 
 // dashboardActions are every state-changing dashboard POST route with a
@@ -333,5 +334,28 @@ func TestDashboardJobsFollowTheDeepRetrySwitch(t *testing.T) {
 	_, page = h.get("/")
 	if !regexp.MustCompile(`<input type="checkbox" id="deep-retry-check" name="deep_retry" value="on" checked>`).MatchString(page) {
 		t.Fatal("the deep retry checkbox is not on by default where config.json turns it on")
+	}
+}
+
+// A deep-mode job already in the queue (queued before config.json turned
+// deep retry off, or by an older release) fails when it would start
+// instead of launching Chrome.
+func TestQueuedDeepModeJobIsRefusedWhenItStarts(t *testing.T) {
+	off := config.Default()
+	off.DeepRetryEnabled = false
+	h := newHarness(t, true, func(o *Options) {
+		o.Config = off
+		m := jobs.NewManager(o.Home)
+		m.Executable = fakeExecutable(t, o.Home, `touch "$(dirname "$0")/ran"; exit 0`)
+		m.BaseArgs = nil
+		o.Manager = m
+	})
+	job, err := h.srv.Manager().Create(jobs.NewJob{InputFile: "a.csv", Mode: "deep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, h, job.ID, jobs.StatusFailed)
+	if got, _ := h.srv.Manager().Get(job.ID); got.Error != errDeepModeOff.Error() || exists(filepath.Join(h.srv.home, "ran")) {
+		t.Fatalf("job = %+v", got)
 	}
 }

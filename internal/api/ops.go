@@ -665,7 +665,9 @@ func (a *API) GetOptions(ctx context.Context) (Body, error) {
 				},
 			},
 		},
-		"output_columns": Body{"standard": config.CSVFieldnames, "ctv": config.CTVCSVFieldnames},
+		// The columns a results download or get_job_results can carry:
+		// never the internal Cost_USD.
+		"output_columns": Body{"standard": resultcsv.Columns(config.CSVFieldnames), "ctv": resultcsv.Columns(config.CTVCSVFieldnames)},
 	}, nil
 }
 

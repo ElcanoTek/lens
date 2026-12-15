@@ -235,6 +235,9 @@ func New(opts Options) (*Server, error) {
 	if s.spoolInterval <= 0 {
 		s.spoolInterval = SpoolPollInterval
 	}
+	if manager.Admit == nil {
+		manager.Admit = s.admitJob
+	}
 	s.templates = map[string]*template.Template{}
 	for _, language := range []string{"en", "es", "pt"} {
 		tmpl, err := loadTemplates(templatesFS, staticURLFunc(s.staticVersion), language)

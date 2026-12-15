@@ -71,7 +71,7 @@ re-checks the scope.
 | `resume_job` | `jobs:run` | Re-queue a paused job from its saved progress (`front`: optional bool) |
 | `prioritize_job` | `jobs:run` | Move a queued job to a 1-based queue position (default `1`, front of queue) |
 | `list_input_files` | `jobs:read` | The input library, with per-file website/app/CTV counts |
-| `get_options` | `jobs:read` | Default and selectable models, limits, the custom-categories format, and the output columns |
+| `get_options` | `jobs:read` | Default and selectable models, limits, the custom-categories format, and the output columns (without `Cost_USD`) |
 
 **Options follow this Lens's configuration.** An option left out of
 `create_job` uses this instance's `config.json` value, which `get_options`

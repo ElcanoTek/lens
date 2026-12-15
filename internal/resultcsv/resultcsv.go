@@ -14,11 +14,18 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 // CostColumn is the per-row spend column every download drops.
 const CostColumn = "Cost_USD"
+
+// Columns returns a results header as customers see it: without CostColumn
+// (a new slice; names is not changed).
+func Columns(names []string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool { return name == CostColumn })
+}
 
 // Copy writes src to dst as customers download it, and returns the bytes
 // written: the Cost_USD column removed from the header and every row, and

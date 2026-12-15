@@ -152,7 +152,7 @@ func (a *API) summarise(path string) (*summary, error) {
 		if h != nil {
 			// Spend is internal: the preview, like every results
 			// download, has no Cost_USD column to list or select.
-			s.fieldnames = slices.DeleteFunc(slices.Clone(h), func(name string) bool { return name == resultcsv.CostColumn })
+			s.fieldnames = resultcsv.Columns(h)
 		}
 	}, func(row map[string]string) bool {
 		s.totalRows++

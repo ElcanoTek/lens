@@ -238,3 +238,12 @@ var errDeepModeOff = errors.New("Deep scraping (headless Chrome) is turned off o
 func (s *Server) deepModeOff(mode string) bool {
 	return mode == "deep" && !s.cfg.DeepRetryEnabled
 }
+
+// admitJob holds a queued job to this Lens's config.json when it starts, so
+// a job queued before a switch was turned off cannot start Chrome anyway.
+func (s *Server) admitJob(job jobs.Job) error {
+	if s.deepModeOff(job.Mode) {
+		return errDeepModeOff
+	}
+	return nil
+}
