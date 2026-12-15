@@ -9,7 +9,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -591,7 +593,7 @@ func TestCaddyHTTP3Warning(t *testing.T) {
 			if c.Status != tc.status {
 				t.Fatalf("%+v", c)
 			}
-			if tc.status == StatusWarn && !strings.Contains(c.Detail, ". /opt/lens-src/scripts/lib/caddy-site.sh && lens_caddy_ensure_global /etc/caddy/Caddyfile") {
+			if tc.status == StatusWarn && !strings.Contains(c.Detail, ". /opt/lens-src/scripts/lib/caddy-site.sh && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }") {
 				t.Fatalf("remedy = %q", c.Detail)
 			}
 		})
@@ -599,29 +601,67 @@ func TestCaddyHTTP3Warning(t *testing.T) {
 }
 
 // TestCaddyAdminWarning: Caddy's admin API (localhost:2019 by default, no
-// authentication) must be off in the global block; the remedy runs
-// bootstrap's helper and restarts, since there is no reload without it.
+// authentication) must be off in the global block and in the running Caddy;
+// the remedy runs bootstrap's helper and restarts, since there is no reload
+// without it.
 func TestCaddyAdminWarning(t *testing.T) {
 	stock := "http:// {\n\tfile_server\n}\n"
-	for _, tc := range []struct{ name, caddyfile, status string }{
-		{"no global block", stock, StatusWarn},
-		{"default admin", "{\n\temail ops@example.org\n}\n\n" + stock, StatusWarn},
-		{"admin on another address", "{\n\tadmin localhost:2020\n}\n\n" + stock, StatusWarn},
-		{"admin off", "{\n\temail ops@example.org\n\tadmin off # no API\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n" + stock, StatusOK},
-		{"admin off outside the global block", "{\n\temail ops@example.org\n}\n\nsite {\n\tadmin off\n}\n", StatusWarn},
+	off := "{\n\temail ops@example.org\n\tadmin off # no API\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n" + stock
+	const helperRemedy = "lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart"
+	for _, tc := range []struct {
+		name, caddyfile string
+		apiAnswers      bool
+		status, remedy  string
+	}{
+		{"no global block", stock, true, StatusWarn, helperRemedy},
+		{"default admin", "{\n\temail ops@example.org\n}\n\n" + stock, true, StatusWarn, helperRemedy},
+		{"admin on another address", "{\n\tadmin localhost:2020\n}\n\n" + stock, true, StatusWarn, helperRemedy},
+		{"admin off", off, false, StatusOK, ""},
+		// The file was fixed but Caddy was never restarted (the old remedy
+		// stopped at the helper's exit 3): the API is still live.
+		{"admin off in the file only", off, true, StatusWarn, "still answers on localhost:2019"},
+		{"admin off outside the global block", "{\n\temail ops@example.org\n}\n\nsite {\n\tadmin off\n}\n", true, StatusWarn, helperRemedy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), tc.caddyfile, 0o644)
-			f := &fakeHost{look: map[string]bool{"caddy": true}}
-			f.run = func(RunOptions, []string) (int, string) { return 0, "" }
+			f := &fakeHost{look: map[string]bool{"caddy": true, "curl": true}}
+			f.run = func(_ RunOptions, argv []string) (int, string) {
+				if argv[0] == "curl" && argv[len(argv)-1] == "http://localhost:2019/" && !tc.apiAnswers {
+					return 7, ""
+				}
+				return 0, ""
+			}
 			c := byName(Diagnose(context.Background(), Options{App: root, Src: "/opt/lens-src", User: "lens"}, f.host(root)))["caddy-admin"]
-			if c.Status != tc.status {
+			if c.Status != tc.status || !strings.Contains(c.Detail, tc.remedy) {
 				t.Fatalf("%+v", c)
 			}
-			if tc.status == StatusWarn && !strings.Contains(c.Detail, "lens_caddy_ensure_global /etc/caddy/Caddyfile' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart") {
-				t.Fatalf("remedy = %q", c.Detail)
-			}
 		})
+	}
+}
+
+// The remedy must reach the restart when the helper exits 3 (it wrote
+// `admin off` but left a hand-written servers block alone), and must stop
+// when the helper fails.
+func TestCaddyRemedyRestartsAfterHelperExit3(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), "http:// {\n}\n", 0o644)
+	f := &fakeHost{look: map[string]bool{"caddy": true}}
+	f.run = func(RunOptions, []string) (int, string) { return 0, "" }
+	remedy := byName(Diagnose(context.Background(), Options{App: root, Src: "/opt/lens-src", User: "lens"}, f.host(root)))["caddy-admin"].Detail
+	_, cmd, ok := strings.Cut(remedy, "run: ")
+	if !ok {
+		t.Fatalf("remedy = %q", remedy)
+	}
+	cmd = strings.Replace(cmd, ". /opt/lens-src/scripts/lib/caddy-site.sh && ", "", 1)
+	for _, tc := range []struct {
+		helper  int
+		restart bool
+	}{{0, true}, {3, true}, {1, false}} {
+		script := fmt.Sprintf("lens_caddy_ensure_global() { return %d; }; export -f lens_caddy_ensure_global; caddy() { :; }; lens() { echo RESTARTED; }; %s", tc.helper, cmd)
+		out, _ := exec.Command("bash", "-c", script).CombinedOutput()
+		if got := strings.Contains(string(out), "RESTARTED"); got != tc.restart {
+			t.Errorf("helper exit %d: restarted %v, output %q", tc.helper, got, out)
+		}
 	}
 }

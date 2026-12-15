@@ -5,12 +5,17 @@ package scrape
 
 import (
 	"context"
+	"crypto/tls"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"path"
+	"net/url"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ElcanoTek/lens/internal/scrape/webdriver/wdtest"
@@ -117,46 +122,117 @@ func TestDeepScrapeRefusesPagesOnNonPublicAddresses(t *testing.T) {
 	}
 }
 
-func TestChromeEgressArgsBlockNonPublicDestinations(t *testing.T) {
-	args := chromeEgressArgs()
-	joined := strings.Join(args, "\n")
-	for _, want := range []string{"--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,", "--host-resolver-rules="} {
-		if !strings.Contains(joined, want) {
+// proxyClient sends every request through the egress proxy, as Chrome does.
+func proxyClient(t *testing.T, p *egressProxy) *http.Client {
+	t.Helper()
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", p.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &http.Client{Transport: &http.Transport{
+		Proxy:           http.ProxyURL(proxyURL),
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // httptest's self-signed certificate
+	}}
+}
+
+// The production proxy (no test seam) refuses every way of naming this
+// host: the IP, localhost, localhost with a trailing dot, the IPv6 loopback
+// literal. Plain http is cut without a response, so Chrome fails the
+// navigation instead of rendering a page; https is refused at CONNECT.
+func TestEgressProxyRefusesNonPublicDestinations(t *testing.T) {
+	var hits atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "<title>internal</title><p>secret</p>")
+	})
+	plain := httptest.NewServer(handler)
+	defer plain.Close()
+	secure := httptest.NewTLSServer(handler)
+	defer secure.Close()
+	ipv6 := httptest.NewUnstartedServer(handler)
+	if ln, err := net.Listen("tcp", "[::1]:0"); err == nil {
+		ipv6.Listener = ln
+		ipv6.Start()
+		defer ipv6.Close()
+	} else {
+		ipv6 = nil
+	}
+	p, err := startEgressProxy(0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	client := proxyClient(t, p)
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(plain.URL, "http://"))
+	_, securePort, _ := net.SplitHostPort(strings.TrimPrefix(secure.URL, "https://"))
+	targets := []string{
+		plain.URL,
+		"http://localhost:" + port + "/",
+		"http://localhost.:" + port + "/",
+		"http://sub.localhost.:" + port + "/",
+		secure.URL,
+		"https://localhost.:" + securePort + "/",
+	}
+	if ipv6 != nil {
+		targets = append(targets, ipv6.URL)
+	}
+	for _, target := range targets {
+		resp, err := client.Get(target)
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Errorf("%s: got %s through the proxy", target, resp.Status)
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the internal servers were reached %d times", n)
+	}
+}
+
+// What the policy allows goes through, plain and tunnelled: the proxy
+// forwards http requests and CONNECT tunnels faithfully.
+func TestEgressProxyForwardsAllowedDestinations(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Host+" "+r.URL.Path)
+	})
+	plain := httptest.NewServer(handler)
+	defer plain.Close()
+	secure := httptest.NewTLSServer(handler)
+	defer secure.Close()
+	allowed := map[netip.AddrPort]bool{
+		netip.MustParseAddrPort(strings.TrimPrefix(plain.URL, "http://")):   true,
+		netip.MustParseAddrPort(strings.TrimPrefix(secure.URL, "https://")): true,
+	}
+	p, err := startEgressProxy(0, func(ap netip.AddrPort) bool { return allowed[ap] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	client := proxyClient(t, p)
+	for _, base := range []string{plain.URL, secure.URL} {
+		resp, err := client.Get(base + "/page")
+		if err != nil {
+			t.Fatalf("%s: %v", base, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		host := strings.TrimPrefix(strings.TrimPrefix(base, "http://"), "https://")
+		if resp.StatusCode != http.StatusOK || string(body) != host+" /page" {
+			t.Errorf("%s: %s %q", base, resp.Status, body)
+		}
+	}
+}
+
+// Chrome sends everything to the proxy, including the destinations it would
+// otherwise reach directly (localhost, loopback, link-local).
+func TestChromeEgressArgsSendEverythingThroughTheProxy(t *testing.T) {
+	args := chromeEgressArgs(40123)
+	for _, want := range []string{
+		"--proxy-server=http://127.0.0.1:40123",
+		"--proxy-bypass-list=<-loopback>",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+	} {
+		if !slices.Contains(args, want) {
 			t.Errorf("missing %s in %v", want, args)
 		}
-	}
-	// Chrome skips the PAC script for loopback and link-local literals (its
-	// implicit bypass rules), so the resolver rules must refuse them.
-	for _, rule := range []string{"MAP localhost ~NOTFOUND", "MAP 127.* ~NOTFOUND", "MAP 169.254.* ~NOTFOUND", "MAP [*]:* ~NOTFOUND"} {
-		if !strings.Contains(joined, rule) {
-			t.Errorf("resolver rules lack %q", rule)
-		}
-	}
-	// Chrome also matches a pattern against host:port: one that matches any
-	// "name:port" refuses every site.
-	for _, rule := range resolverRules {
-		pattern := strings.TrimSuffix(strings.TrimPrefix(rule, "MAP "), " ~NOTFOUND")
-		if ok, _ := path.Match(pattern, "example.com:443"); ok {
-			t.Errorf("resolver rule %q matches example.com:443", rule)
-		}
-	}
-	// Chrome resolves names itself, so the PAC script, not the Go check,
-	// is what refuses a name pointing inside the network.
-	pac := pacScript()
-	for _, cidr := range []string{
-		"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-		"100.64.0.0/10", "0.0.0.0/8", "::/96", "fc00::/7", "fe80::/10", "ff00::/8",
-	} {
-		if !strings.Contains(pac, `"`+cidr+`"`) {
-			t.Errorf("PAC script does not refuse %s", cidr)
-		}
-	}
-	// Chrome matches IPv4 addresses against an IPv6 prefix as ::ffff:a.b.c.d,
-	// so the mapped prefix would refuse every IPv4 site.
-	if strings.Contains(pac, "::ffff") {
-		t.Error("PAC script refuses ::ffff:0:0/96, which matches every IPv4 address in Chrome")
-	}
-	if !strings.Contains(pac, "dnsResolveEx(host)") || !strings.Contains(pac, `return "DIRECT"`) {
-		t.Errorf("PAC script:\n%s", pac)
 	}
 }

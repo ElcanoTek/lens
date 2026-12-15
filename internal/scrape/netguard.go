@@ -5,13 +5,18 @@ package scrape
 
 import (
 	"context"
-	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httputil"
 	"net/netip"
 	"net/url"
-	"strings"
+	"strconv"
+	"sync"
 	"syscall"
+	"time"
 )
 
 // The scrapers fetch whatever an input list names, and follow redirects the
@@ -21,18 +26,16 @@ import (
 // into a downloadable CSV. Only publicly routable unicast addresses are
 // fetched. The direct pass checks the address of every connection it dials
 // (dialControl), after DNS, so a redirect hop or a name that resolves inside
-// the network is caught where it connects; the deep pass constrains Chrome
-// (chromeEgressArgs) and checks where each navigation landed
-// (checkLandingHost).
+// the network is caught where it connects. The deep pass sends all of
+// Chrome's traffic through egressProxy, which dials with the same check,
+// and also checks where each navigation landed (checkLandingHost).
 
 // blockedPrefixes are the ranges that are never fetched. Besides the obvious
 // (loopback, RFC 1918, link-local and the 169.254.169.254 metadata service,
 // CGNAT, unique local, multicast), it includes the special-purpose and
 // reserved blocks, and the IPv6 forms that embed an IPv4 address (mapped,
 // compatible, NAT64, 6to4) so those cannot smuggle a private IPv4 address
-// past the check. The Chrome PAC script refuses the same list, written as
-// here (netip would print ::ffff:0:0/96 in a dotted form the script's
-// isInNetEx may not parse).
+// past the check.
 var blockedCIDRs = []string{
 	"0.0.0.0/8",      // "this network"; 0.0.0.0 reaches the host itself
 	"10.0.0.0/8",     // RFC 1918
@@ -157,71 +160,170 @@ func (c *Client) checkLandingHost(ctx context.Context, landing string) error {
 	return nil
 }
 
-// deadProxy is where the PAC script sends a refused request: nothing listens
-// on the discard port inside the Chrome container, so the request fails with
-// ERR_PROXY_CONNECTION_FAILED and never leaves the browser.
-const deadProxy = "PROXY 127.0.0.1:9"
+// egressProxy is the deep pass's only way out: Chrome sends every request
+// through it (chromeEgressArgs), and the container can reach nothing on the
+// host but its port (runCommand). It resolves each destination itself and
+// dials it with the direct pass's dialControl, so the address that is
+// checked is the address that is connected to. No way of naming a host (a
+// trailing dot, an IPv6 or link-local literal, a DNS answer that changes
+// between two lookups) gets the browser past the check, which a filter
+// inside Chrome (a PAC script deciding on its own lookup) could not promise.
+// It forwards absolute http:// requests and CONNECT tunnels (https, wss),
+// and listens on the host's loopback only.
+type egressProxy struct {
+	ln      net.Listener
+	srv     *http.Server
+	dialer  *net.Dialer
+	forward *httputil.ReverseProxy
+	idle    func()
 
-// mappedCIDR is left out of the PAC script: Chrome's isInNetEx compares an
-// address and a prefix of different families by mapping the IPv4 side to
-// ::ffff:a.b.c.d, so this prefix would match every IPv4 address, and a
-// mapped address is already matched against the IPv4 prefixes that way.
-const mappedCIDR = "::ffff:0:0/96"
+	mu      sync.Mutex
+	tunnels map[net.Conn]struct{}
+	closed  bool
+}
 
-// pacScript is the proxy auto-config Chrome runs for every request it would
-// make (navigations, redirects, subresources, fetches). It resolves the host
-// itself and refuses it when any address is outside the public range, so a
-// name pointing inside the network is caught as well as a literal. A name
-// that does not resolve is refused too: the connection would fail anyway,
-// and it closes the gap where a second lookup would give another answer.
-func pacScript() string {
-	quoted := make([]string, 0, len(blockedCIDRs))
-	for _, cidr := range blockedCIDRs {
-		if cidr == mappedCIDR {
-			continue
-		}
-		quoted = append(quoted, `"`+cidr+`"`)
+// startEgressProxy listens on 127.0.0.1:port (0 picks a free port). allow
+// decides which addresses may be dialed; nil means PublicAddr.
+func startEgressProxy(port int, allow func(netip.AddrPort) bool) (*egressProxy, error) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return nil, fmt.Errorf("could not start the Chrome egress proxy: %w", err)
 	}
-	return `function FindProxyForURL(url, host) {
-  var blocked = [` + strings.Join(quoted, ", ") + `];
-  var resolved = dnsResolveEx(host);
-  if (!resolved) return "` + deadProxy + `";
-  var addrs = resolved.split(";");
-  for (var i = 0; i < addrs.length; i++) {
-    for (var j = 0; j < blocked.length; j++) {
-      if (isInNetEx(addrs[i], blocked[j])) return "` + deadProxy + `";
-    }
-  }
-  return "DIRECT";
-}
-`
-}
-
-// resolverRules close the gap the PAC script cannot: Chrome never consults a
-// proxy (so never runs the script) for localhost and for loopback and
-// link-local literals, and <-loopback> only removes that bypass for a fixed
-// proxy, not for a PAC script. These names and literals fail to resolve
-// instead. Chrome matches each pattern against the bare host and against
-// host:port, where only an IPv6 literal is written in brackets, so [*]:*
-// refuses every IPv6 literal and nothing else (IPv6 sites are still reached
-// by name, through the PAC script); a pattern like *:* would match every
-// host:port and break all browsing. 127.* and 169.254.* also catch the rare
-// host name that starts with those labels; the direct pass still fetches
-// such a site.
-var resolverRules = []string{
-	"MAP localhost ~NOTFOUND",
-	"MAP *.localhost ~NOTFOUND",
-	"MAP 0.0.0.0 ~NOTFOUND",
-	"MAP 127.* ~NOTFOUND",
-	"MAP 169.254.* ~NOTFOUND",
-	"MAP [*]:* ~NOTFOUND",
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: dialControl(allow)}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialer.DialContext,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	p := &egressProxy{ln: ln, dialer: dialer, idle: transport.CloseIdleConnections, tunnels: map[net.Conn]struct{}{}}
+	p.forward = &httputil.ReverseProxy{
+		// The request already names its destination (absolute URL and Host).
+		Rewrite:   func(*httputil.ProxyRequest) {},
+		Transport: transport,
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			var blocked *BlockedAddressError
+			if errors.As(err, &blocked) {
+				// Drop the connection without a response: Chrome fails the
+				// navigation (ERR_EMPTY_RESPONSE) instead of rendering a
+				// proxy error page as the site's content.
+				panic(http.ErrAbortHandler)
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		},
+	}
+	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
+	go func() { _ = p.srv.Serve(ln) }()
+	return p, nil
 }
 
-// chromeEgressArgs keep the browser away from non-public destinations.
-func chromeEgressArgs() []string {
+// Port is the loopback port the proxy listens on.
+func (p *egressProxy) Port() int {
+	if a, ok := p.ln.Addr().(*net.TCPAddr); ok {
+		return a.Port
+	}
+	return 0
+}
+
+// Close stops the proxy and cuts every open tunnel.
+func (p *egressProxy) Close() error {
+	err := p.srv.Close()
+	p.mu.Lock()
+	p.closed = true
+	for conn := range p.tunnels {
+		_ = conn.Close()
+	}
+	p.mu.Unlock()
+	p.idle()
+	return err
+}
+
+func (p *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		p.tunnel(w, r)
+		return
+	}
+	if r.URL.Scheme != "http" || r.URL.Host == "" {
+		http.Error(w, "only absolute http:// requests and CONNECT are proxied", http.StatusBadRequest)
+		return
+	}
+	p.forward.ServeHTTP(w, r)
+}
+
+func (p *egressProxy) tunnel(w http.ResponseWriter, r *http.Request) {
+	upstream, err := p.dialer.DialContext(r.Context(), "tcp", r.Host)
+	if err != nil {
+		var blocked *BlockedAddressError
+		if errors.As(err, &blocked) {
+			http.Error(w, blocked.Error(), http.StatusForbidden)
+			return
+		}
+		http.Error(w, "could not connect to "+r.Host, http.StatusBadGateway)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		_ = upstream.Close()
+		http.Error(w, "tunnelling unsupported", http.StatusInternalServerError)
+		return
+	}
+	client, buffered, err := hj.Hijack()
+	if err != nil {
+		_ = upstream.Close()
+		return
+	}
+	if !p.track(client, upstream) {
+		return
+	}
+	defer p.untrack(client, upstream)
+	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(upstream, buffered.Reader); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(client, upstream); done <- struct{}{} }()
+	<-done // either side finished: end the tunnel
+}
+
+// track registers a tunnel's two connections so Close can cut them; it
+// refuses (and closes them) once the proxy is closed.
+func (p *egressProxy) track(conns ...net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		return false
+	}
+	for _, c := range conns {
+		p.tunnels[c] = struct{}{}
+	}
+	return true
+}
+
+func (p *egressProxy) untrack(conns ...net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+		delete(p.tunnels, c)
+	}
+}
+
+// chromeEgressArgs send every request the browser makes through the egress
+// proxy on proxyPort (forwarded into the container at the same port).
+// <-loopback> removes Chrome's implicit proxy bypass for localhost, loopback
+// and link-local destinations, so those go to the proxy too and are refused
+// there. WebRTC may use UDP only through the proxy, which means not at all.
+func chromeEgressArgs(proxyPort int) []string {
 	return []string{
-		"--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64," +
-			base64.StdEncoding.EncodeToString([]byte(pacScript())),
-		"--host-resolver-rules=" + strings.Join(resolverRules, ", "),
+		fmt.Sprintf("--proxy-server=http://127.0.0.1:%d", proxyPort),
+		"--proxy-bypass-list=<-loopback>",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 	}
 }

@@ -526,21 +526,40 @@ func (d *diagnosis) caddy() {
 //     opens, so browsers try QUIC, time out and fall back on each fresh visit.
 //   - caddy-admin: Caddy's admin API listens on localhost:2019 unless turned
 //     off, with no authentication; it returns and replaces the whole config
-//     for anything on the box that can be made to send it a request.
+//     for anything on the box that can be made to send it a request. The
+//     Caddyfile saying `admin off` is not enough: the Caddy that is running
+//     read its config before the edit until it is restarted, so the check
+//     also asks whether anything still answers on localhost:2019.
+//
+// The helper exits 3 when the global block has a hand-written `servers`
+// option without `protocols` (it leaves that alone but still writes
+// `admin off`), so the remedy carries on to the restart on 3 as well.
 func (d *diagnosis) caddyGlobalOptions() {
 	raw, err := os.ReadFile(d.h.path("/etc/caddy/Caddyfile"))
 	if err != nil {
 		return
 	}
 	remedy := "run: bash -c '. " + filepath.Join(d.opts.Src, "scripts/lib/caddy-site.sh") +
-		" && lens_caddy_ensure_global /etc/caddy/Caddyfile' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart"
+		" && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart"
 	protocols, ok := caddyGlobalOption(string(raw), "protocols")
 	good := ok && !strings.Contains(" "+protocols+" ", " h3 ")
 	d.add("caddy-http3", good, "HTTP/3 off (protocols "+protocols+")",
-		"Caddy advertises HTTP/3 but the firewall opens only TCP 443; "+remedy, true)
+		"Caddy advertises HTTP/3 but the firewall opens only TCP 443; "+remedy+
+			" (a hand-written `servers` block in the global options needs `protocols h1 h2` added by hand)", true)
 	admin, ok := caddyGlobalOption(string(raw), "admin")
-	d.add("caddy-admin", ok && admin == "off", "admin API off",
-		"Caddy's admin API is on; it needs `admin off` in the global block (bootstrap's helper adds it unless an admin option is already there): "+remedy, true)
+	if !ok || admin != "off" {
+		d.add("caddy-admin", false, "",
+			"Caddy's admin API is on; it needs `admin off` in the global block (bootstrap's helper adds it unless an admin option is already there): "+remedy, true)
+		return
+	}
+	live := false
+	if d.h.LookPath("curl") {
+		// Exit 0 is any HTTP answer at all; 7 is nothing listening.
+		code, _ := d.run("curl", "-s", "-o", "/dev/null", "--connect-timeout", "2", "--max-time", "3", "http://localhost:2019/")
+		live = code == 0
+	}
+	d.add("caddy-admin", !live, "admin API off",
+		"/etc/caddy/Caddyfile has `admin off` but Caddy still answers on localhost:2019: the running Caddy predates the edit; run: lens tls restart", true)
 }
 
 // caddyGlobalOption returns the arguments of the first option called name

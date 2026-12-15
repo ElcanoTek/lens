@@ -298,7 +298,7 @@ the same list grouped by concern.
 | `deep_scrape_container_name` | `elcano-lens-chromedriver` | Container name prefix; each run uses `<name>-<pid>` on free ports so parallel jobs never share a browser |
 | `deep_scrape_port` | `4444` | ChromeDriver port, used only with `deep_scrape_keep_container` |
 | `deep_scrape_vnc_port` | `0` | noVNC port for watching a scrape, published on `127.0.0.1` only; `0` leaves it off |
-| `deep_scrape_extra_args` | `[]` | Extra `podman run` arguments (not `--network`: the container runs on `pasta:--no-map-gw`) |
+| `deep_scrape_extra_args` | `[]` | Extra `podman run` arguments (not `--network`: the container runs on `pasta:--no-map-gw` with only the egress proxy port forwarded) |
 | `deep_scrape_startup_timeout` | `45` | Seconds to wait for ChromeDriver |
 | `deep_scrape_wait_after_load` | `1.0` | Settle time after page load |
 | `deep_scrape_keep_container` | `false` | Leave the container up after a run and reuse it by its fixed name and port (one job at a time) |
@@ -366,13 +366,18 @@ keeps HTTP/3 or the admin API on until the operator runs (as root) the command
 `lens doctor` prints for `caddy-http3` or `caddy-admin`:
 
 ```bash
-bash -c '. /opt/lens-src/scripts/lib/caddy-site.sh && lens_caddy_ensure_global /etc/caddy/Caddyfile' \
+bash -c '. /opt/lens-src/scripts/lib/caddy-site.sh && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' \
   && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart
 ```
 
 The edit is idempotent and extends the existing global block (an `admin`
 option already there is kept); `lens tls restart` drops open connections for
-the moment Caddy takes to restart.
+the moment Caddy takes to restart. The helper exits 3 when the global block
+has a hand-written `servers` option without `protocols`: it still writes
+`admin off` and the command still restarts, but `protocols h1 h2` has to be
+added to that block by hand. `caddy-admin` stays a warning until the running
+Caddy no longer answers on `localhost:2019`, so a Caddyfile that was edited
+but never restarted is not reported as fixed.
 
 Answer "no" to Let's Encrypt and bootstrap injects `tls internal`, giving a
 Caddy-signed certificate — right for a private network or a host without
@@ -428,11 +433,14 @@ pass refuses to connect to loopback, private (RFC 1918), link-local (including
 the `169.254.169.254` metadata service), CGNAT, IPv6 unique-local, multicast
 and reserved addresses, checked on every connection after DNS, so redirects
 and names that resolve inside the network are caught too. In the deep pass,
-Chrome runs with a PAC script that refuses the same ranges and resolver rules
-for `localhost` and loopback, link-local and IPv6 literals (Chrome skips the
-PAC script for those), the container's network does not map the gateway to
-the host's loopback (`--network=pasta:--no-map-gw`), and Lens checks where
-each page landed before reading it. Such a site fails with `refusing to
+Chrome sends every request, with no bypass even for `localhost` and loopback
+or link-local addresses, through a proxy inside the Lens process on the
+host's loopback, which dials with the same check. The container's network
+(`--network=pasta:--no-map-gw,-T,<proxy port>`) forwards that one port to the
+host and does not map the gateway to the host's loopback, and Lens also checks
+where each page landed before reading it. A kept container
+(`deep_scrape_keep_container`) is labelled with its proxy port and replaced
+when a run cannot take that port over. Such a site fails with `refusing to
 connect to non-public address …` and goes on to the research fallback.
 
 ```bash

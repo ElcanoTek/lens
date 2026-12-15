@@ -252,6 +252,7 @@ type Client struct {
 	vncPort          int
 	endpoint         string
 	containerStarted bool
+	egress           *egressProxy // deep mode: the browser's only way out
 }
 
 // New returns a client for o. It does no I/O; Start does.
@@ -524,7 +525,11 @@ func (c *Client) Close(ctx context.Context) error {
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}
-	if c.mode == ModeDeep && !c.opts.KeepContainer {
+	if c.mode != ModeDeep {
+		return nil
+	}
+	defer c.stopEgress()
+	if !c.opts.KeepContainer {
 		c.cmu.Lock()
 		started := c.containerStarted
 		c.cmu.Unlock()
