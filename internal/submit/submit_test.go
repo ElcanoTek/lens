@@ -298,3 +298,37 @@ func TestEnvFileValue(t *testing.T) {
 		t.Fatal("missing key found")
 	}
 }
+
+// Without --deep or --no-deep the request leaves deep_retry out, so the
+// job gets this Lens's config.json default; either flag is sent as is.
+func TestClientSendsDeepRetryOnlyWhenAsked(t *testing.T) {
+	for _, tc := range []struct {
+		flags []string
+		want  any
+		sent  bool
+	}{
+		{nil, nil, false},
+		{[]string{"--deep"}, true, true},
+		{[]string{"--no-deep"}, false, true},
+		{[]string{"--deep", "--no-deep"}, false, true},
+	} {
+		r, _, _ := testRunner(t)
+		entry := cliEntry(t, "sites.csv")
+		var req map[string]any
+		r.Sleep = func(time.Duration) {
+			raw, err := os.ReadFile(filepath.Join(entry, "request.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = json.Unmarshal(raw, &req)
+			_ = os.WriteFile(filepath.Join(entry, "result.json"), []byte(`{"job_id": "J1", "input_file": "sites.csv"}`), 0o600)
+		}
+		if code := r.Main(append([]string{"--entry", entry, "--input", "sites.csv"}, tc.flags...)); code != 0 {
+			t.Fatalf("%v: code %d", tc.flags, code)
+		}
+		got, sent := req["deep_retry"]
+		if sent != tc.sent || got != tc.want {
+			t.Errorf("%v: deep_retry %v (sent %v), want %v (sent %v)", tc.flags, got, sent, tc.want, tc.sent)
+		}
+	}
+}

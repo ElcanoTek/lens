@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -224,6 +223,10 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 	}
 	if !jobs.ValidMode(mode) {
 		seeOther(w, "/?error=Invalid+mode")
+		return
+	}
+	if s.deepModeOff(mode) {
+		redirectWithParams(w, param{"error", errDeepModeOff.Error()})
 		return
 	}
 
@@ -759,11 +762,15 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 
 // selectedFiles resolves a batch selection to existing regular files,
 // silently skipping unsafe names and the job-state file.
-func selectedFiles(dir, destination string, names []string) []string {
+// selectedFiles resolves the requested names to existing files in dir,
+// leaving out any whose sanitised name refused reports. The check runs on
+// the name as it resolves on disk: "x!progress.json" or a trailing space
+// sanitises to a name a check on the raw input would not see.
+func selectedFiles(dir string, names []string, refused func(safeName string) bool) []string {
 	var out []string
 	for _, name := range names {
 		safeName, err := jobs.SafeFilename(name)
-		if err != nil || jobs.IsProtectedOutput(destination, safeName) {
+		if err != nil || refused(safeName) {
 			continue
 		}
 		if path := filepath.Join(dir, safeName); isRegular(path) {
@@ -796,7 +803,8 @@ func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deleted := 0
-	for _, path := range selectedFiles(dir, destination, names) {
+	protected := func(name string) bool { return jobs.IsProtectedOutput(destination, name) }
+	for _, path := range selectedFiles(dir, names, protected) {
 		if os.Remove(path) == nil {
 			if destination == "outputs" && strings.HasSuffix(path, "_progress.json") {
 				jobs.RemoveProgressCache(path)
@@ -834,9 +842,7 @@ func (s *Server) handleBatchDownload(w http.ResponseWriter, r *http.Request) {
 		writeDetail(w, http.StatusBadRequest, "No files selected")
 		return
 	}
-	selected := selectedFiles(dir, destination, slices.DeleteFunc(slices.Clone(names), func(name string) bool {
-		return jobs.IsPrivateOutput(destination, filepath.Base(name))
-	}))
+	selected := selectedFiles(dir, names, func(name string) bool { return jobs.IsPrivateOutput(destination, name) })
 	if len(selected) == 0 {
 		writeDetail(w, http.StatusNotFound, "No valid files found")
 		return

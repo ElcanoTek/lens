@@ -797,7 +797,7 @@ func TestResultDownloadsDropCostColumn(t *testing.T) {
 	if resp, _ := h.get("/files/download/outputs/run_progress.json"); resp.StatusCode != 404 {
 		t.Fatalf("progress download: %d", resp.StatusCode)
 	}
-	_, data := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(withToken(url.Values{"destination": {"outputs"}, "filenames": {"run_output.csv", "run.log", "run_progress.json"}}, h.csrf()).Encode()), "application/x-www-form-urlencoded")
+	_, data := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(withToken(url.Values{"destination": {"outputs"}, "filenames": {"run_output.csv", "run.log", "run_progress.json", "run!progress.json", "run_progress.json ", "_jobs.json"}}, h.csrf()).Encode()), "application/x-www-form-urlencoded")
 	zr, err := zip.NewReader(strings.NewReader(data), int64(len(data)))
 	if err != nil || len(zr.File) != 2 {
 		t.Fatalf("zip: %v", err)

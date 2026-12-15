@@ -300,6 +300,19 @@ func TestDashboardJobsFollowTheDeepRetrySwitch(t *testing.T) {
 			t.Fatal(args)
 		}
 	}
+	// Deep scrape mode is headless Chrome for every site: the same switch
+	// keeps it off.
+	if resp := h.postForm("/jobs", url.Values{"input_file": {"a.csv"}, "mode": {"deep"}}); !strings.Contains(location(resp), "error=") {
+		t.Fatal("deep mode queued:", location(resp))
+	}
+	deepMode := h.spoolEntry("submit-deep-mode", []byte("Domain\nexample.com\n"), map[string]any{"mode": "deep"})
+	h.srv.ProcessSpoolOnce()
+	if msg, _ := spoolResult(t, deepMode)["error"].(string); msg == "" {
+		t.Fatal("spooled deep-mode job was queued")
+	}
+	if n := len(h.jobs()); n != 2 {
+		t.Fatalf("%d jobs, want the two non-deep ones", n)
+	}
 	_, page := h.get("/")
 	if !regexp.MustCompile(`<input type="checkbox" id="deep-retry-check" name="deep_retry" value="on" disabled>`).MatchString(page) {
 		t.Fatal("the deep retry checkbox is still offered")
@@ -312,9 +325,10 @@ func TestDashboardJobsFollowTheDeepRetrySwitch(t *testing.T) {
 	h.postForm("/jobs", url.Values{"input_file": {"a.csv"}, "deep_retry": {"off", "on"}})
 	h.postForm("/jobs", url.Values{"input_file": {"a.csv"}, "deep_retry": {"off"}})
 	h.postForm("/jobs", url.Values{"input_file": {"a.csv"}})
+	h.postForm("/jobs", url.Values{"input_file": {"a.csv"}, "mode": {"deep"}})
 	list := h.oldestFirst()
-	if len(list) != 3 || !list[0].DeepRetry || list[1].DeepRetry || !list[2].DeepRetry {
-		t.Fatalf("checked, unchecked, left out: %+v", list)
+	if len(list) != 4 || !list[0].DeepRetry || list[1].DeepRetry || !list[2].DeepRetry || list[3].Mode != "deep" {
+		t.Fatalf("checked, unchecked, left out, deep mode: %+v", list)
 	}
 	_, page = h.get("/")
 	if !regexp.MustCompile(`<input type="checkbox" id="deep-retry-check" name="deep_retry" value="on" checked>`).MatchString(page) {
