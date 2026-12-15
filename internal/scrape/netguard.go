@@ -205,20 +205,47 @@ func startEgressProxy(port int, allow func(netip.AddrPort) bool) (*egressProxy, 
 		// The request already names its destination (absolute URL and Host).
 		Rewrite:   func(*httputil.ProxyRequest) {},
 		Transport: transport,
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			var blocked *BlockedAddressError
-			if errors.As(err, &blocked) {
-				// Drop the connection without a response: Chrome fails the
-				// navigation (ERR_EMPTY_RESPONSE) instead of rendering a
-				// proxy error page as the site's content.
-				panic(http.ErrAbortHandler)
-			}
-			w.WriteHeader(http.StatusBadGateway)
+		// Any request the proxy cannot complete, refused by policy or a
+		// public host that is down, gets no response at all: see resetClient.
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			logRefusal(r.Host, err)
+			resetClient(w)
 		},
 	}
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
 	go func() { _ = p.srv.Serve(ln) }()
 	return p, nil
+}
+
+// logRefusal puts a policy refusal in the run log: Chrome reports only that
+// the connection failed, so the log is where the reason shows.
+func logRefusal(host string, err error) {
+	var blocked *BlockedAddressError
+	if errors.As(err, &blocked) {
+		log.Warn(fmt.Sprintf("Chrome egress proxy refused %s: %s", host, blocked.Error()))
+	}
+}
+
+// resetClient ends a plain-http request with a TCP reset instead of a
+// response. Chrome reports a reset as a failed navigation
+// (net::ERR_CONNECTION_RESET), so the deep pass records a failure, which is
+// what a direct connection to an unreachable host gives. Any response, a 502
+// included, and even a bare close (ERR_EMPTY_RESPONSE) are rendered as an
+// error page that WebDriver reports as a loaded page, which the deep pass
+// would take for the site's content.
+func resetClient(w http.ResponseWriter) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		panic(http.ErrAbortHandler)
+	}
+	conn, _, err := hj.Hijack()
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0) // close with RST, not FIN
+	}
+	_ = conn.Close()
 }
 
 // Port is the loopback port the proxy listens on.
@@ -257,6 +284,7 @@ func (p *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *egressProxy) tunnel(w http.ResponseWriter, r *http.Request) {
 	upstream, err := p.dialer.DialContext(r.Context(), "tcp", r.Host)
 	if err != nil {
+		logRefusal(r.Host, err)
 		var blocked *BlockedAddressError
 		if errors.As(err, &blocked) {
 			http.Error(w, blocked.Error(), http.StatusForbidden)

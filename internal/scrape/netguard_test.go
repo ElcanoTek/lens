@@ -6,6 +6,7 @@ package scrape
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/ElcanoTek/lens/internal/scrape/webdriver/wdtest"
@@ -218,6 +220,39 @@ func TestEgressProxyForwardsAllowedDestinations(t *testing.T) {
 		host := strings.TrimPrefix(strings.TrimPrefix(base, "http://"), "https://")
 		if resp.StatusCode != http.StatusOK || string(body) != host+" /page" {
 			t.Errorf("%s: %s %q", base, resp.Status, body)
+		}
+	}
+}
+
+// A plain-http request the proxy cannot complete (refused by policy, or a
+// public host that is down) is answered with a TCP reset, never a response:
+// Chrome reports a reset as a failed navigation (net::ERR_CONNECTION_RESET),
+// whereas any response, a 502 included, or a bare close renders as a page
+// the deep pass would take for the site.
+func TestEgressProxyResetsFailedPlainHTTPRequests(t *testing.T) {
+	down, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	downAddr := netip.MustParseAddrPort(down.Addr().String())
+	_ = down.Close() // nothing listens there now: the connection is refused
+	p, err := startEgressProxy(0, func(ap netip.AddrPort) bool { return ap == downAddr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	client := proxyClient(t, p)
+	for _, target := range []string{
+		"http://" + downAddr.String() + "/", // allowed, but down
+		"http://169.254.169.254/latest/",    // refused by policy
+	} {
+		resp, err := client.Get(target)
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("%s: got %s, want a reset connection", target, resp.Status)
+		}
+		if !errors.Is(err, syscall.ECONNRESET) {
+			t.Errorf("%s: %v, want a reset connection", target, err)
 		}
 	}
 }

@@ -441,7 +441,9 @@ host and does not map the gateway to the host's loopback, and Lens also checks
 where each page landed before reading it. A kept container
 (`deep_scrape_keep_container`) is labelled with its proxy port and replaced
 when a run cannot take that port over. Such a site fails with `refusing to
-connect to non-public address …` and goes on to the research fallback.
+connect to non-public address …` (in the deep pass, the browser sees a reset
+connection, `net::ERR_CONNECTION_RESET`, and the run log names the refusal)
+and goes on to the research fallback.
 
 ```bash
 podman ps --filter name=elcano-lens-chromedriver   # is it up?
