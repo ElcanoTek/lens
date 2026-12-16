@@ -1050,14 +1050,21 @@ applySegmentWidths(document);
 
     // CTV always researches, even when website fallback is disabled. Keep the
     // model enabled so the browser submits the selected value for either path.
+    // A disabled box is config.json's setting, not the user's choice: keep
+    // whatever they chose before (if anything), never record the disabled
+    // state, so the box follows config.json again once the pass is turned on.
+    const choice = (box, previous) => {
+      if (!box) return undefined;
+      return box.disabled ? previous : box.checked;
+    };
     const save = () => {
       try {
         window.localStorage.setItem(
           storageKey,
           JSON.stringify({
             model: modelSelect.value,
-            research: researchCheck.disabled && saved ? saved.research : researchCheck.checked,
-            deep: !deepCheck ? undefined : deepCheck.disabled && saved ? saved.deep : deepCheck.checked,
+            research: choice(researchCheck, saved ? saved.research : undefined),
+            deep: choice(deepCheck, saved ? saved.deep : undefined),
             researchModel: researchModelSelect ? researchModelSelect.value : undefined,
             modelEpoch,
             researchEpoch,

@@ -57,6 +57,9 @@ func TestHostAndProto(t *testing.T) {
 		{"query", req(local, "X-Forwarded-Host", "evil.example?x"), "", ""},
 		{"space", req(local, "X-Forwarded-Host", "evil example"), "", ""},
 		{"bad port", req(local, "X-Forwarded-Host", "lens.example.com:x"), "", ""},
+		{"signed port", req(local, "X-Forwarded-Host", "lens.example.com:+443"), "", ""},
+		{"port only", req(local, "X-Forwarded-Host", ":8080"), "", ""},
+		{"bracketed port only", req(local, "X-Forwarded-Host", "[]:8080"), "", ""},
 		{"unknown scheme", req(local, "X-Forwarded-Proto", "javascript"), "", ""},
 		{"absent", req(local), "", ""},
 	} {

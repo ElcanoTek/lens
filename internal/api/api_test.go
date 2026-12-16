@@ -452,9 +452,15 @@ func TestSettingsReportWhatTheRunUsesOnThisInstance(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.LLMModel = "vendor/configured-classifier"
 	h.cfg.DeepRetryEnabled = false
+	h.cfg.ResearchFallbackEnabled = false
 	raw := h.token()
 	created := h.postJob(raw, map[string]any{"items": []string{"a.com"}}).json(t)
 	settings := created["settings"].(map[string]any)
+	// A pass config.json turns off is recorded off, as the dashboard records
+	// it, so the run is held to it even if config.json changes before it starts.
+	if job, _ := h.manager.Get(created["id"].(string)); job.ResearchFallback || job.DeepRetry {
+		t.Fatalf("job recorded a pass config.json turns off: %+v", job)
+	}
 	if settings["llm_model"] != "vendor/configured-classifier" || settings["deep_retry"] != false ||
 		settings["research_model"] != h.cfg.ResearchModel || settings["content"] != "websites/apps" || settings["decision_model"] != nil {
 		t.Fatalf("settings = %v", settings)

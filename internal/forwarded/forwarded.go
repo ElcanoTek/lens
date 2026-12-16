@@ -94,8 +94,15 @@ func validHost(host string) bool {
 		port = strings.TrimPrefix(port, ":")
 	} else if i := strings.LastIndexByte(host, ':'); i >= 0 {
 		name, port = host[:i], host[i+1:]
+		if name == "" {
+			return false
+		}
 	}
 	if port != "" || strings.HasSuffix(host, ":") {
+		// Digits only: Atoi alone would take "+443".
+		if strings.Trim(port, "0123456789") != "" {
+			return false
+		}
 		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 			return false
 		}

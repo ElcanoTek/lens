@@ -339,7 +339,7 @@ func (a *API) CreateJob(r *http.Request, token *apitoken.Token, args map[string]
 	if err != nil {
 		return nil, err
 	}
-	researchFallback, err := optionalBool(args["research_fallback"], "research_fallback", true)
+	researchFallback, err := optionalBool(args["research_fallback"], "research_fallback", a.cfg.ResearchFallbackEnabled)
 	if err != nil {
 		return nil, err
 	}
