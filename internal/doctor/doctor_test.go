@@ -983,3 +983,74 @@ func TestDoctorNeverRunsAMarkedBinary(t *testing.T) {
 		}
 	}
 }
+
+// config.json is the service's file: doctor (root) reads it for the Chrome
+// image without hanging on a FIFO the service put in its place, and without
+// taking an image name from whatever a link there points at.
+func TestDoctorReadsConfigJSONWithoutFollowingOrBlocking(t *testing.T) {
+	t.Setenv("LENS_DEEP_SCRAPE_IMAGE", "")
+	podmanWorks := func(app string) *fakeHost {
+		f := &fakeHost{euid: 0, acct: selfAccount(), look: map[string]bool{"podman": true}}
+		f.run = func(opts RunOptions, argv []string) (int, string) {
+			if contains(argv, "podman") && opts.Dir == app {
+				return 0, ""
+			}
+			return 127, ""
+		}
+		return f
+	}
+	image := func(app string) Check {
+		done := make(chan Check, 1)
+		go func() {
+			done <- byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, podmanWorks(app).host(t.TempDir())))["chrome-image"]
+		}()
+		select {
+		case c := <-done:
+			return c
+		case <-time.After(10 * time.Second):
+			t.Fatal("doctor blocked reading config.json")
+		}
+		return Check{}
+	}
+
+	app := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(app, "config.json"), 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	if c := image(app); !strings.Contains(c.Detail, "standalone-chrome") {
+		t.Fatalf("FIFO config.json: chrome-image = %+v", c)
+	}
+
+	app = t.TempDir()
+	elsewhere := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, elsewhere, `{"deep_scrape_image": "attacker/image"}`, 0o600)
+	if err := os.Symlink(elsewhere, filepath.Join(app, "config.json")); err != nil {
+		t.Fatal(err)
+	}
+	if c := image(app); strings.Contains(c.Detail, "attacker") || !strings.Contains(c.Detail, "standalone-chrome") {
+		t.Fatalf("linked config.json: chrome-image = %+v", c)
+	}
+}
+
+// A database path whose directory is a link (LENS_ACCESS_DB=.../sub/x with
+// sub -> /etc) must not get a chown remedy either: it would act on the file
+// in the link's target directory.
+func TestDoctorGivesNoChownRemedyThroughALinkedDirectory(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("k"), 32))
+	etc := t.TempDir()
+	writeFile(t, filepath.Join(etc, "shadow"), "root:x\n", 0o640)
+	state := t.TempDir()
+	if err := os.Symlink(etc, filepath.Join(state, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(state, "sub", "shadow")
+	app := t.TempDir()
+	writeFile(t, filepath.Join(app, ".env"), "LENS_AUTH_MODE=central\nOPENROUTER_API_KEY=a\nAUTH_SIGNING_PUBKEY="+key+
+		"\nLENS_ACCESS_DB="+db+"\n", 0o600)
+	// Another account, so the real file's owner would earn a chown remedy.
+	f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
+	c := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))["access-db"]
+	if c.Status != StatusFail || strings.Contains(c.Detail, "chown lens") || !strings.Contains(c.Detail, "through a symlink") {
+		t.Fatalf("access-db = %+v", c)
+	}
+}

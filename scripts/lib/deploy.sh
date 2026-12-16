@@ -182,6 +182,16 @@ lens_take_release_files() {
     release+=(! -name "$name")
     state+=(-o -path "$app/$name")
   done
+  # No release ships a link directly in APP. One there (bin/ -> a directory
+  # the service filled, .venv -> /root) was planted: root would install
+  # through it (rollback's CLI copy of bin/lens) or copy through it (the
+  # snapshot of .venv/), so refuse before changing anything in APP.
+  found="$(find -P "$app" "${release[@]}" -type l -print -quit)" \
+    || { echo "could not check the release files in $app" >&2; return 1; }
+  if [[ -n "$found" ]]; then
+    echo "refusing to continue: $found is a symlink, which no release ships; inspect and remove it" >&2
+    return 1
+  fi
   # chown -P and chmod -R follow no link inside the trees; chmod would follow
   # one named on its command line, so links get only the chown.
   find -P "$app" "${release[@]}" -exec chown -R -P -- "$owner" {} + || return
@@ -309,8 +319,10 @@ lens_restore_release() {
   install -m 0644 "$backup/lens.service.previous" "$unit" || return
   # rm first: install/cp onto a symlink would write through it into bin/lens.
   rm -f "$cli" || return
-  # A binary the service owned before root took bin/ never becomes root's CLI.
-  if [[ -e "$app/bin/$LENS_SERVICE_OWNED_MARKER" || -L "$app/bin/$LENS_SERVICE_OWNED_MARKER" ]]; then
+  # A binary the service owned before root took bin/ never becomes root's
+  # CLI, and neither does one reached through a link.
+  if [[ -e "$app/bin/$LENS_SERVICE_OWNED_MARKER" || -L "$app/bin/$LENS_SERVICE_OWNED_MARKER" ||
+        -L "$app/bin" || -L "$app/bin/lens" ]]; then
     binary_ok=0
   fi
   if [[ -L "$backup/lens-cli.previous" && "$binary_ok" == 0 ]] ||

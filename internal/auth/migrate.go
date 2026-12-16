@@ -326,6 +326,20 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 	return true, syncDirectory(filepath.Dir(target))
 }
 
+// singleLink fails when f has another name: the service could have linked a
+// host file (/etc/shadow) into its own directory where fs.protected_hardlinks
+// is off, and root is about to chown and chmod f.
+func singleLink(f *os.File, name string) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+		return fmt.Errorf("refusing %s: it has %d hard links; copy it to a fresh file first", name, st.Nlink)
+	}
+	return nil
+}
+
 // adoptExistingTarget validates the database already at target and gives it
 // (and its WAL and shared-memory files, when present) to uid:gid, mode 0600.
 // SQLite opens a database's -wal and -shm by name and creates them when
@@ -355,7 +369,10 @@ func adoptExistingTarget(ctx context.Context, target string, uid, gid int) error
 		if err != nil {
 			return err
 		}
-		err = ownThrough(f, uid, gid)
+		err = singleLink(f, name)
+		if err == nil {
+			err = ownThrough(f, uid, gid)
+		}
 		if err == nil {
 			err = f.Chmod(0o600)
 		}

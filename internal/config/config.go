@@ -236,8 +236,14 @@ func LoadDotenv() {
 // OpenRouter key from the environment. A malformed config.json is reported
 // in Warnings and otherwise ignored, as the Python release did.
 func Load(path string) *Config {
+	return LoadFrom(path, os.ReadFile)
+}
+
+// LoadFrom is Load reading path with read: root (lens doctor) reads the
+// service's config.json without following a link or blocking on a FIFO.
+func LoadFrom(path string, read func(string) ([]byte, error)) *Config {
 	cfg := Default()
-	raw, err := os.ReadFile(path) //nolint:gosec // operator-chosen path
+	raw, err := read(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:

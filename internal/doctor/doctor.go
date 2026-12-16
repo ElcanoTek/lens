@@ -422,6 +422,14 @@ func (d *diagnosis) dbPerms(name, path string, fi FileInfo, acct Account) {
 			"remove it and restore the database from a backup (do not chown or chmod it)", false)
 		return
 	}
+	// A link above it (LENS_ACCESS_DB=/var/lib/lens/sub/x with sub -> /etc)
+	// would carry a chown remedy into another directory just the same.
+	dir := filepath.Clean(filepath.Dir(path))
+	if resolved, err := filepath.EvalSymlinks(dir); err != nil || resolved != dir {
+		d.add(name, false, "", path+" is reached through a symlink ("+dir+" is not a real directory); "+
+			"point it at a real path under /var/lib/lens (do not chown or chmod it)", false)
+		return
+	}
 	if fi.UID != acct.UID || fi.Mode&0o600 != 0o600 {
 		d.add(name, false, "", fmt.Sprintf("chown %[1]s:%[1]s %[2]s && chmod 600 %[2]s; the service must read and write it", d.opts.User, path), false)
 		return
@@ -554,7 +562,11 @@ func (d *diagnosis) podman() {
 	}
 	image := strings.TrimSpace(os.Getenv("LENS_DEEP_SCRAPE_IMAGE"))
 	if image == "" {
-		image = config.Load(d.app("config.json")).DeepScrapeImage
+		// The service's file (it owned /opt/lens before lens update): never
+		// through a link, a FIFO or an endless device in its place.
+		image = config.LoadFrom(d.app("config.json"), func(p string) ([]byte, error) {
+			return pathguard.ReadRegular(p, maxStateFile)
+		}).DeepScrapeImage
 	}
 	d.add("chrome-image", podman(defaultCommandTimeout, "image", "exists", image) == 0,
 		image+" present",

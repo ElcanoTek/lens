@@ -167,19 +167,12 @@ func TestDeployNeverHandsTheAppDirToTheServiceUser(t *testing.T) {
 func TestSecureAppDirTakesTheReleaseFilesButNotTheState(t *testing.T) {
 	requireTools(t, "find")
 	app := t.TempDir()
-	outside := t.TempDir()
 	tree(t, app, map[string]string{"bin/lens": "v1", "static/main.js": "js", "managed-files/run.csv": "x",
 		"data/access.db": "db", "config.json": "{}", "lens.log": "log"})
 	for _, rel := range []string{"bin/lens", "static", "managed-files/run.csv", "data/access.db", "config.json", "lens.log"} {
 		if err := os.Chmod(filepath.Join(app, rel), 0o777); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.Chmod(outside, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(app, "planted")); err != nil {
-		t.Fatal(err)
 	}
 	r := bash(t, `source "$1"; me="$(id -un):$(id -gn)"; lens_secure_app_dir "$2" "$(id -un)" "$me"`, []string{lib(t), app})
 	if r.code != 0 {
@@ -191,8 +184,37 @@ func TestSecureAppDirTakesTheReleaseFilesButNotTheState(t *testing.T) {
 			t.Errorf("%s mode = %v, want %v", rel, got, want)
 		}
 	}
-	if got := modeOf(t, outside); got != 0o777 {
-		t.Fatalf("followed the planted link: %s is %v", outside, got)
+}
+
+// No release ships a link directly in /opt/lens. One there was planted:
+// bin -> a directory the service filled would become root's CLI on rollback,
+// .venv -> /root would be copied into the snapshot. Refused, nothing taken
+// and nothing followed.
+func TestSecureAppDirRefusesALinkedReleaseEntry(t *testing.T) {
+	for _, name := range []string{"bin", ".venv", "static"} {
+		app := t.TempDir()
+		outside := t.TempDir()
+		write(t, filepath.Join(outside, "lens"), "#!/bin/sh\necho payload\n", 0o777)
+		write(t, filepath.Join(app, "web/main.js"), "js", 0o666)
+		if err := os.Chmod(filepath.Join(outside, "lens"), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(app, "web/main.js"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(app, name)); err != nil {
+			t.Fatal(err)
+		}
+		r := bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app})
+		if r.code == 0 || !strings.Contains(r.stderr, filepath.Join(app, name)+" is a symlink") {
+			t.Fatalf("%s: %d %s", name, r.code, r.stderr)
+		}
+		if modeOf(t, filepath.Join(app, "web/main.js")) != 0o666 || modeOf(t, filepath.Join(outside, "lens")) != 0o777 {
+			t.Fatalf("%s: changed files before refusing", name)
+		}
+		if exists(filepath.Join(outside, ".service-owned")) {
+			t.Fatalf("%s: wrote through the link", name)
+		}
 	}
 }
 
@@ -1136,5 +1158,36 @@ func TestRestoreNeverInstallsAMarkedBinaryAsTheCLI(t *testing.T) {
 	}
 	if !strings.Contains(r.stderr, "not restoring "+cli) || readFile(t, unit) != "unit" || readFile(t, filepath.Join(live, "bin/lens")) != "planted" {
 		t.Fatalf("restore: %s", r.stderr)
+	}
+}
+
+// Rollback never copies a binary reached through a link into root's CLI,
+// marker or not.
+func TestRestoreNeverInstallsALinkedBinaryAsTheCLI(t *testing.T) {
+	requireTools(t, "rsync")
+	for _, linked := range []string{"bin", "bin/lens"} {
+		dir := t.TempDir()
+		live, backup := filepath.Join(dir, "live"), filepath.Join(dir, "backup")
+		unit, cli := filepath.Join(dir, "unit"), filepath.Join(dir, "cli")
+		payload := filepath.Join(t.TempDir(), "evil")
+		write(t, filepath.Join(payload, "lens"), "planted", 0o755)
+		tree(t, live, map[string]string{"bin/lens": "v2"})
+		tree(t, backup, map[string]string{"lens.service.previous": "unit"})
+		if linked == "bin" {
+			if err := os.Symlink(payload, filepath.Join(backup, "bin")); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.MkdirAll(filepath.Join(backup, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		} else if err := os.Symlink(filepath.Join(payload, "lens"), filepath.Join(backup, "bin/lens")); err != nil {
+			t.Fatal(err)
+		}
+		r := bash(t, `source "$1"; export LENS_BIN_OWNER="$(id -un):$(id -gn)"; lens_restore_release "$2" "$3" "$4" "$5"`, []string{lib(t), live, backup, unit, cli})
+		if r.code != 0 {
+			t.Fatalf("%s: %s", linked, r.stderr)
+		}
+		if _, err := os.Lstat(cli); err == nil {
+			t.Fatalf("linked %s: installed %q as the CLI", linked, readFile(t, cli))
+		}
 	}
 }

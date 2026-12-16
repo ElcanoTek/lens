@@ -525,3 +525,25 @@ func TestLegacyEnvRewriteRefusesADirectoryUnderOneOthersCanWrite(t *testing.T) {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
 }
+
+// Root re-owns access.db, -wal and -shm in the service's directory: never a
+// file with another name, which could be a host file the service linked in
+// where fs.protected_hardlinks is off (here: a file of the test's own).
+func TestExistingTargetRefusesAHardLinkedSideFile(t *testing.T) {
+	_, target := migratePaths(t)
+	createMarkerDB(t, target, "live")
+	victim := filepath.Join(t.TempDir(), "shadow")
+	if err := os.WriteFile(victim, []byte("root:x\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(victim, target+"-shm"); err != nil {
+		t.Skipf("cannot hard-link here: %v", err)
+	}
+	_, err := MigrateAccessDatabase(context.Background(), filepath.Join(t.TempDir(), "absent.db"), target, os.Getuid(), os.Getgid())
+	if err == nil || !strings.Contains(err.Error(), "hard links") {
+		t.Fatalf("err = %v", err)
+	}
+	if modeOf(t, victim) != 0o640 {
+		t.Fatalf("victim mode changed to %v", modeOf(t, victim))
+	}
+}

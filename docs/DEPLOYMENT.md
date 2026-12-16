@@ -579,9 +579,11 @@ directory is not sticky. So:
 - `lens doctor` runs as root, so it does not run `bin/lens --version` or
   `git` where the service account could have changed them, or where it
   cannot tell, and says so. It reads `.env`, `.deployed-revision` and the
-  job queue without following a link or blocking on a FIFO, and flags a
-  link in place of `.env` or a database instead of printing a `chown` that
-  would act on the link's target.
+  job queue and `config.json` without following a link or blocking on a
+  FIFO, and flags a link in place of `.env` or a database, or in a database's
+  directory, instead of printing a `chown` that would act on the link's
+  target. `migrate-access-db` refuses to re-own a database, `-wal` or `-shm`
+  file with another hard link.
 - `/var/lib/lens` is the service's (`lens:lens 0750`). `migrate-access-db`
   (root, during bootstrap and update) reads the legacy database, checks an
   existing one and owns either only through descriptors that do not follow
@@ -612,6 +614,9 @@ been the service's (it, `bin/` or `/opt/lens` was not root's, or was
 writable by others) `bin/.service-owned` marks it: update's version check,
 `lens doctor` and rollback's CLI install never run or install a marked
 binary, and the update's swap (or bootstrap) replaces `bin/` and the marker.
+No release ships a symlink directly in `/opt/lens`, so the update refuses one
+there (a planted `bin` or `.venv` link) before changing anything, and
+rollback never installs a `bin/lens` reached through a link as the CLI.
 `managed-files`, `data/`, `.env`, `config.json` and run files keep their
 owner, path and contents. The
 update refuses to continue, with the live install untouched, when `.env`, or
