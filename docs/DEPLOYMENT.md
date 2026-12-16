@@ -568,20 +568,29 @@ directory is not sticky. So:
 - `/opt/lens` itself, `bin/`, the release tree and `/opt/lens-src` are root's
   (`0755`, nothing writable by anyone else). `lens update`, `lens rebuild`
   and `lens host` re-run as root and refuse, before running any script from
-  it, a source checkout the service account owns or can write (or a
-  directory above it); bootstrap and update then take a checkout only an
-  operator's account owned (as `rsync -a` seeding left it) for root
-  (`lens_claim_source_tree`). Fix a refused one with
+  it, a source checkout the service account owns or can write (through its
+  primary or a supplementary group), or one it could swap on the way there
+  (a directory above it, or a link it owns in a sticky directory such as
+  `/tmp`); bootstrap (before it syncs into the checkout) and update then
+  take a checkout only an operator's account owned (as `rsync -a` seeding
+  left it) for root (`lens_claim_source_tree`). Fix a refused one with
   `chown -R root:root /opt/lens-src && chmod -R go-w /opt/lens-src`, after
   checking nothing in it was changed.
 - `lens doctor` runs as root, so it does not run `bin/lens --version` or
-  `git` where the service account could have changed them, and says so.
+  `git` where the service account could have changed them, or where it
+  cannot tell, and says so.
 - `/var/lib/lens` is the service's (`lens:lens 0750`). `migrate-access-db`
-  (root, during bootstrap and update) reads the legacy database and owns the
-  new one only through descriptors that do not follow links, and does its
-  SQLite work in a private temporary directory.
-- `lens env set` keeps `.env`'s owner and mode, and refuses a directory
-  another account can write.
+  (root, during bootstrap and update) reads the legacy database, checks an
+  existing one and owns either only through descriptors that do not follow
+  links, and does all its SQLite work on copies in a private temporary
+  directory (SQLite on the real file would leave a root-owned `-shm`). It
+  rewrites a legacy `LENS_ACCESS_DB` in `.env` the same way.
+- `lens env show`, `env set` and bootstrap's `env dump0` read `.env` without
+  following a link; `env set` keeps its owner and mode, and refuses a
+  directory another account can write.
+- Rollback snapshots (`/opt/lens.rollback.*`) and what rollback restores from
+  them are root's with no group or world write, whoever owned the release
+  files when the snapshot was taken.
 - The service keeps only what it writes: `managed-files/` and rootless
   Podman's `.local/`, `.config/` and `.cache/` (its `$HOME` is `/opt/lens`).
   Root never chowns into them recursively.
@@ -591,7 +600,10 @@ directory is not sticky. So:
 
 Bootstrap and every update apply this first (`lens_secure_app_dir` in
 `scripts/lib/deploy.sh`), so the first update of a box installed by an older
-release converts it in place; `managed-files` keeps its path and contents. The
+release converts it in place: the release files the service owned become
+root's before root snapshots or reads them (`lens_take_release_files`), and
+`managed-files`, `data/`, `.env`, `config.json` and run files keep their
+owner, path and contents. The
 update refuses to continue, with the live install untouched, when `.env`, or
 one of the service's directories, is a symlink or (for `.env`) has extra hard
 links. `lens env edit` refuses a `.env` that is a link or sits in a directory

@@ -417,10 +417,17 @@ func (d *diagnosis) release() {
 	// its .git/config could name an fsmonitor, a hook or a filter that git
 	// would run, so look before running git there at all, and keep hooks
 	// and fsmonitor off regardless (as lens_git does).
+	// A tree that cannot be checked is not run either.
 	if acct := d.serviceAccount(); acct != nil {
-		if p, err := ServiceWritablePath(src, *acct); err == nil && p != "" {
-			remedy := fmt.Sprintf("Not checked: the service account %s can write %s, so root will not run git in %s; "+
+		remedy := ""
+		switch p, err := ServiceWritablePath(src, *acct); {
+		case err != nil:
+			remedy = fmt.Sprintf("Not checked: cannot check who can write %s (%v), so root will not run git in it", src, err)
+		case p != "":
+			remedy = fmt.Sprintf("Not checked: the service account %s can write %s, so root will not run git in %s; "+
 				"check nothing in it was changed, then run: chown -R root:root %[3]s && chmod -R go-w %[3]s", d.opts.User, p, src)
+		}
+		if remedy != "" {
 			d.add("release", false, "", remedy, false)
 			d.add("checkout", false, "", remedy, false)
 			return

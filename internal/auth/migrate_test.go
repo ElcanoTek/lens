@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -412,5 +414,93 @@ func TestMigrationKeepsWritesStillInTheLegacyWAL(t *testing.T) {
 	}
 	if got := readMarker(t, target); got != "in-the-wal" {
 		t.Fatalf("marker = %q", got)
+	}
+}
+
+// SQLite creates a WAL database's -shm by name when it opens one, so root
+// checking the service's existing database in place would leave a root-owned
+// access.db-shm the service cannot open. The check runs on a private copy.
+func TestExistingWALDatabaseIsCheckedWithoutTouchingItsDirectory(t *testing.T) {
+	_, target := migratePaths(t)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{"PRAGMA journal_mode=WAL", "CREATE TABLE state (marker TEXT NOT NULL)", "INSERT INTO state(marker) VALUES ('live')"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Lstat(target + suffix); !errors.Is(err, fs.ErrNotExist) {
+			t.Skipf("closing left %s behind (%v)", suffix, err)
+		}
+	}
+	if migrated, err := MigrateAccessDatabase(context.Background(), filepath.Join(t.TempDir(), "absent.db"), target, os.Getuid(), os.Getgid()); err != nil || migrated {
+		t.Fatalf("migrate %v %v", migrated, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("the state directory holds %v; want only access.db", names)
+	}
+	if modeOf(t, target) != 0o600 || readMarker(t, target) != "live" {
+		t.Fatalf("target mode %v", modeOf(t, target))
+	}
+}
+
+// Root rewrites the env file: never through a link in its place, and only in
+// a directory no other account can write, where nothing can swap the new
+// file before the rename.
+func TestLegacyEnvRewriteRefusesALinkAndASharedDirectory(t *testing.T) {
+	const legacy, target = "/opt/lens/data/access.db", "/var/lib/lens/access.db"
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "shadow")
+	if err := os.WriteFile(victim, []byte("LENS_ACCESS_DB="+legacy+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envFile := filepath.Join(dir, ".env")
+	if err := os.Symlink(victim, envFile); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := RewriteLegacyEnvPath(envFile, legacy, target); err == nil || changed || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("linked env file: changed=%v err=%v", changed, err)
+	}
+	if _, _, err := ConfiguredAccessPath(envFile); err == nil {
+		t.Fatal("ConfiguredAccessPath read through a link")
+	}
+	if raw, _ := os.ReadFile(victim); string(raw) != "LENS_ACCESS_DB="+legacy+"\n" {
+		t.Fatalf("link target changed: %q", raw)
+	}
+
+	shared := t.TempDir()
+	envFile = filepath.Join(shared, ".env")
+	if err := os.WriteFile(envFile, []byte("LENS_ACCESS_DB="+legacy+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := RewriteLegacyEnvPath(envFile, legacy, target); err == nil || changed || !strings.Contains(err.Error(), "another account can write") {
+		t.Fatalf("shared directory: changed=%v err=%v", changed, err)
+	}
+	if err := os.Chmod(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := RewriteLegacyEnvPath(envFile, legacy, target); err != nil || !changed {
+		t.Fatalf("own directory: changed=%v err=%v", changed, err)
+	}
+	if modeOf(t, envFile) != 0o640 {
+		t.Fatalf("mode = %v", modeOf(t, envFile))
 	}
 }

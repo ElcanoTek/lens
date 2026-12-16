@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
 
+	"github.com/ElcanoTek/lens/internal/doctor"
 	"github.com/ElcanoTek/lens/internal/dotenv"
 )
 
@@ -68,10 +70,16 @@ func (c *CLI) missingEnv() int {
 	return 1
 }
 
+// envShow runs as root, so it reads .env through openEnvFile: a link or a
+// FIFO the service account put in its place is refused, not followed.
 func (c *CLI) envShow() int {
-	raw, err := os.ReadFile(c.envFile())
-	if err != nil {
+	raw, _, err := readEnvFile(c.envFile())
+	if errors.Is(err, fs.ErrNotExist) {
 		return c.missingEnv()
+	}
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env: %v\n", err)
+		return 1
 	}
 	if err := RedactEnv(c.Stdout, bytes.NewReader(raw)); err != nil {
 		fmt.Fprintf(c.Stderr, "lens env: %v\n", err)
@@ -126,7 +134,7 @@ func (c *CLI) envEdit() int {
 		return c.missingEnv()
 	}
 	name := c.serviceUser()
-	uid, gid, err := c.LookupUser(name)
+	acct, err := c.LookupUser(name)
 	if err != nil {
 		fmt.Fprintf(c.Stderr, "lens env edit: service account %q missing: %v\n", name, err)
 		return 1
@@ -135,7 +143,7 @@ func (c *CLI) envEdit() int {
 	// the name has to stay the real file throughout: the service account
 	// must not be able to write the directory (it could swap .env for a link
 	// to /etc/shadow mid-edit), and .env must not be a link already.
-	if err := serviceCannotWrite(filepath.Dir(path), name, uid, gid); err != nil {
+	if err := serviceCannotWrite(filepath.Dir(path), name, acct); err != nil {
 		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
 		return 1
 	}
@@ -157,7 +165,7 @@ func (c *CLI) envEdit() int {
 		return 1
 	}
 	defer func() { _ = f.Close() }()
-	if err := c.Own(f, 0, gid, envMode); err != nil {
+	if err := c.Own(f, 0, acct.GID, envMode); err != nil {
 		fmt.Fprintf(c.Stderr, "lens env edit: chown root:%s and chmod %o %s: %v\n", name, envMode, path, err)
 		return 1
 	}
@@ -200,8 +208,9 @@ func openEnvFile(path string) (*os.File, error) {
 }
 
 // serviceCannotWrite fails unless dir is a directory the service account
-// (uid, gid) cannot write to, i.e. cannot add, rename or replace names in.
-func serviceCannotWrite(dir, name string, uid, gid int) error {
+// acct cannot write to (through its primary or a supplementary group
+// included), i.e. cannot add, rename or replace names in.
+func serviceCannotWrite(dir, name string, acct doctor.Account) error {
 	fi, err := os.Stat(dir)
 	if err != nil {
 		return err
@@ -210,8 +219,7 @@ func serviceCannotWrite(dir, name string, uid, gid int) error {
 	if !fi.IsDir() || !ok {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
-	perm := fi.Mode().Perm()
-	if int(st.Uid) == uid || (int(st.Gid) == gid && perm&0o020 != 0) || perm&0o002 != 0 {
+	if doctor.ServiceCanWrite(doctor.FileInfo{Mode: fi.Mode(), IsDir: true, UID: int(st.Uid), GID: int(st.Gid)}, acct) {
 		return fmt.Errorf("refusing: the service account %s can write %s, so it could swap .env for a link "+
 			"root would follow; run lens update, which makes the directory root's", name, dir)
 	}
@@ -226,8 +234,14 @@ func sysStat(fi os.FileInfo) (*syscall.Stat_t, bool) {
 	return st, ok
 }
 
+// envDump0 runs as root (bootstrap), so it reads path the same way.
 func (c *CLI) envDump0(path string) int {
-	pairs, err := dotenv.ValuesFile(path, false)
+	raw, _, err := readEnvFile(path)
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env dump0: %v\n", err)
+		return 1
+	}
+	pairs, err := dotenv.Values(bytes.NewReader(raw), false)
 	if err != nil {
 		fmt.Fprintf(c.Stderr, "lens env dump0: %v\n", err)
 		return 1

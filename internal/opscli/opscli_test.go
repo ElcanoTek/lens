@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ElcanoTek/lens/internal/doctor"
 	"github.com/ElcanoTek/lens/internal/dotenv"
 )
 
@@ -38,11 +39,11 @@ func newHarness(t *testing.T, euid int, env map[string]string) *harness {
 		Getenv:    func(k string) string { return env[k] },
 		LookupEnv: func(k string) (string, bool) { v, ok := env[k]; return v, ok },
 		Geteuid:   func() int { return euid },
-		LookupUser: func(name string) (int, int, error) {
+		LookupUser: func(name string) (doctor.Account, error) {
 			if name != "lens" {
-				return 0, 0, errors.New("unknown user")
+				return doctor.Account{}, errors.New("unknown user")
 			}
-			return 987, 986, nil
+			return doctor.Account{UID: 987, GID: 986}, nil
 		},
 		Executable: func() (string, error) { return "/opt/lens/bin/lens", nil },
 		Exec: func(argv, _ []string, dir string) error {
@@ -169,6 +170,75 @@ func TestRootScriptsRefuseACheckoutTheServiceCanWrite(t *testing.T) {
 				t.Fatalf("%s: stderr = %q, want %q", cmd, h.stderr.String(), want)
 			}
 		}
+	}
+}
+
+// A supplementary group of the service account is as good as its primary
+// one for writing a group-writable script or .env directory.
+func TestRootRefusesWhatTheServiceWritesThroughASupplementaryGroup(t *testing.T) {
+	src := t.TempDir()
+	script := filepath.Join(src, "scripts/update.sh")
+	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(src, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The files are the test account's group's; the service is in it only
+	// as a supplementary member.
+	service := func(string) (doctor.Account, error) {
+		return doctor.Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1, Groups: []int{os.Getgid()}}, nil
+	}
+	h := newHarness(t, 0, map[string]string{"LENS_SRC_DIR": src})
+	h.LookupUser = service
+	if code := h.Main("update", nil); code != 0 || len(h.execs) != 1 {
+		t.Fatalf("clean checkout: code=%d execs=%v stderr=%q", code, h.execs, h.stderr.String())
+	}
+	if err := os.Chmod(script, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	h = newHarness(t, 0, map[string]string{"LENS_SRC_DIR": src})
+	h.LookupUser = service
+	if code := h.Main("update", nil); code != 1 || len(h.execs) != 0 || !strings.Contains(h.stderr.String(), "can write "+script) {
+		t.Fatalf("group-writable script: code=%d execs=%v stderr=%q", code, h.execs, h.stderr.String())
+	}
+
+	app, _, editor := envEditBox(t)
+	if err := os.WriteFile(filepath.Join(app, ".env"), []byte("K=v\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(app, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	h = newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
+	h.LookupUser = service
+	if code := h.Main("env", []string{"edit"}); code != 1 || len(h.runs) != 0 || !strings.Contains(h.stderr.String(), "can write "+app) {
+		t.Fatalf("group-writable app dir: code=%d runs=%v stderr=%q", code, h.runs, h.stderr.String())
+	}
+}
+
+// Root reads .env for env show and env dump0 without following a link the
+// service account could have put in its place.
+func TestEnvShowAndDump0RefuseALinkedEnvFile(t *testing.T) {
+	app := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "shadow")
+	if err := os.WriteFile(secret, []byte("root=$6$hash\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := filepath.Join(app, ".env")
+	if err := os.Symlink(secret, env); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app})
+	if code := h.Main("env", []string{"show"}); code != 1 || h.stdout.Len() != 0 || !strings.Contains(h.stderr.String(), "symlink") {
+		t.Fatalf("show: code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	h = newHarness(t, 0, nil)
+	if code := h.Main("env", []string{"dump0", env}); code != 1 || h.stdout.Len() != 0 || !strings.Contains(h.stderr.String(), "symlink") {
+		t.Fatalf("dump0: code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
 }
 
@@ -343,7 +413,7 @@ func TestEnvEditRefusesADirectoryTheServiceUserCanWrite(t *testing.T) {
 	}
 	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
 	// The test's own account plays the service user, so it owns the app dir.
-	h.LookupUser = func(string) (int, int, error) { return os.Getuid(), os.Getgid(), nil }
+	h.LookupUser = func(string) (doctor.Account, error) { return doctor.Account{UID: os.Getuid(), GID: os.Getgid()}, nil }
 	if code := h.Main("env", []string{"edit"}); code != 1 || len(h.owns) != 0 || len(h.runs) != 0 ||
 		!strings.Contains(h.stderr.String(), "can write "+app) {
 		t.Fatalf("code %d owns %v runs %v stderr %q", code, h.owns, h.runs, h.stderr.String())

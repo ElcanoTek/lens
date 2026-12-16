@@ -29,9 +29,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -61,10 +59,11 @@ var serviceUserEnv = []string{
 // CLI holds every side effect of the operator commands. New fills each field
 // with the real implementation; tests replace them.
 type CLI struct {
-	Getenv     func(string) string
-	LookupEnv  func(string) (string, bool)
-	Geteuid    func() int
-	LookupUser func(name string) (uid, gid int, err error)
+	Getenv    func(string) string
+	LookupEnv func(string) (string, bool)
+	Geteuid   func() int
+	// LookupUser returns the account with its supplementary groups.
+	LookupUser func(name string) (doctor.Account, error)
 	Executable func() (string, error)
 	// Exec replaces the current process with argv (resolved on PATH), after
 	// changing to dir when dir is not empty. It returns only on failure.
@@ -91,7 +90,7 @@ func New() *CLI {
 		Getenv:     os.Getenv,
 		LookupEnv:  os.LookupEnv,
 		Geteuid:    os.Geteuid,
-		LookupUser: lookupUser,
+		LookupUser: doctor.LookupAccount,
 		Executable: executable,
 		Exec:       execReplace,
 		LookPath:   exec.LookPath,
@@ -222,11 +221,11 @@ func (c *CLI) haveCheckout() bool {
 // service changed. No service account means nothing to guard against.
 func (c *CLI) trustedCheckout() bool {
 	name, src := c.serviceUser(), c.srcDir()
-	uid, gid, err := c.LookupUser(name)
+	acct, err := c.LookupUser(name)
 	if err != nil {
 		return true
 	}
-	p, err := doctor.ServiceWritablePath(src, doctor.Account{UID: uid, GID: gid})
+	p, err := doctor.ServiceWritablePath(src, acct)
 	switch {
 	case err != nil:
 		fmt.Fprintf(c.Stderr, "lens: cannot check the source checkout %s: %v\n", src, err)
@@ -274,12 +273,12 @@ func (c *CLI) exec(argv []string, dir string) int {
 // AsServiceUser is the method form of the package-level AsServiceUser.
 func (c *CLI) AsServiceUser(args []string) (done bool, code int) {
 	name := c.serviceUser()
-	uid, _, err := c.LookupUser(name)
+	acct, err := c.LookupUser(name)
 	if err != nil {
 		fmt.Fprintf(c.Stderr, "lens: service account %q missing — run bootstrap.sh\n", name)
 		return true, 1
 	}
-	if c.Geteuid() == uid {
+	if c.Geteuid() == acct.UID {
 		return false, 0
 	}
 	exe, err := c.Executable()
@@ -352,20 +351,6 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func lookupUser(name string) (uid, gid int, err error) {
-	u, err := user.Lookup(name)
-	if err != nil {
-		return 0, 0, err
-	}
-	if uid, err = strconv.Atoi(u.Uid); err != nil {
-		return 0, 0, err
-	}
-	if gid, err = strconv.Atoi(u.Gid); err != nil {
-		return 0, 0, err
-	}
-	return uid, gid, nil
 }
 
 // executable is the binary's real path, for re-executions. Deploys install

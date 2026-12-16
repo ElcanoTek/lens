@@ -46,17 +46,6 @@ func ownerOf(info fs.FileInfo) (int, int, bool) {
 	return int(st.Uid), int(st.Gid), true
 }
 
-func ensureOwner(path string, uid, gid int) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if u, g, ok := ownerOf(info); ok && (u != uid || g != gid) {
-		return os.Chown(path, uid, gid)
-	}
-	return nil
-}
-
 // ownThrough gives the open file f to uid:gid when it is not theirs already:
 // through the descriptor, so a name swapped in the meantime cannot redirect
 // it. Root runs migrate-access-db, and the state directory is the service
@@ -91,6 +80,25 @@ func openNoFollow(path, what string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// onlyMineToWrite fails unless dir is a directory (not a link) the effective
+// user owns and no group or other account can write: root renames a file it
+// wrote into dir, and anyone else who could write dir could swap that file.
+func onlyMineToWrite(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	u, _, ok := ownerOf(info)
+	if !info.IsDir() || !ok {
+		return fmt.Errorf("refusing: %s is not a directory", dir)
+	}
+	if u != os.Geteuid() || info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("refusing to rewrite the env file: another account can write %s; "+
+			"run lens update, which makes it root's 0755", dir)
+	}
+	return nil
 }
 
 // copyNoFollow copies the regular file at src (see openNoFollow) to a new
@@ -243,18 +251,7 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 		if !info.Mode().IsRegular() {
 			return false, fmt.Errorf("access database target is not a regular file: %s", target)
 		}
-		if err := validateDatabase(ctx, target); err != nil {
-			return false, err
-		}
-		f, err := openNoFollow(target, "access database target")
-		if err != nil {
-			return false, err
-		}
-		defer func() { _ = f.Close() }()
-		if err := ownThrough(f, uid, gid); err != nil {
-			return false, err
-		}
-		return false, f.Chmod(0o600)
+		return false, adoptExistingTarget(ctx, target, uid, gid)
 	}
 	info, err := os.Lstat(legacy)
 	if err == nil && info.Mode()&fs.ModeSymlink != 0 {
@@ -331,12 +328,69 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 	return true, syncDirectory(filepath.Dir(target))
 }
 
-// readTextFile is Python's Path.read_text(): UTF-8 with universal newlines.
-func readTextFile(path string) (string, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // operator-supplied deployment path
+// adoptExistingTarget validates the database already at target and gives it
+// (and its WAL and shared-memory files, when present) to uid:gid, mode 0600.
+// SQLite opens a database's -wal and -shm by name and creates them when
+// missing, so it never runs on target itself: root would create root-owned
+// files the service then cannot open. It checks a private copy instead.
+func adoptExistingTarget(ctx context.Context, target string, uid, gid int) error {
+	private, err := os.MkdirTemp("", "lens-migrate-access-db-*")
 	if err != nil {
-		return "", err
+		return err
 	}
+	defer func() { _ = os.RemoveAll(private) }()
+	check := filepath.Join(private, "access.db")
+	if err := copyNoFollow(target, check, "access database target"); err != nil {
+		return err
+	}
+	if err := copyNoFollow(target+"-wal", check+"-wal", "access database WAL"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := validateDatabase(ctx, check); err != nil {
+		return err
+	}
+	for _, name := range []string{target, target + "-wal", target + "-shm"} {
+		f, err := openNoFollow(name, "access database target")
+		if errors.Is(err, fs.ErrNotExist) && name != target {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		err = ownThrough(f, uid, gid)
+		if err == nil {
+			err = f.Chmod(0o600)
+		}
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readTextFile is Python's Path.read_text(): UTF-8 with universal newlines.
+// Root runs migrate-access-db, so the file is read through openNoFollow and
+// its description (owner, mode) comes from the same descriptor.
+func readTextFile(path string) (string, fs.FileInfo, error) {
+	f, err := openNoFollow(path, "env file")
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return "", nil, err
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", nil, err
+	}
+	text, err := decodeText(path, data)
+	return text, info, err
+}
+
+func decodeText(path string, data []byte) (string, error) {
 	if !utf8.Valid(data) {
 		return "", fmt.Errorf("%s is not valid UTF-8", path)
 	}
@@ -363,9 +417,12 @@ func splitLinesKeepEnds(text string) []string {
 	return lines
 }
 
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+// envFileAbsent reports whether there is no env file to read at path: nothing
+// there, or something other than a regular file or a link (Python's
+// is_file()). A link is not absent: readTextFile refuses it.
+func envFileAbsent(path string) bool {
+	info, err := os.Lstat(path)
+	return err != nil || (!info.Mode().IsRegular() && info.Mode()&fs.ModeSymlink == 0)
 }
 
 func unquoteShellValue(value string) (string, bool) {
@@ -381,10 +438,10 @@ func unquoteShellValue(value string) (string, bool) {
 // that is not exactly one shell word is an error: guessing could migrate to
 // the wrong place.
 func ConfiguredAccessPath(envFile string) (string, bool, error) {
-	if !isRegularFile(envFile) {
+	if envFileAbsent(envFile) {
 		return "", false, nil
 	}
-	text, err := readTextFile(envFile)
+	text, _, err := readTextFile(envFile)
 	if err != nil {
 		return "", false, err
 	}
@@ -406,11 +463,15 @@ func ConfiguredAccessPath(envFile string) (string, bool, error) {
 // RewriteLegacyEnvPath rewrites only Lens's generated legacy default
 // (LENS_ACCESS_DB=<legacy>) to target, atomically and preserving the file's
 // mode and owner; custom paths are left alone. True when the file changed.
+// Root runs it: the env file is read without following a link, the new one
+// is owned and moded through its descriptor, and only in a directory no
+// other account can write, so nothing can swap the temporary file before
+// the rename.
 func RewriteLegacyEnvPath(envFile, legacy, target string) (bool, error) {
-	if !isRegularFile(envFile) {
+	if envFileAbsent(envFile) {
 		return false, nil
 	}
-	text, err := readTextFile(envFile)
+	text, info, err := readTextFile(envFile)
 	if err != nil {
 		return false, err
 	}
@@ -428,35 +489,32 @@ func RewriteLegacyEnvPath(envFile, legacy, target string) (bool, error) {
 	if !changed {
 		return false, nil
 	}
-	info, err := os.Stat(envFile)
-	if err != nil {
+	dir := filepath.Dir(envFile)
+	if err := onlyMineToWrite(dir); err != nil {
 		return false, err
 	}
-	dir := filepath.Dir(envFile)
 	temp, err := os.CreateTemp(dir, "."+filepath.Base(envFile)+".*")
 	if err != nil {
 		return false, err
 	}
 	tempPath := temp.Name()
-	defer func() { _ = os.Remove(tempPath) }()
+	defer func() { _ = temp.Close(); _ = os.Remove(tempPath) }()
 	if _, err := io.WriteString(temp, b.String()); err != nil {
-		_ = temp.Close()
 		return false, err
 	}
+	if err := temp.Chmod(info.Mode().Perm() | (info.Mode() & (fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky))); err != nil {
+		return false, err
+	}
+	if u, g, ok := ownerOf(info); ok {
+		if err := ownThrough(temp, u, g); err != nil {
+			return false, err
+		}
+	}
 	if err := temp.Sync(); err != nil {
-		_ = temp.Close()
 		return false, err
 	}
 	if err := temp.Close(); err != nil {
 		return false, err
-	}
-	if err := os.Chmod(tempPath, info.Mode().Perm()|(info.Mode()&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky))); err != nil {
-		return false, err
-	}
-	if u, g, ok := ownerOf(info); ok {
-		if err := ensureOwner(tempPath, u, g); err != nil {
-			return false, err
-		}
 	}
 	if err := os.Rename(tempPath, envFile); err != nil {
 		return false, err

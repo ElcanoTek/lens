@@ -152,3 +152,12 @@ func between(t *testing.T, src, from, to string) string {
 	}
 	return src[i : i+j]
 }
+
+func modeOf(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
+}

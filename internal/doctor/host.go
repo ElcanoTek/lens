@@ -74,7 +74,7 @@ func (h Host) withDefaults() Host {
 		h.Geteuid = os.Geteuid
 	}
 	if h.LookupUser == nil {
-		h.LookupUser = lookupUser
+		h.LookupUser = LookupAccount
 	}
 	if h.Stat == nil {
 		h.Stat = statFile
@@ -125,7 +125,10 @@ func ExecRunner(ctx context.Context, opts RunOptions, name string, args ...strin
 	return 0, strings.TrimSpace(string(out))
 }
 
-func lookupUser(name string) (Account, error) {
+// LookupAccount returns the account name with its supplementary groups (best
+// effort, like os.getgrouplist in Python): a group the service belongs to
+// only as a supplementary member still lets it write a group-writable file.
+func LookupAccount(name string) (Account, error) {
 	u, err := user.Lookup(name)
 	if err != nil {
 		return Account{}, err

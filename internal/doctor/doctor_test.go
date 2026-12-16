@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -783,6 +784,25 @@ func TestDoctorRunsNothingTheServiceAccountCanWrite(t *testing.T) {
 			t.Fatalf("ran code the service could write: %v", calls)
 		}
 	})
+	// A tree root cannot check is a tree root does not run git in.
+	t.Run("unreadable tree", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads a mode 000 directory")
+		}
+		app, src := setup(t)
+		locked := filepath.Join(src, "locked")
+		if err := os.Mkdir(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+		checks, calls := diagnose(app, src, &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1})
+		if c := checks["checkout"]; c.Status != StatusFail || !strings.Contains(c.Detail, "cannot check who can write "+src) {
+			t.Fatalf("checkout = %+v", c)
+		}
+		if argv := ran(calls, "git"); argv != nil {
+			t.Fatalf("ran git in a checkout it could not check: %v", argv)
+		}
+	})
 	t.Run("linked binary", func(t *testing.T) {
 		app, src := setup(t)
 		elsewhere := filepath.Join(t.TempDir(), "lens")
@@ -802,4 +822,55 @@ func TestDoctorRunsNothingTheServiceAccountCanWrite(t *testing.T) {
 			t.Fatal("ran a linked binary")
 		}
 	})
+}
+
+// A sticky directory (/tmp) lets the owner of an entry remove it, so a link
+// the service account owns there is a link it can repoint between the check
+// and root's use of the path, whatever the link points at now.
+func TestServiceWritablePathChecksTheLinksOnTheWay(t *testing.T) {
+	fi, err := os.Lstat("/tmp")
+	if err != nil || fi.Mode()&os.ModeSticky == 0 {
+		t.Skip("needs a sticky /tmp")
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) == os.Getuid() {
+		t.Skip("needs a /tmp this account does not own")
+	}
+	tree := t.TempDir()
+	writeFile(t, filepath.Join(tree, "scripts/update.sh"), "#!/bin/bash\n", 0o755)
+	link := filepath.Join("/tmp", fmt.Sprintf("lens-trust-test-%d", os.Getpid()))
+	if err := os.Symlink(tree, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(link) })
+	// The test's account plays the service and owns the link.
+	p, err := ServiceWritablePath(link, *selfAccount())
+	if err != nil || p != link {
+		t.Fatalf("ServiceWritablePath(%s) = %q, %v; want the link itself", link, p, err)
+	}
+	// Through a second link, the first is still on the way.
+	via := filepath.Join(t.TempDir(), "via")
+	if err := os.Symlink(link, via); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := serviceReplaceablePath(via, Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}); err != nil || found != "" {
+		t.Fatalf("another account: found %q, %v", found, err)
+	}
+	if _, found, err := serviceReplaceablePath(via, *selfAccount()); err != nil || found == "" {
+		t.Fatalf("the link's owner: found %q, %v", found, err)
+	}
+}
+
+// The service account writes through a supplementary group as well as its
+// primary one.
+func TestServiceWritablePathCountsSupplementaryGroups(t *testing.T) {
+	tree := t.TempDir()
+	writeFile(t, filepath.Join(tree, "scripts/update.sh"), "#!/bin/bash\n", 0o775)
+	acct := Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}
+	if p, err := ServiceWritablePath(tree, acct); err != nil || p != "" {
+		t.Fatalf("no shared group: %q, %v", p, err)
+	}
+	acct.Groups = []int{os.Getgid()}
+	if p, err := ServiceWritablePath(tree, acct); err != nil || p != filepath.Join(tree, "scripts/update.sh") {
+		t.Fatalf("shared supplementary group: %q, %v", p, err)
+	}
 }

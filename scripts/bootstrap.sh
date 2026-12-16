@@ -239,6 +239,9 @@ if [[ ! -d "$INSTALL_SRC_DIR/.git" || "$PINNED_SRC_CHECKOUT" == "1" || "$FROM_SO
   # bin/ is rebuilt into APP_DIR below.
   [[ -d "$SRC_DIR/.git" ]] || die "bootstrap must run from a git checkout (no .git at $SRC_DIR)"
   mkdir -p "$INSTALL_SRC_DIR"
+  # Before writing into it as root: rsync would follow a .git link the
+  # service account planted in a checkout it could write.
+  lens_claim_source_tree "$INSTALL_SRC_DIR" "$APP_USER" || die "source checkout $INSTALL_SRC_DIR is not root's"
   if [[ "$(cd "$SRC_DIR" && pwd -P)" != "$(cd "$INSTALL_SRC_DIR" && pwd -P)" ]]; then
     # Root's, whoever cloned $SRC_DIR: root builds and runs scripts from it.
     rsync -a --no-owner --no-group --chmod=go-w --delete "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$INSTALL_SRC_DIR/"

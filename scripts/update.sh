@@ -373,10 +373,13 @@ ok "staging release ready: $built"
 
 step "3/4  Swapping + restarting"
 BACKUP="$(mktemp -d "${APP_DIR}.rollback.XXXXXX")"
-rsync -a "${LENS_STATE_EXCLUDES[@]}" "$APP_DIR/" "$BACKUP/"
+# Root's and nobody else's to write, whoever owned the release files (the
+# service user did before lens_secure_app_dir): rollback copies the snapshot
+# back as root and installs its bin/lens as the operator CLI.
+rsync -a --no-owner --no-group --chmod=go-w "${LENS_STATE_EXCLUDES[@]}" "$APP_DIR/" "$BACKUP/"
 # A Python release (first migration) also needs its interpreter back on
 # rollback; a Go release has no venv and the binary is already in bin/.
-if [[ -d "$APP_DIR/.venv" ]]; then cp -a "$APP_DIR/.venv" "$BACKUP/.venv"; fi
+if [[ -d "$APP_DIR/.venv" ]]; then rsync -a --no-owner --no-group --chmod=go-w "$APP_DIR/.venv/" "$BACKUP/.venv/"; fi
 install -m 0644 "$UNIT_DIR/lens.service" "$BACKUP/lens.service.previous"
 # The CLI as it is: a copied bash script (Python) or a symlink (Go).
 if [[ -e "$CLI_TARGET" || -L "$CLI_TARGET" ]]; then cp -a "$CLI_TARGET" "$BACKUP/lens-cli.previous"; fi

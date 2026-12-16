@@ -151,6 +151,78 @@ func TestDeployNeverHandsTheAppDirToTheServiceUser(t *testing.T) {
 	if !strings.Contains(update, `lens_claim_source_tree "$SRC_DIR" "$APP_USER"`) || !strings.Contains(boot, `lens_claim_source_tree "$INSTALL_SRC_DIR" "$APP_USER"`) {
 		t.Error("the deploy scripts must refuse a source checkout root does not own")
 	}
+	// Before root rsyncs into the checkout: --delete into a .git link the
+	// service planted would delete and write wherever it points.
+	claim, sync := strings.Index(boot, `lens_claim_source_tree "$INSTALL_SRC_DIR" "$APP_USER"`), strings.Index(boot, `"$SRC_DIR/.git/" "$INSTALL_SRC_DIR/.git/"`)
+	if claim < 0 || sync < 0 || claim > sync {
+		t.Error("bootstrap.sh must claim $INSTALL_SRC_DIR before syncing into it")
+	}
+}
+
+// Releases before lens_secure_app_dir gave the service user every release
+// file. Root snapshots them for rollback and rollback installs the
+// snapshot's bin/lens as root's CLI, so they become root's (here: the
+// runner's) and lose group and world write first; the service's directories,
+// the instance state and anything a link points at are left as they are.
+func TestSecureAppDirTakesTheReleaseFilesButNotTheState(t *testing.T) {
+	requireTools(t, "find")
+	app := t.TempDir()
+	outside := t.TempDir()
+	tree(t, app, map[string]string{"bin/lens": "v1", "static/main.js": "js", "managed-files/run.csv": "x",
+		"data/access.db": "db", "config.json": "{}", "lens.log": "log"})
+	for _, rel := range []string{"bin/lens", "static", "managed-files/run.csv", "data/access.db", "config.json", "lens.log"} {
+		if err := os.Chmod(filepath.Join(app, rel), 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(outside, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(app, "planted")); err != nil {
+		t.Fatal(err)
+	}
+	r := bash(t, `source "$1"; me="$(id -un):$(id -gn)"; lens_secure_app_dir "$2" "$(id -un)" "$me"`, []string{lib(t), app})
+	if r.code != 0 {
+		t.Fatal(r.stderr)
+	}
+	for rel, want := range map[string]os.FileMode{"bin/lens": 0o755, "static": 0o755,
+		"managed-files/run.csv": 0o777, "data/access.db": 0o777, "config.json": 0o777, "lens.log": 0o777} {
+		if got := modeOf(t, filepath.Join(app, rel)); got != want {
+			t.Errorf("%s mode = %v, want %v", rel, got, want)
+		}
+	}
+	if got := modeOf(t, outside); got != 0o777 {
+		t.Fatalf("followed the planted link: %s is %v", outside, got)
+	}
+}
+
+// Rollback copies a snapshot back as root: what lands in the release tree is
+// nobody else's to write, even from a snapshot taken before this release.
+func TestRestoreLeavesNothingOthersCanWrite(t *testing.T) {
+	requireTools(t, "rsync")
+	dir := t.TempDir()
+	live, backup := filepath.Join(dir, "live"), filepath.Join(dir, "backup")
+	unit, cli := filepath.Join(dir, "unit"), filepath.Join(dir, "cli")
+	tree(t, live, map[string]string{"bin/lens": "v2"})
+	tree(t, backup, map[string]string{"bin/lens": "v1", "static/main.js": "js", ".venv/python": "py",
+		"lens.service.previous": "unit"})
+	for _, rel := range []string{"bin/lens", "static", ".venv/python"} {
+		if err := os.Chmod(filepath.Join(backup, rel), 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := bash(t, `source "$1"; export LENS_BIN_OWNER="$(id -un):$(id -gn)"; lens_restore_release "$2" "$3" "$4" "$5"`, []string{lib(t), live, backup, unit, cli})
+	if r.code != 0 {
+		t.Fatal(r.stderr)
+	}
+	for _, rel := range []string{"bin/lens", "static", ".venv/python"} {
+		if got := modeOf(t, filepath.Join(live, rel)); got&0o022 != 0 {
+			t.Errorf("%s restored as %v", rel, got)
+		}
+	}
+	if readFile(t, filepath.Join(live, "bin/lens")) != "v1" {
+		t.Fatal("not restored")
+	}
 }
 
 // tree populates dir with files (name → content).
@@ -619,7 +691,7 @@ func TestUpdateScriptMigrationContract(t *testing.T) {
 	for _, want := range []string{
 		`LENS_UPDATE_NO_PULL:-0`, `LENS_UPDATE_BASE_SHA:-$before_sha`, `LENS_UPDATE_YES:-0`, `--yes|-y) export LENS_UPDATE_YES=1`,
 		`lens_lock "$@"`, `lens_ensure_go`, `mktemp -d "${APP_DIR}.staging.XXXXXX"`, `lens_build "$STAGING"`,
-		`"$PRIV_DIR/lens" migrate-access-db`, `install -m 0755 "$STAGING/bin/lens" "$PRIV_DIR/lens"`, `cp -a "$APP_DIR/.venv" "$BACKUP/.venv"`,
+		`"$PRIV_DIR/lens" migrate-access-db`, `install -m 0755 "$STAGING/bin/lens" "$PRIV_DIR/lens"`, `rsync -a --no-owner --no-group --chmod=go-w "$APP_DIR/.venv/" "$BACKUP/.venv/"`,
 		`"$BACKUP/lens-cli.previous"`, `lens_install_cli "$PRIV_DIR/lens" "$CLI_TARGET" "$BIN_OWNER"`,
 		`install -m 0644 "$PRIV_DIR/deploy/lens.service" "$UNIT_DIR/"`, `ensure_auth_pubkey`,
 		`ensure_rootless_podman`, `remove_firecrawl`, `deploy/motd`, `lens_health`, `lens_prune_rollbacks`,

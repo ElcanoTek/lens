@@ -100,11 +100,13 @@ LENS_SERVICE_DIRS=(managed-files .local .config .cache)
 # add, rename or replace anything directly in it, and root can then open
 # APP/<name> without following a link the service planted. The service keeps
 # its own directories (LENS_SERVICE_DIRS, created USER-owned when missing) and
-# reads .env through its group (lens_secure_env_file). Never chown -R: the
-# service user owns those trees, and root changes nothing inside them.
-# Refuses (fails) when one of those names is a symlink or not a directory.
-# Idempotent; bootstrap.sh and update.sh run it before anything else touches
-# $APP_DIR.
+# reads .env through its group (lens_secure_env_file). Never chown -R to the
+# service user: it owns those trees, and root changes nothing inside them.
+# The release files (code, bin/, the Python venv) become OWNER's too
+# (lens_take_release_files), so root never reads or copies a file there the
+# service could swap for a link while it does. Refuses (fails) when one of
+# those names is a symlink or not a directory. Idempotent; bootstrap.sh and
+# update.sh run it before anything else touches $APP_DIR.
 lens_secure_app_dir() {
   local app="$1" user="$2" owner="$3" gid name path
   gid="$(id -g "$user")" || return
@@ -125,7 +127,37 @@ lens_secure_app_dir() {
       install -d -o "$user" -g "$gid" -m "$mode" "$path" || return
     fi
   done
+  lens_take_release_files "$app" "$owner" || return
   lens_secure_env_file "$app/.env" "${owner%%:*}" "$gid"
+}
+
+# lens_take_release_files APP OWNER: give every entry directly in APP but
+# the service's directories and the instance state (LENS_STATE_EXCLUDES:
+# .env, config.json, data/, run files and logs the service writes) to OWNER,
+# without group or world write and without following links, then check
+# nothing there is left another account's. Releases before lens_secure_app_dir
+# gave the service user all of APP; update.sh snapshots these files for
+# rollback, and rollback installs the snapshot's bin/lens as root's CLI.
+# Call it only once APP itself is OWNER's, so no name in it can be swapped.
+lens_take_release_files() {
+  local app="$1" owner="$2" uid gid found name
+  uid="$(id -u "${owner%%:*}")" && gid="$(id -g "${owner%%:*}")" || return
+  local release=(-mindepth 1 -maxdepth 1) state=()
+  for name in "${LENS_SERVICE_DIRS[@]}" '.env*' config.json data input.csv output.csv progress.json '*.log'; do
+    release+=(! -name "$name")
+    state+=(-o -path "$app/$name")
+  done
+  # chown -P and chmod -R follow no link inside the trees; chmod would follow
+  # one named on its command line, so links get only the chown.
+  find -P "$app" "${release[@]}" -exec chown -R -P -- "$owner" {} + || return
+  find -P "$app" "${release[@]}" ! -type l -exec chmod -R go-w -- {} + || return
+  found="$(find -P "$app" -mindepth 1 \( -false "${state[@]}" \) -prune -o \
+    \( ! -uid "$uid" -o \( ! -type l \( -perm -0002 -o \( -perm -0020 ! -gid "$gid" \) \) \) \) -print -quit)" \
+    || { echo "could not check the ownership of the release files in $app" >&2; return 1; }
+  if [[ -n "$found" ]]; then
+    echo "refusing to continue: $found in $app is still another account's or writable by one; inspect it" >&2
+    return 1
+  fi
 }
 
 # lens_secure_env_file ENV OWNER GID — .env is OWNER:GID mode 0640: root
@@ -224,12 +256,14 @@ lens_install_cli() {
 # so fall back to what the restored tree ships.
 lens_restore_release() {
   local app="$1" backup="$2" unit="$3" cli="$4"
-  rsync -a --checksum --delete "${LENS_STATE_EXCLUDES[@]}" \
+  # As root's, nobody else's to write: snapshots taken before update.sh made
+  # them so still hold files the service user owned.
+  rsync -a --no-owner --no-group --chmod=go-w --checksum --delete "${LENS_STATE_EXCLUDES[@]}" \
     --exclude='/lens.service.previous' --exclude='/lens-cli.previous' \
     "$backup/" "$app/" || return
   rm -rf "$app/.venv" || return
   if [[ -d "$backup/.venv" ]]; then
-    cp -a "$backup/.venv" "$app/.venv" || return
+    rsync -a --no-owner --no-group --chmod=go-w "$backup/.venv/" "$app/.venv/" || return
   fi
   install -m 0644 "$backup/lens.service.previous" "$unit" || return
   # rm first: install/cp onto a symlink would write through it into bin/lens.
