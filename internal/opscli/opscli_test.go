@@ -395,7 +395,7 @@ func TestEnvEditRefusesAHardLinkedEnvFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Link(env, filepath.Join(t.TempDir(), "other")); err != nil {
-		t.Skipf("no hard links here: %v", err)
+		t.Fatalf("fixture: hard link: %v", err)
 	}
 	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
 	if code := h.Main("env", []string{"edit"}); code != 1 || len(h.owns) != 0 || len(h.runs) != 0 ||

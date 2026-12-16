@@ -407,7 +407,7 @@ func TestMigrationKeepsWritesStillInTheLegacyWAL(t *testing.T) {
 	}
 	_ = db.Close()
 	if fi, err := os.Stat(filepath.Join(crashed, "access.db-wal")); err != nil || fi.Size() == 0 {
-		t.Skipf("no WAL to replay (%v)", err)
+		t.Fatalf("fixture: the crashed copy has no WAL to replay (%v)", err)
 	}
 	if migrated, err := MigrateAccessDatabase(context.Background(), filepath.Join(crashed, "access.db"), target, os.Getuid(), os.Getgid()); err != nil || !migrated {
 		t.Fatalf("migrate %v %v", migrated, err)
@@ -437,7 +437,7 @@ func TestExistingWALDatabaseIsCheckedWithoutTouchingItsDirectory(t *testing.T) {
 	_ = db.Close()
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if _, err := os.Lstat(target + suffix); !errors.Is(err, fs.ErrNotExist) {
-			t.Skipf("closing left %s behind (%v)", suffix, err)
+			t.Fatalf("fixture: closing the database left %s behind (%v)", suffix, err)
 		}
 	}
 	if migrated, err := MigrateAccessDatabase(context.Background(), filepath.Join(t.TempDir(), "absent.db"), target, os.Getuid(), os.Getgid()); err != nil || migrated {
@@ -537,7 +537,7 @@ func TestExistingTargetRefusesAHardLinkedSideFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Link(victim, target+"-shm"); err != nil {
-		t.Skipf("cannot hard-link here: %v", err)
+		t.Fatalf("fixture: hard link: %v", err)
 	}
 	_, err := MigrateAccessDatabase(context.Background(), filepath.Join(t.TempDir(), "absent.db"), target, os.Getuid(), os.Getgid())
 	if err == nil || !strings.Contains(err.Error(), "hard links") {

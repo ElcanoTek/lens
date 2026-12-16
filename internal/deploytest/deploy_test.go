@@ -1209,7 +1209,7 @@ func TestSecureAppDirRefusesAHardLinkedReleaseFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := os.Link(outside, filepath.Join(app, where)); err != nil {
-			t.Skipf("cannot hard-link here: %v", err)
+			t.Fatalf("fixture: hard link: %v", err)
 		}
 		r := bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app})
 		if r.code == 0 || !strings.Contains(r.stderr, filepath.Join(app, where)+" has another hard link") {
@@ -1236,7 +1236,7 @@ func TestSecureAppDirGivesHardLinkedVenvFilesTheirOwnCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Link(cache, venvFile); err != nil {
-		t.Skipf("cannot hard-link here: %v", err)
+		t.Fatalf("fixture: hard link: %v", err)
 	}
 	r := bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app})
 	if r.code != 0 {

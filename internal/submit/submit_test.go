@@ -419,7 +419,7 @@ func TestEnvFileValueRefusesALinkAndAFIFO(t *testing.T) {
 	}
 	fifo := filepath.Join(dir, "fifo.env")
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Skipf("mkfifo: %v", err)
+		t.Fatalf("fixture: mkfifo: %v", err)
 	}
 	done := make(chan bool, 1)
 	go func() { _, ok := envFileValue(fifo, "LENS_PUBLIC_URL"); done <- ok }()

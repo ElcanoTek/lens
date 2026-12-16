@@ -922,7 +922,7 @@ func TestDoctorDoesNotBlockOnAFIFOJobQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := syscall.Mkfifo(jobs, 0o644); err != nil {
-		t.Skipf("mkfifo: %v", err)
+		t.Fatalf("fixture: mkfifo: %v", err)
 	}
 	done := make(chan Check, 1)
 	go func() {
@@ -984,51 +984,60 @@ func TestDoctorNeverRunsAMarkedBinary(t *testing.T) {
 	}
 }
 
-// config.json is the service's file: doctor (root) reads it for the Chrome
-// image without hanging on a FIFO the service put in its place, and without
-// taking an image name from whatever a link there points at.
-func TestDoctorReadsConfigJSONWithoutFollowingOrBlocking(t *testing.T) {
+// chromeImageCheck runs doctor as root with working podman on app and
+// returns its chrome-image check, failing the test if doctor blocks.
+func chromeImageCheck(t *testing.T, app string) Check {
+	t.Helper()
 	t.Setenv("LENS_DEEP_SCRAPE_IMAGE", "")
-	podmanWorks := func(app string) *fakeHost {
-		f := &fakeHost{euid: 0, acct: selfAccount(), look: map[string]bool{"podman": true}}
-		f.run = func(opts RunOptions, argv []string) (int, string) {
-			if contains(argv, "podman") && opts.Dir == app {
-				return 0, ""
-			}
-			return 127, ""
+	f := &fakeHost{euid: 0, acct: selfAccount(), look: map[string]bool{"podman": true}}
+	f.run = func(opts RunOptions, argv []string) (int, string) {
+		if contains(argv, "podman") && opts.Dir == app {
+			return 0, ""
 		}
-		return f
+		return 127, ""
 	}
-	image := func(app string) Check {
-		done := make(chan Check, 1)
-		go func() {
-			done <- byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, podmanWorks(app).host(t.TempDir())))["chrome-image"]
-		}()
-		select {
-		case c := <-done:
-			return c
-		case <-time.After(10 * time.Second):
-			t.Fatal("doctor blocked reading config.json")
-		}
-		return Check{}
+	h := f.host(t.TempDir())
+	done := make(chan Check, 1)
+	go func() {
+		done <- byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, h))["chrome-image"]
+	}()
+	select {
+	case c := <-done:
+		return c
+	case <-time.After(10 * time.Second):
+		t.Fatal("doctor blocked reading config.json")
 	}
+	return Check{}
+}
 
+// config.json is the service's file: doctor (root) reads it for the Chrome
+// image without hanging on a FIFO the service put in its place.
+func TestDoctorDoesNotBlockOnAFIFOConfigJSON(t *testing.T) {
 	app := t.TempDir()
 	if err := syscall.Mkfifo(filepath.Join(app, "config.json"), 0o644); err != nil {
-		t.Skipf("mkfifo: %v", err)
+		t.Fatalf("fixture: mkfifo: %v", err)
 	}
-	if c := image(app); !strings.Contains(c.Detail, "standalone-chrome") {
+	if c := chromeImageCheck(t, app); !strings.Contains(c.Detail, "standalone-chrome") {
 		t.Fatalf("FIFO config.json: chrome-image = %+v", c)
 	}
+}
 
-	app = t.TempDir()
+// Nor does it take an image name from whatever a link in its place points at.
+func TestDoctorDoesNotFollowALinkedConfigJSON(t *testing.T) {
+	app := t.TempDir()
 	elsewhere := filepath.Join(t.TempDir(), "config.json")
 	writeFile(t, elsewhere, `{"deep_scrape_image": "attacker/image"}`, 0o600)
 	if err := os.Symlink(elsewhere, filepath.Join(app, "config.json")); err != nil {
 		t.Fatal(err)
 	}
-	if c := image(app); strings.Contains(c.Detail, "attacker") || !strings.Contains(c.Detail, "standalone-chrome") {
+	if c := chromeImageCheck(t, app); strings.Contains(c.Detail, "attacker") || !strings.Contains(c.Detail, "standalone-chrome") {
 		t.Fatalf("linked config.json: chrome-image = %+v", c)
+	}
+	// The same file, read directly, does set the image: the link is what is refused.
+	app = t.TempDir()
+	writeFile(t, filepath.Join(app, "config.json"), `{"deep_scrape_image": "attacker/image"}`, 0o600)
+	if c := chromeImageCheck(t, app); !strings.Contains(c.Detail, "attacker/image") {
+		t.Fatalf("regular config.json: chrome-image = %+v", c)
 	}
 }
 

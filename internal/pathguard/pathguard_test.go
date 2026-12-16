@@ -119,7 +119,7 @@ func TestOpenRegularRefusesLinksFIFOsAndDirectories(t *testing.T) {
 	}
 	fifo := filepath.Join(dir, "fifo")
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Skipf("mkfifo: %v", err)
+		t.Fatalf("fixture: mkfifo: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() { _, err := OpenRegular(fifo); done <- err }()
