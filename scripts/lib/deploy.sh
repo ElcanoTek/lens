@@ -174,14 +174,26 @@ lens_mark_bin_service_owned() {
 # gave the service user all of APP; update.sh snapshots these files for
 # rollback, and rollback installs the snapshot's bin/lens as root's CLI.
 # Call it only once APP itself is OWNER's, so no name in it can be swapped.
+#
+# The service is still running when update.sh calls this, so the order
+# matters. Directories go first, each parent before its children, so the
+# service can no longer add, rename or replace a name in any of them before
+# their files are looked at. Then a file with another hard link is refused:
+# chown and chmod would change that inode wherever its other name is (a file
+# the service linked in from its own directories, or a host file where
+# fs.protected_hardlinks is off), and no release ships one. The one
+# exception is a Python-era .venv, which uv built by hard-linking files from
+# the service's cache: each of those gets a fresh copy of its own, and the
+# other name is never touched.
 lens_take_release_files() {
-  local app="$1" owner="$2" uid gid found name
+  local app="$1" owner="$2" uid gid found name f
   uid="$(id -u "${owner%%:*}")" && gid="$(id -g "${owner%%:*}")" || return
   local release=(-mindepth 1 -maxdepth 1) state=()
   for name in "${LENS_SERVICE_DIRS[@]}" '.env*' config.json data input.csv output.csv progress.json '*.log'; do
     release+=(! -name "$name")
     state+=(-o -path "$app/$name")
   done
+  local walk=(-mindepth 1 \( -false "${state[@]}" \) -prune -o)
   # No release ships a link directly in APP. One there (bin/ -> a directory
   # the service filled, .venv -> /root) was planted: root would install
   # through it (rollback's CLI copy of bin/lens) or copy through it (the
@@ -192,17 +204,47 @@ lens_take_release_files() {
     echo "refusing to continue: $found is a symlink, which no release ships; inspect and remove it" >&2
     return 1
   fi
-  # chown -P and chmod -R follow no link inside the trees; chmod would follow
-  # one named on its command line, so links get only the chown.
-  find -P "$app" "${release[@]}" -exec chown -R -P -- "$owner" {} + || return
-  find -P "$app" "${release[@]}" ! -type l -exec chmod -R go-w -- {} + || return
-  found="$(find -P "$app" -mindepth 1 \( -false "${state[@]}" \) -prune -o \
+  # Directories, parent first (find visits a directory before it reads it).
+  # A directory's name cannot be swapped once its parent is OWNER's, so
+  # chmod, which follows a link it is handed, only ever sees a directory.
+  find -P "$app" "${walk[@]}" -type d -exec chown -h -- "$owner" {} \; -exec chmod go-w -- {} \; \
+    || { echo "could not take the release directories in $app" >&2; return 1; }
+  # Every directory is OWNER's now, so what this finds is what changes.
+  if [[ -d "$app/.venv" ]]; then
+    while IFS= read -r -d '' f; do
+      lens_unshare_file "$f" || { echo "could not copy hard-linked $f" >&2; return 1; }
+    done < <(find -P "$app/.venv" -type f -links +1 -print0)
+  fi
+  found="$(find -P "$app" "${walk[@]}" ! -type d -links +1 -print -quit)" \
+    || { echo "could not check the release files in $app for hard links" >&2; return 1; }
+  if [[ -n "$found" ]]; then
+    echo "refusing to continue: $found has another hard link, which no release file has; inspect it and remove the other name" >&2
+    return 1
+  fi
+  # Links get only the chown (-h): chmod would follow one.
+  find -P "$app" "${walk[@]}" ! -type d -exec chown -h -- "$owner" {} + || return
+  find -P "$app" "${walk[@]}" ! -type d ! -type l -exec chmod go-w -- {} + || return
+  found="$(find -P "$app" "${walk[@]}" \
     \( ! -uid "$uid" -o \( ! -type l \( -perm -0002 -o \( -perm -0020 ! -gid "$gid" \) \) \) \) -print -quit)" \
     || { echo "could not check the ownership of the release files in $app" >&2; return 1; }
   if [[ -n "$found" ]]; then
     echo "refusing to continue: $found in $app is still another account's or writable by one; inspect it" >&2
     return 1
   fi
+}
+
+# lens_unshare_file FILE: replace FILE with a copy of its own (same content,
+# mode and times; owner the caller), leaving the inode its other names share
+# untouched. Only in a directory the caller alone can write: the copy's name
+# is created exclusively and renamed over FILE there.
+lens_unshare_file() {
+  local file="$1" copy
+  copy="$(mktemp -- "$file.unshare.XXXXXX")" || return
+  if cp --preserve=mode,timestamps -- "$file" "$copy" && mv -fT -- "$copy" "$file"; then
+    return 0
+  fi
+  rm -f -- "$copy"
+  return 1
 }
 
 # lens_secure_env_file ENV OWNER GID — .env is OWNER:GID mode 0640: root

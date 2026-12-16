@@ -1191,3 +1191,75 @@ func TestRestoreNeverInstallsALinkedBinaryAsTheCLI(t *testing.T) {
 		}
 	}
 }
+
+// chown and chmod act on an inode, whatever name reaches it: a release file
+// with another hard link (the service linked in a file of its own, or a host
+// file where fs.protected_hardlinks is off) is refused before anything
+// changes, and the outside file keeps its owner and mode.
+func TestSecureAppDirRefusesAHardLinkedReleaseFile(t *testing.T) {
+	for _, where := range []string{"top.txt", "static/deep/main.js"} {
+		app := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "victim")
+		write(t, outside, "host file", 0o666)
+		if err := os.Chmod(outside, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(app, "web/other.js"), "js", 0o644)
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(app, where)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(outside, filepath.Join(app, where)); err != nil {
+			t.Skipf("cannot hard-link here: %v", err)
+		}
+		r := bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app})
+		if r.code == 0 || !strings.Contains(r.stderr, filepath.Join(app, where)+" has another hard link") {
+			t.Fatalf("%s: %d %s", where, r.code, r.stderr)
+		}
+		if got := modeOf(t, outside); got != 0o666 {
+			t.Fatalf("%s: the outside file's mode changed to %v", where, got)
+		}
+	}
+}
+
+// A Python-era .venv was built by uv hard-linking files from the service's
+// cache. The update still goes through: each such file gets a copy of its
+// own, root's, and the cache file is left exactly as it was.
+func TestSecureAppDirGivesHardLinkedVenvFilesTheirOwnCopy(t *testing.T) {
+	app := t.TempDir()
+	cache := filepath.Join(app, ".cache/uv/archive/pkg.py")
+	write(t, cache, "print('cached')\n", 0o664)
+	if err := os.Chmod(cache, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	venvFile := filepath.Join(app, ".venv/lib/site-packages/pkg.py")
+	if err := os.MkdirAll(filepath.Dir(venvFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(cache, venvFile); err != nil {
+		t.Skipf("cannot hard-link here: %v", err)
+	}
+	r := bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app})
+	if r.code != 0 {
+		t.Fatalf("%d %s", r.code, r.stderr)
+	}
+	if readFile(t, venvFile) != "print('cached')\n" || modeOf(t, venvFile) != 0o644 {
+		t.Fatalf("venv file: %q %v", readFile(t, venvFile), modeOf(t, venvFile))
+	}
+	if modeOf(t, cache) != 0o664 {
+		t.Fatalf("the cache file's mode changed to %v", modeOf(t, cache))
+	}
+	vi, err := os.Stat(venvFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ci, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(vi, ci) {
+		t.Fatal("the venv file still shares the cache's inode")
+	}
+	if leftovers, _ := filepath.Glob(venvFile + ".unshare.*"); len(leftovers) != 0 {
+		t.Fatalf("left %v", leftovers)
+	}
+}
