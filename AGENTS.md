@@ -293,8 +293,11 @@ streamed one record at a time, that keeps the rest of the file exactly as
 written apart from formula neutralisation, below), and so do the API's
 results preview (`get_job_results`) and the column lists `get_options` offers. Every log download (the dashboard's,
 the API's `files/log` and its signed links) and the dashboard's live log view
-drop the run's spend line (`cost.CopyWithoutSpend` / `cost.WithoutSpendLines`,
-keyed on `cost.RunSpendMessage`, which the orchestrator writes), and progress files (`*_progress.json`, and the `.tmp` each job-state and progress save writes before renaming, which hold the
+drop the run's spend line and the raw OpenRouter responses logged for
+unparseable replies, whose `usage` carries each call's cost
+(`cost.CopyWithoutSpend` / `cost.WithoutSpendLines`, keyed on
+`cost.RunSpendMessage`, which the orchestrator writes, and
+`cost.RawResponseMessage`, which `internal/openrouter` writes), and progress files (`*_progress.json`, and the `.tmp` each job-state and progress save writes before renaming, which hold the
 run's spend) are never downloadable from the dashboard (`jobs.IsPrivateOutput`;
 they are still deleted with their run). Those responses carry no
 `Last-Modified` and are `no-store`, so a client's pre-change copy can't

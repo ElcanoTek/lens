@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"slices"
-	"strings"
 )
 
 // RunSpendMessage starts the one log line that reports a run's spend (the
@@ -18,17 +17,32 @@ import (
 // drops it (CopyWithoutSpend, WithoutSpendLines).
 const RunSpendMessage = "OpenRouter spend for this run: "
 
-// spendMarker is RunSpendMessage as it appears in a log line, after the
-// logger's " - " separator.
-const spendMarker = " - " + RunSpendMessage
+// RawResponseMessage introduces the raw OpenRouter response the client logs
+// when it cannot parse a reply. The response's usage carries the call's
+// billed cost, so those lines are spend lines too.
+const RawResponseMessage = "; raw response: "
 
-// IsSpendLine reports whether a run-log line is the run's spend line.
+// spendMarkers are what mark a spend line: RunSpendMessage as it appears in
+// a log line, after the logger's " - " separator, and RawResponseMessage.
+var spendMarkers = [][]byte{[]byte(" - " + RunSpendMessage), []byte(RawResponseMessage)}
+
+// IsSpendLine reports whether a run-log line records spend: the run's spend
+// line or a raw response dump.
 func IsSpendLine(line string) bool {
-	return strings.Contains(line, spendMarker)
+	return isSpendLine([]byte(line))
 }
 
-// WithoutSpendLines returns lines without the run's spend line (the slice
-// itself when there is none).
+func isSpendLine(line []byte) bool {
+	for _, m := range spendMarkers {
+		if bytes.Contains(line, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// WithoutSpendLines returns lines without the spend lines (the slice itself
+// when there is none).
 func WithoutSpendLines(lines []string) []string {
 	if !slices.ContainsFunc(lines, IsSpendLine) {
 		return lines
@@ -37,16 +51,15 @@ func WithoutSpendLines(lines []string) []string {
 }
 
 // CopyWithoutSpend copies a run log from src to dst without its spend
-// lines, keeping every other byte, and returns the bytes written. It works a
+// lines (IsSpendLine), keeping every other byte, and returns the bytes written. It works a
 // line at a time, so memory stays bounded by the longest line.
 func CopyWithoutSpend(dst io.Writer, src io.Reader) (int64, error) {
 	in := bufio.NewReaderSize(src, 64<<10)
 	out := bufio.NewWriterSize(dst, 64<<10)
-	marker := []byte(spendMarker)
 	var n int64
 	for {
 		line, err := in.ReadBytes('\n')
-		if len(line) > 0 && !bytes.Contains(line, marker) {
+		if len(line) > 0 && !isSpendLine(line) {
 			m, werr := out.Write(line)
 			n += int64(m)
 			if werr != nil {

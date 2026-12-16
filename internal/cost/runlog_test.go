@@ -18,6 +18,12 @@ func TestCopyWithoutSpendDropsOnlyTheSpendLine(t *testing.T) {
 			"a - x - INFO - start\nb - orchestration - INFO - " + RunSpendMessage + "$0.0001 over 1 calls (1 without a reported cost)",
 			"a - x - INFO - start\n",
 		},
+		// The raw response the client logs for an unparseable reply carries
+		// the call's cost; logs written before this change have the same text.
+		"raw response dump": {
+			"a - x - INFO - start\nb - openrouter_client - ERROR - No tool_calls or parseable content in classification response; raw response: {\"usage\": {\"cost\": 0.0123}}\nc - x - ERROR - Failed to parse classification response\n",
+			"a - x - INFO - start\nc - x - ERROR - Failed to parse classification response\n",
+		},
 		// A domain or message that merely mentions spend is not the line.
 		"other text kept": {"a - x - INFO - spend: $5 for example.com\n", "a - x - INFO - spend: $5 for example.com\n"},
 		"empty":           {"", ""},
