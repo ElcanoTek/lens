@@ -34,7 +34,7 @@
   "deep_scrape_image": "docker.io/selenium/standalone-chrome:latest",
   "deep_scrape_container_name": "elcano-lens-chromedriver",
   "deep_scrape_port": 4444,
-  "deep_scrape_vnc_port": 7900,
+  "deep_scrape_vnc_port": 0,
   "deep_scrape_extra_args": [],
   "deep_scrape_startup_timeout": 45,
   "deep_scrape_wait_after_load": 1.0,

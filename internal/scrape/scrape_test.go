@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -38,6 +39,9 @@ func directClient(t *testing.T, mutate func(*Options)) *Client {
 	o := DefaultOptions()
 	o.RetryDelay = 0
 	o.Sleep = (&recordSleep{}).sleep
+	// httptest servers listen on loopback, which the production address
+	// policy refuses; these tests opt in to loopback explicitly.
+	o.allowDial = func(ap netip.AddrPort) bool { return ap.Addr().IsLoopback() || PublicAddr(ap.Addr()) }
 	if mutate != nil {
 		mutate(&o)
 	}

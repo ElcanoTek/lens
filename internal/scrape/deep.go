@@ -229,17 +229,82 @@ func (c *Client) isContainerRunning(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// egressLabel records, on the container, the host port of the egress proxy
+// its network forwards to, so a kept container is reused only by a run
+// whose proxy holds that port.
+const egressLabel = "lens.egress-proxy-port"
+
+// runCommand starts the Chrome container. WebDriver (and noVNC, when a VNC
+// port is configured) is published on the host's loopback only: neither has
+// authentication, and anyone who can reach WebDriver can drive the browser
+// from inside this host's network. The container gets rootless podman's
+// pasta network without the gateway mapping (--no-map-gw), so the gateway
+// address does not lead to the host's own loopback services, and with one
+// forwarded port (-T): the egress proxy's, at the same number on the
+// container's loopback, which every browser request goes through. The proxy
+// listens on a kernel-chosen ephemeral port, which never collides with the
+// image's own 4444, 5900 and 7900. Callers hold cmu.
 func (c *Client) runCommand(policy string) []string {
+	proxy := c.egress.Port()
 	args := []string{
 		"run", "--pull=" + policy, "--rm", "-d",
 		"--name", c.containerName,
-		"-p", fmt.Sprintf("%d:4444", c.chromePort),
+		fmt.Sprintf("--network=pasta:--no-map-gw,-T,%d", proxy),
+		"--label", fmt.Sprintf("%s=%d", egressLabel, proxy),
+		"-p", fmt.Sprintf("127.0.0.1:%d:4444", c.chromePort),
 	}
 	if c.vncPort != 0 {
-		args = append(args, "-p", fmt.Sprintf("%d:7900", c.vncPort))
+		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:7900", c.vncPort))
 	}
 	args = append(args, c.opts.ChromeExtraArgs...)
 	return append(args, c.opts.ChromeImage)
+}
+
+// containerEgressPort is the egress proxy port the running container was
+// started for (0 when unknown, as for one started by an older release).
+// Callers hold cmu.
+func (c *Client) containerEgressPort(ctx context.Context) int {
+	res, err := c.podman(ctx, "inspect", "--format", `{{index .Config.Labels "`+egressLabel+`"}}`, c.containerName)
+	if err != nil || res.ExitCode != 0 {
+		return 0
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(res.Stdout))
+	if err != nil {
+		return 0
+	}
+	return port
+}
+
+// ensureEgressLocked starts this run's egress proxy, on the port a kept
+// container already forwards to when that port is free (the container is
+// then reused), else on a free port. Callers hold cmu.
+func (c *Client) ensureEgressLocked(keptPort int) error {
+	if c.egress != nil {
+		return nil
+	}
+	if keptPort != 0 {
+		if p, err := startEgressProxy(keptPort, c.opts.allowDial); err == nil {
+			c.egress = p
+			return nil
+		}
+	}
+	p, err := startEgressProxy(0, c.opts.allowDial)
+	if err != nil {
+		return err
+	}
+	c.egress = p
+	return nil
+}
+
+// stopEgress stops the egress proxy; a browser left running (a kept
+// container) can then fetch nothing until the next run starts its own.
+func (c *Client) stopEgress() {
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	if c.egress != nil {
+		_ = c.egress.Close()
+		c.egress = nil
+	}
 }
 
 func commandOutput(res CommandResult) string {
@@ -262,10 +327,25 @@ func (c *Client) ensureChromeContainerLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	kept := 0
 	if running {
-		log.Debug(fmt.Sprintf("Chromedriver container %s already running", c.containerName))
-		c.containerStarted = true
-		return nil
+		kept = c.containerEgressPort(ctx)
+	}
+	if err := c.ensureEgressLocked(kept); err != nil {
+		return err
+	}
+	if running {
+		if kept == c.egress.Port() {
+			log.Debug(fmt.Sprintf("Chromedriver container %s already running", c.containerName))
+			c.containerStarted = true
+			return nil
+		}
+		// Its network forwards to another proxy port, or to none: the
+		// browser would fetch nothing, or bypass this run's proxy.
+		log.Info(fmt.Sprintf("Replacing Chrome container %s, which was started for another egress proxy", c.containerName))
+		if err := c.stopChromeContainerLocked(ctx); err != nil {
+			return err
+		}
 	}
 	log.Info(fmt.Sprintf("Starting Chrome container %s using image %s on port %d",
 		c.containerName, c.opts.ChromeImage, c.chromePort))
@@ -405,8 +485,17 @@ func (c *Client) createWebdriver(ctx context.Context) (*webdriver.Session, error
 	// and creatives for minutes and blow the renderer timeout even though
 	// the article DOM rendered long ago; ChromeWaitAfterLoad still gives
 	// client-side JS a beat to paint.
+	c.cmu.Lock()
+	var proxyPort int
+	if c.egress != nil {
+		proxyPort = c.egress.Port()
+	}
+	c.cmu.Unlock()
+	if proxyPort == 0 {
+		return nil, errors.New("the Chrome egress proxy is not running")
+	}
 	caps := webdriver.ChromeCapabilities(webdriver.ChromeOptions{
-		Args: []string{
+		Args: append([]string{
 			"--headless=new",
 			"--disable-gpu",
 			"--no-sandbox",
@@ -419,7 +508,7 @@ func (c *Client) createWebdriver(ctx context.Context) (*webdriver.Session, error
 			"--disable-blink-features=AutomationControlled",
 			"--window-size=1920,1080",
 			"--lang=en-US",
-		},
+		}, chromeEgressArgs(proxyPort)...),
 		ExcludeSwitches:  []string{"enable-automation"},
 		PageLoadStrategy: "eager",
 		PageLoadTimeout:  c.opts.RequestTimeout,
@@ -466,7 +555,7 @@ func (c *Client) scrapeWithChrome(ctx context.Context, s *Session, target string
 	}
 	var wdErr *webdriver.Error
 	if !errors.As(err, &wdErr) {
-		return nil, err // the redirect policy, not the browser
+		return nil, err // the redirect or address policy, not the browser
 	}
 	if allowRecovery && c.shouldRestartChrome(ctx, err) {
 		log.Warn(fmt.Sprintf("Chrome driver error encountered (%s). Attempting recovery...", err))
@@ -494,12 +583,18 @@ func (c *Client) chromeFetch(ctx context.Context, driver *webdriver.Session, tar
 			return nil, err
 		}
 	}
+	// Where the navigation landed is checked before the page is read. The
+	// egress proxy has already refused any non-public destination; this
+	// names the refusal plainly when the page itself was one.
+	current, err := driver.CurrentURL(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.checkLandingHost(ctx, current); err != nil {
+		return nil, err
+	}
 	finalURL := target
 	if !c.opts.AllowCrossHostRedirects {
-		current, err := driver.CurrentURL(ctx)
-		if err != nil {
-			return nil, err
-		}
 		if err := c.ensureSameHost(target, current); err != nil {
 			return nil, err
 		}
