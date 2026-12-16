@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -78,11 +79,13 @@ type Options struct {
 	// redirect to an unrelated host fails the scrape).
 	AllowCrossHostRedirects bool
 
-	PodmanBinary         string
-	ChromeImage          string
-	ChromeContainerName  string
-	ChromePort           int
-	ChromeVNCPort        int // 0 disables the VNC port
+	PodmanBinary        string
+	ChromeImage         string
+	ChromeContainerName string
+	ChromePort          int
+	// ChromeVNCPort publishes the container's noVNC viewer on this
+	// loopback port; 0 (the default) leaves it unpublished.
+	ChromeVNCPort        int
 	ChromeExtraArgs      []string
 	ChromeStartupTimeout time.Duration
 	ChromeWaitAfterLoad  time.Duration
@@ -94,6 +97,7 @@ type Options struct {
 	// Test hooks; nil means the real thing.
 
 	// HTTPClient performs direct-mode requests. Its CheckRedirect is kept.
+	// It replaces the address-guarded client (newHTTPClient) entirely.
 	HTTPClient *http.Client
 	// Runner runs podman.
 	Runner Runner
@@ -106,6 +110,14 @@ type Options struct {
 	FreePort func() (int, error)
 	// ChromeEndpoint replaces http://127.0.0.1:<port> as the WebDriver base.
 	ChromeEndpoint string
+	// LookupNetIP resolves the host a deep-mode page landed on, for the
+	// address check (see checkLandingHost).
+	LookupNetIP func(ctx context.Context, host string) ([]netip.Addr, error)
+
+	// allowDial replaces PublicAddr as the direct pass's address policy. It
+	// is unexported so only this package's tests can widen it (to reach
+	// their loopback httptest servers); every other caller gets PublicAddr.
+	allowDial func(netip.AddrPort) bool
 }
 
 // DefaultOptions are ScraperClient's constructor defaults.
@@ -120,7 +132,6 @@ func DefaultOptions() Options {
 		ChromeImage:          "docker.io/selenium/standalone-chrome:latest",
 		ChromeContainerName:  "elcano-lens-chromedriver",
 		ChromePort:           4444,
-		ChromeVNCPort:        7900,
 		ChromeStartupTimeout: 45 * time.Second,
 		ChromeWaitAfterLoad:  time.Second,
 		ChromePullPolicy:     "always",
@@ -241,6 +252,7 @@ type Client struct {
 	vncPort          int
 	endpoint         string
 	containerStarted bool
+	egress           *egressProxy // deep mode: the browser's only way out
 }
 
 // New returns a client for o. It does no I/O; Start does.
@@ -324,12 +336,14 @@ var errTooManyRedirects = errors.New("too many redirects")
 // newHTTPClient is the direct mode's shared client: browser headers are set
 // per request, cookies persist for the run (one aiohttp session did the
 // same, and cookie-check redirects need it), and environment proxies are
-// ignored, as aiohttp ignored them.
-func newHTTPClient() *http.Client {
+// ignored, as aiohttp ignored them. Every connection it dials, redirect hops
+// included, must pass allow (nil: PublicAddr) after DNS resolution.
+func newHTTPClient(allow func(netip.AddrPort) bool) *http.Client {
 	jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: dialControl(allow)}
 	transport := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   4,
@@ -364,7 +378,7 @@ func (c *Client) Start(ctx context.Context) error {
 	case ModeDirect:
 		c.httpClient = c.opts.HTTPClient
 		if c.httpClient == nil {
-			c.httpClient = newHTTPClient()
+			c.httpClient = newHTTPClient(c.opts.allowDial)
 		}
 		return nil
 	case ModeDeep:
@@ -511,7 +525,11 @@ func (c *Client) Close(ctx context.Context) error {
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}
-	if c.mode == ModeDeep && !c.opts.KeepContainer {
+	if c.mode != ModeDeep {
+		return nil
+	}
+	defer c.stopEgress()
+	if !c.opts.KeepContainer {
 		c.cmu.Lock()
 		started := c.containerStarted
 		c.cmu.Unlock()
@@ -657,7 +675,8 @@ func (c *Client) fetchWithRetries(ctx context.Context, target string, timeout ti
 			return page, nil
 		}
 		var redirect *RedirectError
-		if errors.As(err, &redirect) {
+		var blocked *BlockedAddressError
+		if errors.As(err, &redirect) || errors.As(err, &blocked) {
 			return nil, err // a policy decision: retrying cannot change it
 		}
 		if ctx.Err() != nil {

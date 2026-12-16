@@ -121,12 +121,17 @@ lens_caddy_adapted_has_site() {
 }
 
 # lens_caddy_ensure_global FILE [EMAIL] keeps one global options block (the
-# bare `{ ... }` that must come first in the Caddyfile) holding
-# `servers { protocols h1 h2 }`, plus `email EMAIL` when given and no email is
-# set yet. HTTP/1.1 and HTTP/2 only: Caddy otherwise advertises HTTP/3 (Alt-Svc
-# h3) on UDP 443, which bootstrap's firewall (the https service: TCP 443) never
-# opens, so every browser tries QUIC, times out and falls back on each fresh
-# visit. An existing global block is extended, never duplicated (Caddy rejects
+# bare `{ ... }` that must come first in the Caddyfile) holding `admin off`
+# and `servers { protocols h1 h2 }`, plus `email EMAIL` when given and no
+# email is set yet. `admin off` closes Caddy's unauthenticated admin API
+# (localhost:2019 by default, which returns and replaces the whole config):
+# nothing here uses it, and anything on the box that can be made to send a
+# request to localhost could. Without it there is no live `caddy reload`;
+# Caddy picks up a changed Caddyfile on restart. An `admin` option already
+# in the block is hand-written and kept. HTTP/1.1 and HTTP/2 only: Caddy
+# otherwise advertises HTTP/3 (Alt-Svc h3) on UDP 443, which bootstrap's
+# firewall (the https service: TCP 443) never opens, so every browser tries
+# QUIC, times out and falls back on each fresh visit. An existing global block is extended, never duplicated (Caddy rejects
 # two), and the file is rewritten only when something changes. Returns 3,
 # leaving the protocols alone, when the block already has a `servers` option
 # without `protocols`: that is hand-written and is not guessed at.
@@ -138,6 +143,7 @@ lens_caddy_ensure_global() {
     function code(s) { sub(/(^|[[:space:]])#.*$/, "", s); sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     function block() {
       if (email != "" && !has_email) printf "\temail %s\n", email
+      if (!has_admin) printf "\tadmin off\n"
       if (!has_servers) printf "\tservers {\n\t\tprotocols h1 h2\n\t}\n"
     }
     { line[NR] = $0 }
@@ -151,6 +157,7 @@ lens_caddy_ensure_global() {
           s = code(line[i])
           if (i > start && depth == 1) {
             if (s ~ /^email([[:space:]]|$)/) has_email = 1
+            if (s ~ /^admin([[:space:]{]|$)/) has_admin = 1
             if (s ~ /^servers([[:space:]{]|$)/) has_servers = 1
           }
           if (s ~ /^protocols([[:space:]]|$)/) has_protocols = 1

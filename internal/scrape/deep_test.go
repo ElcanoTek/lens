@@ -6,15 +6,19 @@ package scrape
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/scrape/webdriver"
 	"github.com/ElcanoTek/lens/internal/scrape/webdriver/wdtest"
 )
@@ -27,10 +31,11 @@ type fakePodman struct {
 	running   map[string]bool
 	runFails  map[string]CommandResult // by pull policy
 	imageHere bool
+	labels    map[string]string // by container name: its egress proxy port label
 }
 
 func newFakePodman() *fakePodman {
-	return &fakePodman{running: map[string]bool{}, runFails: map[string]CommandResult{}}
+	return &fakePodman{running: map[string]bool{}, runFails: map[string]CommandResult{}, labels: map[string]string{}}
 }
 
 func (f *fakePodman) Run(_ context.Context, argv []string, _ []string) (CommandResult, error) {
@@ -52,12 +57,24 @@ func (f *fakePodman) Run(_ context.Context, argv []string, _ []string) (CommandR
 		if res, ok := f.runFails[policy]; ok {
 			return res, nil
 		}
+		var name, label string
 		for i, a := range args {
-			if a == "--name" {
-				f.running[args[i+1]] = true
+			switch a {
+			case "--name":
+				name = args[i+1]
+			case "--label":
+				label = strings.TrimPrefix(args[i+1], egressLabel+"=")
 			}
 		}
+		f.running[name] = true
+		f.labels[name] = label
 		return CommandResult{Stdout: "abc123\n"}, nil
+	case len(args) >= 1 && args[0] == "inspect":
+		name := args[len(args)-1]
+		if !f.running[name] {
+			return CommandResult{ExitCode: 125}, nil
+		}
+		return CommandResult{Stdout: f.labels[name] + "\n"}, nil
 	case len(args) >= 1 && args[0] == "stop":
 		delete(f.running, args[1])
 		return CommandResult{}, nil
@@ -88,14 +105,31 @@ func deepOptions(podman *fakePodman, endpoint string) Options {
 	o.Runner = podman
 	o.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	o.ChromeEndpoint = endpoint
+	o.LookupNetIP = fakeLookup
 	return o
 }
 
+// fakeLookup resolves without DNS: names under internal.attacker.example
+// point at loopback, as a hostile DNS zone could, and anything else at a
+// public address.
+func fakeLookup(_ context.Context, host string) ([]netip.Addr, error) {
+	if strings.HasSuffix(host, "internal.attacker.example") {
+		return []netip.Addr{netip.MustParseAddr("93.184.215.14"), netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
+}
+
 func TestEachRunClaimsItsOwnNameAndPorts(t *testing.T) {
-	c := New(deepOptions(newFakePodman(), ""))
+	o := deepOptions(newFakePodman(), "")
+	o.ChromeVNCPort = 7900 // opted in
+	c := New(o)
 	if err := c.claimPrivateContainer(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.ensureEgressLocked(0); err != nil {
+		t.Fatal(err)
+	}
+	defer c.stopEgress()
 	if want := fmt.Sprintf("elcano-lens-chromedriver-%d", os.Getpid()); c.ContainerName() != want {
 		t.Errorf("name %s", c.ContainerName())
 	}
@@ -106,15 +140,33 @@ func TestEachRunClaimsItsOwnNameAndPorts(t *testing.T) {
 	if c.ChromeEndpoint() != fmt.Sprintf("http://127.0.0.1:%d", port) {
 		t.Errorf("endpoint %s", c.ChromeEndpoint())
 	}
+	// Neither WebDriver nor noVNC is published beyond the host's loopback,
+	// and the container reaches the host only at the egress proxy's port.
+	run := strings.Join(c.runCommand("always"), " ")
+	proxy := c.egress.Port()
+	for _, want := range []string{
+		fmt.Sprintf(" -p 127.0.0.1:%d:4444 ", port), fmt.Sprintf(" -p 127.0.0.1:%d:7900 ", vnc),
+		fmt.Sprintf(" --network=pasta:--no-map-gw,-T,%d ", proxy), fmt.Sprintf(" --label %s=%d ", egressLabel, proxy),
+	} {
+		if !strings.Contains(run, want) {
+			t.Errorf("run command lacks %q: %s", want, run)
+		}
+	}
 }
 
-func TestVNCStaysOffWhenDisabled(t *testing.T) {
+func TestVNCIsOffByDefault(t *testing.T) {
+	if DefaultOptions().ChromeVNCPort != 0 || config.Default().DeepScrapeVNCPort != 0 {
+		t.Fatal("VNC is on by default")
+	}
 	o := deepOptions(newFakePodman(), "")
-	o.ChromeVNCPort = 0
 	c := New(o)
 	if err := c.claimPrivateContainer(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.ensureEgressLocked(0); err != nil {
+		t.Fatal(err)
+	}
+	defer c.stopEgress()
 	if _, vnc := c.ChromePorts(); vnc != 0 {
 		t.Errorf("vnc %d", vnc)
 	}
@@ -160,14 +212,65 @@ func TestKeepContainerUsesTheConfiguredName(t *testing.T) {
 	if port, _ := c.ChromePorts(); c.ContainerName() != "elcano-lens-chromedriver" || port != 4444 {
 		t.Errorf("name %s port %d", c.ContainerName(), port)
 	}
-	want := "run --pull=always --rm -d --name elcano-lens-chromedriver -p 4444:4444 -p 7900:7900 docker.io/selenium/standalone-chrome:latest"
+	proxy := c.egress.Port()
+	want := fmt.Sprintf("run --pull=always --rm -d --name elcano-lens-chromedriver --network=pasta:--no-map-gw,-T,%d --label %s=%d -p 127.0.0.1:4444:4444 docker.io/selenium/standalone-chrome:latest", proxy, egressLabel, proxy)
 	if !slices.Contains(podman.commands(), want) {
 		t.Errorf("commands %v", podman.commands())
 	}
-	// A kept container outlives the run.
+	// A kept container outlives the run; its egress proxy does not.
 	_ = c.Close(context.Background())
 	if slices.ContainsFunc(podman.commands(), func(s string) bool { return strings.HasPrefix(s, "stop") }) {
 		t.Error("kept container was stopped")
+	}
+	if c.egress != nil {
+		t.Error("the egress proxy outlived the run")
+	}
+
+	// The next run takes over the kept container by listening on the proxy
+	// port it forwards to.
+	next := New(o)
+	if err := next.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = next.Close(context.Background()) }()
+	if next.egress.Port() != proxy {
+		t.Errorf("next run's proxy on %d, the container forwards to %d", next.egress.Port(), proxy)
+	}
+	if runs := slices.DeleteFunc(podman.commands(), func(s string) bool { return !strings.HasPrefix(s, "run ") }); len(runs) != 1 {
+		t.Errorf("kept container was not reused: %v", runs)
+	}
+}
+
+// A kept container whose network forwards to a port this run's proxy cannot
+// hold (another process has it, or the container predates the proxy and
+// forwards to none) is replaced: reusing it would leave the browser without
+// a way out, or with one this run does not control.
+func TestKeptContainerWithAnotherEgressPortIsReplaced(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Close() }()
+	busyPort := busy.Addr().(*net.TCPAddr).Port
+	for _, label := range []string{strconv.Itoa(busyPort), ""} {
+		fake := wdtest.New(t)
+		podman := newFakePodman()
+		podman.running["elcano-lens-chromedriver"] = true
+		podman.labels["elcano-lens-chromedriver"] = label
+		o := deepOptions(podman, fake.Endpoint)
+		o.KeepContainer = true
+		c := New(o)
+		if err := c.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		cmds := podman.commands()
+		if !slices.Contains(cmds, "stop elcano-lens-chromedriver") ||
+			!slices.ContainsFunc(cmds, func(s string) bool {
+				return strings.HasPrefix(s, "run ") && strings.Contains(s, fmt.Sprintf(",-T,%d ", c.egress.Port()))
+			}) || c.egress.Port() == busyPort {
+			t.Errorf("label %q: commands %v", label, cmds)
+		}
+		_ = c.Close(context.Background())
 	}
 }
 
@@ -416,6 +519,10 @@ func TestCreateWebdriverQuitsWhenSetupFails(t *testing.T) {
 	fake := wdtest.New(t)
 	fake.Fail("POST", "/timeouts", http.StatusInternalServerError, map[string]any{"value": map[string]any{"error": "unknown error", "message": "x"}})
 	c := New(deepOptions(newFakePodman(), fake.Endpoint))
+	if err := c.ensureEgressLocked(0); err != nil {
+		t.Fatal(err)
+	}
+	defer c.stopEgress()
 	if _, err := c.createWebdriver(context.Background()); !webdriver.HasCode(err, webdriver.CodeUnknown) {
 		t.Fatalf("got %v", err)
 	}

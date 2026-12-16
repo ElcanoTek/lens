@@ -534,31 +534,60 @@ func (d *diagnosis) caddy() {
 	}
 	code, _ := d.run("systemctl", "is-active", "--quiet", "caddy.service")
 	d.add("caddy", code == 0, "caddy.service active", "Caddy is installed but not running; lens tls restart, then journalctl -u caddy", true)
-	d.caddyNoHTTP3()
+	d.caddyGlobalOptions()
 }
 
-// caddyNoHTTP3 warns when /etc/caddy/Caddyfile leaves HTTP/3 on. Caddy then
-// advertises it (Alt-Svc h3) on UDP 443, which bootstrap's firewall (the
-// https service: TCP 443) never opens, so browsers try QUIC, time out and
-// fall back on each fresh visit. Bootstrap writes `servers { protocols h1 h2 }`
-// into the global block; the remedy runs the same helper, then reloads.
-func (d *diagnosis) caddyNoHTTP3() {
+// caddyGlobalOptions checks the two options bootstrap writes into the
+// global block of /etc/caddy/Caddyfile, which `lens update` never touches,
+// so a box bootstrapped before either existed lacks it until an operator
+// runs the remedy (bootstrap's helper, then a restart: with the admin API
+// off there is no `caddy reload`):
+//
+//   - caddy-http3: HTTP/3 on means Caddy advertises it (Alt-Svc h3) on UDP
+//     443, which bootstrap's firewall (the https service: TCP 443) never
+//     opens, so browsers try QUIC, time out and fall back on each fresh visit.
+//   - caddy-admin: Caddy's admin API listens on localhost:2019 unless turned
+//     off, with no authentication; it returns and replaces the whole config
+//     for anything on the box that can be made to send it a request. The
+//     Caddyfile saying `admin off` is not enough: the Caddy that is running
+//     read its config before the edit until it is restarted, so the check
+//     also asks whether anything still answers on localhost:2019.
+//
+// The helper exits 3 when the global block has a hand-written `servers`
+// option without `protocols` (it leaves that alone but still writes
+// `admin off`), so the remedy carries on to the restart on 3 as well.
+func (d *diagnosis) caddyGlobalOptions() {
 	raw, err := os.ReadFile(d.h.path("/etc/caddy/Caddyfile"))
 	if err != nil {
 		return
 	}
-	protocols, ok := caddyGlobalProtocols(string(raw))
+	remedy := "run: bash -c '. " + filepath.Join(d.opts.Src, "scripts/lib/caddy-site.sh") +
+		" && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart"
+	protocols, ok := caddyGlobalOption(string(raw), "protocols")
 	good := ok && !strings.Contains(" "+protocols+" ", " h3 ")
 	d.add("caddy-http3", good, "HTTP/3 off (protocols "+protocols+")",
-		"Caddy advertises HTTP/3 but the firewall opens only TCP 443; run: bash -c '. "+
-			filepath.Join(d.opts.Src, "scripts/lib/caddy-site.sh")+
-			" && lens_caddy_ensure_global /etc/caddy/Caddyfile' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls reload", true)
+		"Caddy advertises HTTP/3 but the firewall opens only TCP 443; "+remedy+
+			" (a hand-written `servers` block in the global options needs `protocols h1 h2` added by hand)", true)
+	admin, ok := caddyGlobalOption(string(raw), "admin")
+	if !ok || admin != "off" {
+		d.add("caddy-admin", false, "",
+			"Caddy's admin API is on; it needs `admin off` in the global block (bootstrap's helper adds it unless an admin option is already there): "+remedy, true)
+		return
+	}
+	live := false
+	if d.h.LookPath("curl") {
+		// Exit 0 is any HTTP answer at all; 7 is nothing listening.
+		code, _ := d.run("curl", "-s", "-o", "/dev/null", "--connect-timeout", "2", "--max-time", "3", "http://localhost:2019/")
+		live = code == 0
+	}
+	d.add("caddy-admin", !live, "admin API off",
+		"/etc/caddy/Caddyfile has `admin off` but Caddy still answers on localhost:2019: the running Caddy predates the edit; run: lens tls restart", true)
 }
 
-// caddyGlobalProtocols returns the arguments of the first `protocols` option
+// caddyGlobalOption returns the arguments of the first option called name
 // inside the Caddyfile's global options block (the bare `{` that must open
 // the file), and whether there was one.
-func caddyGlobalProtocols(caddyfile string) (string, bool) {
+func caddyGlobalOption(caddyfile, name string) (string, bool) {
 	depth, started := 0, false
 	for _, line := range strings.Split(caddyfile, "\n") {
 		s := strings.TrimSpace(line)
@@ -573,7 +602,7 @@ func caddyGlobalProtocols(caddyfile string) (string, bool) {
 				return "", false
 			}
 			started = true
-		} else if f := strings.Fields(s); f[0] == "protocols" {
+		} else if f := strings.Fields(s); f[0] == name {
 			return strings.Join(f[1:], " "), true
 		}
 		depth += strings.Count(s, "{") - strings.Count(s, "}")

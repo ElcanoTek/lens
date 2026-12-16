@@ -441,7 +441,7 @@ if [[ "$SETUP_CADDY" == "y" ]]; then
   if [[ "$LENS_CADDY_ADD_IMPORT" == 1 ]]; then
     { echo ""; echo "# Managed by Elcano service bootstraps"; echo "import conf.d/*.caddy"; } >> "$caddyfile"
   fi
-  # One global options block: HTTP/1.1 + HTTP/2 only (the firewall below opens
+  # One global options block: the admin API off, HTTP/1.1 + HTTP/2 only (the firewall below opens
   # TCP 443, never UDP 443, so HTTP/3 would only make browsers time out on
   # QUIC first), plus the ACME email. Extends an existing block; idempotent.
   ensure_rc=0
@@ -490,8 +490,9 @@ if [[ "$SETUP_CADDY" == "y" ]]; then
   fi
 
   systemctl enable caddy >/dev/null 2>&1 || true
-  if systemctl is-active --quiet caddy; then systemctl reload caddy || die "caddy reload failed"
-  else systemctl start caddy || die "caddy failed to start"; fi
+  # Restart, not reload: `admin off` (lens_caddy_ensure_global) leaves Caddy
+  # no admin API for `caddy reload` to talk to.
+  systemctl restart caddy || die "caddy failed to start"
   ok "Caddy running — auto-renews ~30 days before expiry, no cron needed"
 
   if [[ "$USE_LETSENCRYPT" == "y" ]]; then

@@ -35,13 +35,13 @@ func (c *CLI) tls(args []string) int {
 	switch sub {
 	case "status":
 		return c.tlsStatus()
-	case "reload":
-		return c.execAsRoot("caddy", "reload", "--config", "/etc/caddy/Caddyfile")
-	case "restart":
+	case "reload", "restart":
+		// Bootstrap turns Caddy's admin API off (admin off), and `caddy
+		// reload` needs it, so applying a changed Caddyfile is a restart.
 		return c.execAsRoot("systemctl", "restart", "caddy.service")
 	default:
 		fmt.Fprint(c.Stdout, `lens tls status     show hostname + cert expiry + Caddy state
-lens tls reload     reload /etc/caddy/Caddyfile
+lens tls reload     apply /etc/caddy/Caddyfile (restarts Caddy: its admin API is off)
 lens tls restart    restart Caddy
 `)
 		return 0

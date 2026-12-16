@@ -261,7 +261,9 @@ func TestBootstrapUsesTheTestedCaddyHelpersBeforeOpeningFirewall(t *testing.T) {
 // what lens.elcanotek.com runs today.
 const stockCaddyfile = "{\n\temail ops@elcanotek.com\n}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"
 
-const noH3 = "\tservers {\n\t\tprotocols h1 h2\n\t}\n"
+// managed is what lens_caddy_ensure_global adds to the global block: the
+// admin API off and HTTP/1.1 + HTTP/2 only.
+const managed = "\tadmin off\n\tservers {\n\t\tprotocols h1 h2\n\t}\n"
 
 // ensureGlobal runs lens_caddy_ensure_global on caddyfile and returns its exit
 // code; the file is left for the caller to read.
@@ -279,21 +281,25 @@ func ensureGlobal(t *testing.T, caddyfile, email string) int {
 }
 
 // Bootstrap opens only TCP 443 (the firewalld https service), so the global
-// options block must stop Caddy advertising HTTP/3 on UDP 443, inside the one
-// global block Caddy allows, and re-running bootstrap must change nothing.
-func TestCaddyEnsureGlobalServesNoHTTP3(t *testing.T) {
+// options block must stop Caddy advertising HTTP/3 on UDP 443, and it turns
+// off Caddy's unauthenticated admin API, inside the one global block Caddy
+// allows; re-running bootstrap must change nothing.
+func TestCaddyEnsureGlobalServesNoHTTP3AndNoAdminAPI(t *testing.T) {
 	for _, tc := range []struct{ name, before, email, want string }{
 		{"stock fedora with email", stockCaddyfile, "",
-			"{\n\temail ops@elcanotek.com\n" + noH3 + "}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"},
+			"{\n\temail ops@elcanotek.com\n" + managed + "}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"},
 		{"existing email wins", stockCaddyfile, "other@example.org",
-			"{\n\temail ops@elcanotek.com\n" + noH3 + "}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"},
+			"{\n\temail ops@elcanotek.com\n" + managed + "}\n\nhttp:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"},
 		{"no global block, comments stay first", "# header\n\nimport conf.d/*.caddy\n", "ops@example.org",
-			"# header\n\n{\n\temail ops@example.org\n" + noH3 + "}\n\nimport conf.d/*.caddy\n"},
-		{"empty file", "", "", "{\n" + noH3 + "}\n"},
+			"# header\n\n{\n\temail ops@example.org\n" + managed + "}\n\nimport conf.d/*.caddy\n"},
+		{"empty file", "", "", "{\n" + managed + "}\n"},
 		// Comments after the block's braces are valid Caddyfile; the block is
 		// still found and extended, never duplicated.
 		{"inline comments on the braces", "{ # global options\n\temail ops@example.org\n} # end\n\nsite {\n}\n", "",
-			"{ # global options\n\temail ops@example.org\n" + noH3 + "} # end\n\nsite {\n}\n"},
+			"{ # global options\n\temail ops@example.org\n" + managed + "} # end\n\nsite {\n}\n"},
+		// A hand-written admin option is the operator's; it is kept as is.
+		{"hand-written admin kept", "{\n\tadmin unix//run/caddy/admin.sock\n}\n", "",
+			"{\n\tadmin unix//run/caddy/admin.sock\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			caddyfile := filepath.Join(t.TempDir(), "Caddyfile")
@@ -341,7 +347,7 @@ func TestCaddyEnsureGlobalKeepsOwnership(t *testing.T) {
 	if rc := ensureGlobal(t, caddyfile, ""); rc != 0 {
 		t.Fatalf("rc %d", rc)
 	}
-	if !strings.Contains(readFile(t, caddyfile), noH3) {
+	if !strings.Contains(readFile(t, caddyfile), managed) {
 		t.Fatal("the file was not rewritten")
 	}
 	st, err := os.Stat(caddyfile)
@@ -364,7 +370,7 @@ func TestCaddyEnsureGlobalAddsEmailToTheSameBlock(t *testing.T) {
 			t.Fatalf("%q: rc %d", email, rc)
 		}
 	}
-	want := "{\n" + noH3 + "\temail ops@example.org\n}\n\nimport Caddyfile.d/*.caddyfile\n"
+	want := "{\n" + managed + "\temail ops@example.org\n}\n\nimport Caddyfile.d/*.caddyfile\n"
 	if got := readFile(t, caddyfile); got != want {
 		t.Fatalf("%s\nwant:\n%s", got, want)
 	}
@@ -372,21 +378,22 @@ func TestCaddyEnsureGlobalAddsEmailToTheSameBlock(t *testing.T) {
 
 // A hand-written servers option without protocols is left alone (exit 3, so
 // bootstrap warns) rather than guessed at; an explicit protocols is kept.
+// The admin API is still turned off.
 func TestCaddyEnsureGlobalLeavesHandWrittenServers(t *testing.T) {
 	for _, tc := range []struct {
-		before string
-		rc     int
+		servers string
+		rc      int
 	}{
-		{"{\n\tservers {\n\t\ttimeouts {\n\t\t\tidle 1m\n\t\t}\n\t}\n}\n\nsite {\n}\n", 3},
-		{"{\n\tservers :443 {\n\t\tprotocols h1 h2 h3\n\t}\n}\n\nsite {\n}\n", 0},
+		{"\tservers {\n\t\ttimeouts {\n\t\t\tidle 1m\n\t\t}\n\t}\n", 3},
+		{"\tservers :443 {\n\t\tprotocols h1 h2 h3\n\t}\n", 0},
 	} {
 		caddyfile := filepath.Join(t.TempDir(), "Caddyfile")
-		write(t, caddyfile, tc.before, 0o644)
+		write(t, caddyfile, "{\n"+tc.servers+"}\n\nsite {\n}\n", 0o644)
 		if rc := ensureGlobal(t, caddyfile, ""); rc != tc.rc {
 			t.Fatalf("rc %d, want %d", rc, tc.rc)
 		}
-		if got := readFile(t, caddyfile); got != tc.before {
-			t.Fatalf("changed:\n%s", got)
+		if got, want := readFile(t, caddyfile), "{\n"+tc.servers+"\tadmin off\n}\n\nsite {\n}\n"; got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 		}
 	}
 }
@@ -397,6 +404,10 @@ func TestBootstrapWritesTheGlobalBlockThroughTheHelper(t *testing.T) {
 	text := read(t, "scripts/bootstrap.sh")
 	if !strings.Contains(text, `lens_caddy_ensure_global "$caddyfile" "$LE_EMAIL"`) {
 		t.Error("bootstrap does not call lens_caddy_ensure_global")
+	}
+	// With the admin API off there is nothing for `caddy reload` to talk to.
+	if strings.Contains(text, "reload caddy") || !strings.Contains(text, "systemctl restart caddy") {
+		t.Error("bootstrap must restart Caddy, not reload it")
 	}
 	if strings.Contains(text, `'{\n\temail`) {
 		t.Error("bootstrap still prepends its own global block")
