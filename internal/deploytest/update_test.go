@@ -456,3 +456,20 @@ func TestUpdateRefusesASourceCheckoutOthersCanWrite(t *testing.T) {
 	}
 	b.assertPythonRelease(t)
 }
+
+// A bin/lens the service could have written is marked when update takes the
+// app dir back, and the marker goes with it when the swap installs the new
+// release's bin/.
+func TestUpdateReplacesAMarkedBinaryAndDropsTheMarker(t *testing.T) {
+	b := newUpdateBox(t)
+	write(t, filepath.Join(b.app, "bin/lens"), "#!/bin/sh\necho planted\n", 0o777)
+	if r := b.run(t); r.code != 0 {
+		t.Fatalf("update: %s", r.stderr)
+	}
+	if exists(filepath.Join(b.app, "bin/.service-owned")) {
+		t.Fatal("the marker survived the swap")
+	}
+	if strings.Contains(readFile(t, filepath.Join(b.app, "bin/lens")), "planted") {
+		t.Fatal("bin/lens was not replaced")
+	}
+}

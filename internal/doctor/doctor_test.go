@@ -874,3 +874,112 @@ func TestServiceWritablePathCountsSupplementaryGroups(t *testing.T) {
 		t.Fatalf("shared supplementary group: %q, %v", p, err)
 	}
 }
+
+// Doctor runs as root and prints chown remedies an operator will paste. For
+// a link the service planted in its own /var/lib/lens (or in /opt/lens on a
+// box not yet updated), a chown would hand the link's target to the service,
+// so doctor flags the link instead and never reads through it.
+func TestDoctorFlagsLinkedStateFilesInsteadOfChowningThem(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("k"), 32))
+	secret := filepath.Join(t.TempDir(), "shadow")
+	writeFile(t, secret, "LENS_AUTH_MODE=central\nOPENROUTER_API_KEY=a\nAUTH_SIGNING_PUBKEY="+key+"\n", 0o600)
+
+	app, root := t.TempDir(), t.TempDir()
+	tokens := filepath.Join(root, "var/lib/lens/api_tokens.db")
+	if err := os.MkdirAll(filepath.Dir(tokens), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, tokens); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(app, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
+	checks := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(root)))
+	if c := checks["configuration"]; c.Status != StatusFail || !strings.Contains(c.Detail, "is a symlink") {
+		t.Fatalf("configuration = %+v", c)
+	}
+	if c := checks["env-readable"]; c.Name != "" {
+		t.Fatalf("checked a linked .env's owner: %+v", c)
+	}
+	if c := checks["token-db"]; c.Status != StatusFail || !strings.Contains(c.Detail, "symlink") {
+		t.Fatalf("token-db = %+v", c)
+	}
+	for _, c := range checks {
+		suggests := strings.Contains(c.Detail, "chown lens:") || strings.Contains(c.Detail, "chown root:") || strings.Contains(c.Detail, "chmod 6")
+		if suggests && (strings.Contains(c.Detail, tokens) || strings.Contains(c.Detail, ".env")) {
+			t.Fatalf("%s suggests chowning a link: %s", c.Name, c.Detail)
+		}
+	}
+}
+
+// A FIFO the service put in place of its job queue must not hang doctor.
+func TestDoctorDoesNotBlockOnAFIFOJobQueue(t *testing.T) {
+	app := t.TempDir()
+	jobs := filepath.Join(app, "managed-files/outputs/_jobs.json")
+	if err := os.MkdirAll(filepath.Dir(jobs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(jobs, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan Check, 1)
+	go func() {
+		f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
+		done <- byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))["jobs"]
+	}()
+	select {
+	case c := <-done:
+		if c.Status == StatusOK {
+			t.Fatalf("jobs = %+v", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("doctor blocked opening a FIFO")
+	}
+}
+
+// The app dir is only as safe as the way to it: a directory above it that the
+// service can write (here world-writable) lets it swap the whole directory
+// under root, though the directory itself is root-style 0755. Reached
+// through a link, the link's target's parents count.
+func TestAppDirCountsTheWayToIt(t *testing.T) {
+	open := filepath.Join(t.TempDir(), "open")
+	app := filepath.Join(open, "lens")
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	via := filepath.Join(t.TempDir(), "via")
+	if err := os.Symlink(app, via); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
+	for _, path := range []string{app, via} {
+		c := byName(Diagnose(context.Background(), Options{App: path, Src: path, User: "lens"}, f.host(t.TempDir())))["app-dir"]
+		if c.Status != StatusFail || !strings.Contains(c.Detail, "can write "+open) {
+			t.Fatalf("app-dir %s = %+v", path, c)
+		}
+	}
+}
+
+// A bin/ root took from the service account (marked by update) holds a
+// binary root must not run, though it is root's now.
+func TestDoctorNeverRunsAMarkedBinary(t *testing.T) {
+	rev := strings.Repeat("ab", 20)
+	app := t.TempDir()
+	goRelease(t, app, rev)
+	writeFile(t, filepath.Join(app, "bin", ServiceOwnedMarker), "", 0o644)
+	f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
+	c := byName(Diagnose(context.Background(), Options{App: app, Src: t.TempDir(), User: "lens"}, f.host(t.TempDir())))["binary"]
+	if c.Status != StatusFail || !strings.Contains(c.Detail, "Not run") {
+		t.Fatalf("binary = %+v", c)
+	}
+	for _, argv := range f.calls {
+		if argv[0] == filepath.Join(app, "bin/lens") {
+			t.Fatalf("ran a marked binary: %v", argv)
+		}
+	}
+}

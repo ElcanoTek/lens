@@ -19,6 +19,7 @@ import (
 
 	"github.com/ElcanoTek/lens/internal/doctor"
 	"github.com/ElcanoTek/lens/internal/dotenv"
+	"github.com/ElcanoTek/lens/internal/pathguard"
 )
 
 // secretLine is the bash CLI's awk filter: any line mentioning one of these
@@ -209,19 +210,30 @@ func openEnvFile(path string) (*os.File, error) {
 
 // serviceCannotWrite fails unless dir is a directory the service account
 // acct cannot write to (through its primary or a supplementary group
-// included), i.e. cannot add, rename or replace names in.
+// included), i.e. cannot add, rename or replace names in, and cannot swap on
+// the way there either: a directory above it, or a link it could repoint
+// (doctor.ServiceOther).
 func serviceCannotWrite(dir, name string, acct doctor.Account) error {
-	fi, err := os.Stat(dir)
+	other := doctor.ServiceOther(acct)
+	resolved, found, err := pathguard.Resolve(dir, other)
 	if err != nil {
 		return err
 	}
-	st, ok := sysStat(fi)
-	if !fi.IsDir() || !ok {
-		return fmt.Errorf("%s is not a directory", dir)
+	if found == "" {
+		fi, err := pathguard.Lstat(resolved)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode.IsDir() {
+			return fmt.Errorf("%s is not a directory", dir)
+		}
+		if other.CanWrite(fi) {
+			found = dir
+		}
 	}
-	if doctor.ServiceCanWrite(doctor.FileInfo{Mode: fi.Mode(), IsDir: true, UID: int(st.Uid), GID: int(st.Gid)}, acct) {
+	if found != "" {
 		return fmt.Errorf("refusing: the service account %s can write %s, so it could swap .env for a link "+
-			"root would follow; run lens update, which makes the directory root's", name, dir)
+			"root would follow; run lens update, which makes %s root's (a directory or link above it is yours to fix)", name, found, dir)
 	}
 	return nil
 }
@@ -376,20 +388,16 @@ func readEnvFile(path string) ([]byte, os.FileInfo, error) {
 	return raw, fi, err
 }
 
-// onlyMineToWrite fails unless dir is a directory (not a link) the effective
-// user owns and no group or other account can write.
+// onlyMineToWrite fails unless no other account can write dir or swap it on
+// the way there (pathguard.OthersCanReplace).
 func onlyMineToWrite(dir string) error {
-	fi, err := os.Lstat(dir)
+	found, err := pathguard.OthersCanReplace(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("refusing: %w", err)
 	}
-	st, ok := sysStat(fi)
-	if !fi.IsDir() || !ok {
-		return fmt.Errorf("refusing: %s is not a directory", dir)
-	}
-	if int(st.Uid) != os.Geteuid() || fi.Mode().Perm()&0o022 != 0 {
+	if found != "" {
 		return fmt.Errorf("refusing: another account can write %s, so it could swap the new .env before it is "+
-			"renamed into place; run lens update, which makes the directory root's 0755", dir)
+			"renamed into place; run lens update, which makes the directory root's 0755", found)
 	}
 	return nil
 }

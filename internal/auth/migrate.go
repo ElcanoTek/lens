@@ -20,6 +20,8 @@ import (
 	"unicode/utf8"
 
 	sqlite "modernc.org/sqlite"
+
+	"github.com/ElcanoTek/lens/internal/pathguard"
 )
 
 // pyWS is the character class Python's re \s matches in a str pattern.
@@ -82,21 +84,17 @@ func openNoFollow(path, what string) (*os.File, error) {
 	return f, nil
 }
 
-// onlyMineToWrite fails unless dir is a directory (not a link) the effective
-// user owns and no group or other account can write: root renames a file it
-// wrote into dir, and anyone else who could write dir could swap that file.
+// onlyMineToWrite fails unless no other account can write dir or swap it on
+// the way there (pathguard.OthersCanReplace): root renames a file it wrote
+// into dir, and anyone else who could write dir could swap that file.
 func onlyMineToWrite(dir string) error {
-	info, err := os.Lstat(dir)
+	found, err := pathguard.OthersCanReplace(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("refusing to rewrite the env file: %w", err)
 	}
-	u, _, ok := ownerOf(info)
-	if !info.IsDir() || !ok {
-		return fmt.Errorf("refusing: %s is not a directory", dir)
-	}
-	if u != os.Geteuid() || info.Mode().Perm()&0o022 != 0 {
+	if found != "" {
 		return fmt.Errorf("refusing to rewrite the env file: another account can write %s; "+
-			"run lens update, which makes it root's 0755", dir)
+			"run lens update, which makes it root's 0755", found)
 	}
 	return nil
 }

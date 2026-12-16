@@ -578,16 +578,21 @@ directory is not sticky. So:
   checking nothing in it was changed.
 - `lens doctor` runs as root, so it does not run `bin/lens --version` or
   `git` where the service account could have changed them, or where it
-  cannot tell, and says so.
+  cannot tell, and says so. It reads `.env`, `.deployed-revision` and the
+  job queue without following a link or blocking on a FIFO, and flags a
+  link in place of `.env` or a database instead of printing a `chown` that
+  would act on the link's target.
 - `/var/lib/lens` is the service's (`lens:lens 0750`). `migrate-access-db`
   (root, during bootstrap and update) reads the legacy database, checks an
   existing one and owns either only through descriptors that do not follow
   links, and does all its SQLite work on copies in a private temporary
   directory (SQLite on the real file would leave a root-owned `-shm`). It
   rewrites a legacy `LENS_ACCESS_DB` in `.env` the same way.
-- `lens env show`, `env set` and bootstrap's `env dump0` read `.env` without
-  following a link; `env set` keeps its owner and mode, and refuses a
-  directory another account can write.
+- `lens env show`, `env set`, bootstrap's `env dump0` and `lens submit` read
+  `.env` without following a link; `env set` keeps its owner and mode, and
+  refuses a directory another account can write, or one reached through a
+  directory or link another account could change (`env edit` and doctor's
+  `app-dir` check the way to `/opt/lens` the same way, `internal/pathguard`).
 - Rollback snapshots (`/opt/lens.rollback.*`) and what rollback restores from
   them are root's with no group or world write, whoever owned the release
   files when the snapshot was taken.
@@ -601,7 +606,12 @@ directory is not sticky. So:
 Bootstrap and every update apply this first (`lens_secure_app_dir` in
 `scripts/lib/deploy.sh`), so the first update of a box installed by an older
 release converts it in place: the release files the service owned become
-root's before root snapshots or reads them (`lens_take_release_files`), and
+root's before root snapshots or reads them (`lens_take_release_files`). Taking
+`bin/` does not make its binary trustworthy, so when `bin/lens` could have
+been the service's (it, `bin/` or `/opt/lens` was not root's, or was
+writable by others) `bin/.service-owned` marks it: update's version check,
+`lens doctor` and rollback's CLI install never run or install a marked
+binary, and the update's swap (or bootstrap) replaces `bin/` and the marker.
 `managed-files`, `data/`, `.env`, `config.json` and run files keep their
 owner, path and contents. The
 update refuses to continue, with the live install untouched, when `.env`, or
@@ -700,7 +710,14 @@ lens doctor
 `lens_restore_release` puts back the snapshot's tree, its `bin/lens`, its
 Python `.venv` when it has one, the unit and whatever `/usr/local/bin/lens`
 was (a copy of the binary, or the Python release's copied bash script; a
-symlink left by an early Go build is restored as a copy).
+symlink left by an early Go build is restored as a copy). It refuses a
+snapshot anyone but root owns or can write: snapshots taken before update.sh
+made them root's (`lens:lens`) could have been changed by the service, and
+the restore installs their unit and binary as root. `lens update` removes
+such snapshots when it prunes. A restored `bin/lens` that was the service
+account's (its `bin/` holds `.service-owned`, below) is never installed as
+`/usr/local/bin/lens`; run `bash /opt/lens-src/scripts/update.sh` to install
+a verified release and its CLI.
 Application rollback does not undo DNF packages, the Go toolchain or module
 cache in `/var/cache/lens-build`, migrated auth state or the removal of the
 old Firecrawl stack.

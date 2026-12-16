@@ -9,8 +9,22 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
+
+	"github.com/ElcanoTek/lens/internal/pathguard"
+)
+
+// ServiceOwnedMarker is the file lens_take_release_files (scripts/lib/
+// deploy.sh) leaves in bin/ when it took bin/ from another account: the
+// binary there may be anything the service put there, so root never runs it.
+// The next update or bootstrap replaces bin/ and so drops the marker.
+const ServiceOwnedMarker = ".service-owned"
+
+// Largest state files doctor reads: .env and .deployed-revision, and the
+// job queue.
+const (
+	maxStateFile = 1 << 20
+	maxJobsFile  = 64 << 20
 )
 
 // ServiceCanWrite reports whether acct could change the entry fi describes:
@@ -56,65 +70,20 @@ func ServiceWritablePath(dir string, acct Account) (string, error) {
 	return found, err
 }
 
-// maxLinkHops is the kernel's limit on links followed in one lookup.
-const maxLinkHops = 40
+// ServiceOther is acct as the other account pathguard.Resolve guards
+// against: it owns what has its uid, and writes what ServiceCanWrite says.
+func ServiceOther(acct Account) pathguard.Other {
+	return pathguard.Other{
+		Owns: func(fi pathguard.Info) bool { return fi.UID == acct.UID },
+		CanWrite: func(fi pathguard.Info) bool {
+			return ServiceCanWrite(FileInfo{Mode: fi.Mode, UID: fi.UID, GID: fi.GID}, acct)
+		},
+	}
+}
 
-// serviceReplaceablePath resolves path one name at a time, from /, the way
-// the kernel will when root later opens it, and returns the real directory
-// it names. found is the first step acct could change: a directory on the
-// way that it could add, rename or replace names in, or a name it owns in a
-// sticky directory (/tmp lets the owner of an entry remove it, so a link
-// acct owns there is a link it can repoint). Every link on the way is
-// checked this way too, and so is every directory its target passes.
+// serviceReplaceablePath is pathguard.Resolve against the service account.
 func serviceReplaceablePath(path string, acct Account) (resolved, found string, err error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", "", err
-	}
-	rest := strings.Split(strings.TrimPrefix(abs, "/"), "/")
-	cur, hops := "/", 0
-	for len(rest) > 0 {
-		name := rest[0]
-		rest = rest[1:]
-		switch name {
-		case "", ".":
-			continue
-		case "..":
-			cur = filepath.Dir(cur)
-			continue
-		}
-		parent, err := lstatFile(cur)
-		if err != nil {
-			return "", "", err
-		}
-		next := filepath.Join(cur, name)
-		if parent.UID == acct.UID || (parent.Mode&fs.ModeSticky == 0 && ServiceCanWrite(parent, acct)) {
-			return "", cur, nil
-		}
-		fi, err := lstatFile(next)
-		if err != nil {
-			return "", "", err
-		}
-		if parent.Mode&fs.ModeSticky != 0 && fi.UID == acct.UID {
-			return "", next, nil
-		}
-		if fi.Mode&fs.ModeSymlink == 0 {
-			cur = next
-			continue
-		}
-		if hops++; hops > maxLinkHops {
-			return "", "", fmt.Errorf("%s: too many levels of symbolic links", abs)
-		}
-		target, err := os.Readlink(next)
-		if err != nil {
-			return "", "", err
-		}
-		if filepath.IsAbs(target) {
-			cur = "/"
-		}
-		rest = append(strings.Split(target, "/"), rest...)
-	}
-	return cur, "", nil
+	return pathguard.Resolve(path, ServiceOther(acct))
 }
 
 // lstatFile is statFile without following a final symlink.

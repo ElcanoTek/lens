@@ -130,10 +130,12 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
       RELEASE_TAG="$(lens_release_latest_tag)" || die "could not determine latest published release tag from GitHub"
     fi
     [[ "$RELEASE_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || die "invalid release tag: $RELEASE_TAG"
-    # Only a binary root owns: on a box from before lens_secure_app_dir, bin/
-    # may be a directory the service user planted.
+    # Only a binary root owns and did not take from the service user: on a
+    # box from before lens_secure_app_dir, bin/ may hold anything the service
+    # put there, and lens_secure_app_dir marks it so (it is root's by now).
     if [[ -x "$APP_DIR/bin/lens" && -O "$APP_DIR/bin" && -O "$APP_DIR/bin/lens" &&
-          ! -L "$APP_DIR/bin" && ! -L "$APP_DIR/bin/lens" ]]; then
+          ! -L "$APP_DIR/bin" && ! -L "$APP_DIR/bin/lens" &&
+          ! -e "$APP_DIR/bin/$LENS_SERVICE_OWNED_MARKER" && ! -L "$APP_DIR/bin/$LENS_SERVICE_OWNED_MARKER" ]]; then
       current_ver="$("$APP_DIR/bin/lens" --version 2>/dev/null | awk '{print $2}' || true)"
       if [[ -n "$current_ver" ]] && lens_release_older "$RELEASE_TAG" "$current_ver"; then
         if [[ "$EXPLICIT_TAG" != "1" && "$ALLOW_DOWNGRADE" != "1" ]]; then

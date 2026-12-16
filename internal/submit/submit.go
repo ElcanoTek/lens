@@ -42,6 +42,7 @@ import (
 
 	"github.com/ElcanoTek/lens/internal/categories"
 	"github.com/ElcanoTek/lens/internal/opscli"
+	"github.com/ElcanoTek/lens/internal/pathguard"
 )
 
 const usage = "usage: lens submit FILE [--name NAME] [--categories JSON] [--ctv] [--decision-model M]\n" +
@@ -436,9 +437,10 @@ func install(src string, dir *os.Root, name string, own func(*os.File) error) er
 }
 
 // envFileValue reads KEY=value from a .env the way the bash CLI's awk did:
-// everything after the first "=", quotes removed.
+// everything after the first "=", quotes removed. Root runs it, so the file
+// is read without following a link or blocking on a FIFO in its place.
 func envFileValue(path, key string) (string, bool) {
-	raw, err := os.ReadFile(path) //nolint:gosec // the instance's .env
+	raw, err := pathguard.ReadRegular(path, 1<<20)
 	if err != nil {
 		return "", false
 	}

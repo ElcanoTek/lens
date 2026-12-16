@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -397,5 +398,37 @@ func TestEnvFileValue(t *testing.T) {
 	}
 	if _, ok := envFileValue(path, "MISSING"); ok {
 		t.Fatal("missing key found")
+	}
+}
+
+// Root reads LENS_PUBLIC_URL from the instance's .env for lens submit, and
+// forwards and prints it: never from a file a link in .env's place points
+// at, and never blocking on a FIFO there.
+func TestEnvFileValueRefusesALinkAndAFIFO(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "root-only")
+	if err := os.WriteFile(secret, []byte("LENS_PUBLIC_URL=leaked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(dir, "linked.env")
+	if err := os.Symlink(secret, linked); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := envFileValue(linked, "LENS_PUBLIC_URL"); ok {
+		t.Fatalf("read %q through a link", v)
+	}
+	fifo := filepath.Join(dir, "fifo.env")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan bool, 1)
+	go func() { _, ok := envFileValue(fifo, "LENS_PUBLIC_URL"); done <- ok }()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("read a value from a FIFO")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked opening a FIFO")
 	}
 }

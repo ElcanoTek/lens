@@ -51,9 +51,11 @@ type Host struct {
 	Geteuid    func() int
 	LookupUser func(name string) (Account, error)
 	Stat       func(path string) (FileInfo, error)
-	SameFile   func(a, b string) bool
-	DiskFree   func(path string) (uint64, error)
-	Now        func() time.Time
+	// Lstat is Stat without following a final link.
+	Lstat    func(path string) (FileInfo, error)
+	SameFile func(a, b string) bool
+	DiskFree func(path string) (uint64, error)
+	Now      func() time.Time
 	// Root prefixes fixed host paths (/etc/os-release, /etc/subuid,
 	// /proc/<pid>/exe, /var/lib/lens/*, …) so tests can supply a fake tree.
 	// App and Src from Options are never prefixed.
@@ -78,6 +80,9 @@ func (h Host) withDefaults() Host {
 	}
 	if h.Stat == nil {
 		h.Stat = statFile
+	}
+	if h.Lstat == nil {
+		h.Lstat = lstatFile
 	}
 	if h.SameFile == nil {
 		h.SameFile = sameFile

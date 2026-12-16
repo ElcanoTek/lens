@@ -504,3 +504,24 @@ func TestLegacyEnvRewriteRefusesALinkAndASharedDirectory(t *testing.T) {
 		t.Fatalf("mode = %v", modeOf(t, envFile))
 	}
 }
+
+// The env rewrite renames a new file into the env file's directory, so a
+// directory above it another account can write is as bad as the directory.
+func TestLegacyEnvRewriteRefusesADirectoryUnderOneOthersCanWrite(t *testing.T) {
+	const legacy, target = "/opt/lens/data/access.db", "/var/lib/lens/access.db"
+	shared := t.TempDir()
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(shared, "lens")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envFile := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envFile, []byte("LENS_ACCESS_DB="+legacy+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := RewriteLegacyEnvPath(envFile, legacy, target); err == nil || changed || !strings.Contains(err.Error(), "another account can write "+shared) {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+}

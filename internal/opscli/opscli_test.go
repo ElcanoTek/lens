@@ -412,10 +412,11 @@ func TestEnvEditRefusesADirectoryTheServiceUserCanWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
-	// The test's own account plays the service user, so it owns the app dir.
+	// The test's own account plays the service user, so it owns the app dir
+	// (and the temporary directory above it, which the check reaches first).
 	h.LookupUser = func(string) (doctor.Account, error) { return doctor.Account{UID: os.Getuid(), GID: os.Getgid()}, nil }
 	if code := h.Main("env", []string{"edit"}); code != 1 || len(h.owns) != 0 || len(h.runs) != 0 ||
-		!strings.Contains(h.stderr.String(), "can write "+app) {
+		!strings.Contains(h.stderr.String(), "lens can write "+filepath.Dir(app)) {
 		t.Fatalf("code %d owns %v runs %v stderr %q", code, h.owns, h.runs, h.stderr.String())
 	}
 	// World-writable is no better, whoever owns it.
@@ -677,5 +678,47 @@ func TestSetKeyRoundTripsBackslashesAndQuotes(t *testing.T) {
 		if k := fmt.Sprintf("K%d", i); got[k] != v {
 			t.Errorf("%s = %q, want %q", k, got[k], v)
 		}
+	}
+}
+
+// The .env directory is only as safe as the way to it: under a directory the
+// service can write (here world-writable), it could swap the app dir
+// mid-edit, so root's editor would write wherever it chose.
+func TestEnvEditRefusesAnAppDirUnderOneTheServiceCanWrite(t *testing.T) {
+	_, _, editor := envEditBox(t)
+	open := filepath.Join(t.TempDir(), "open")
+	app := filepath.Join(open, "lens")
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, ".env"), []byte("K=v\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
+	if code := h.Main("env", []string{"edit"}); code != 1 || len(h.runs) != 0 || !strings.Contains(h.stderr.String(), "can write "+open) {
+		t.Fatalf("code=%d runs=%v stderr=%q", code, h.runs, h.stderr.String())
+	}
+}
+
+// env set renames a new .env into a directory no other account may be
+// able to swap: a parent another account can write is as bad as the
+// directory itself.
+func TestEnvSetRefusesADirectoryUnderOneOthersCanWrite(t *testing.T) {
+	shared := t.TempDir()
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(shared, "lens")
+	if err := os.Mkdir(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetKey(filepath.Join(app, ".env"), "K", "v"); err == nil || !strings.Contains(err.Error(), "another account can write "+shared) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(app, ".env")); err == nil {
+		t.Fatal("wrote .env anyway")
 	}
 }

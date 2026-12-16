@@ -196,32 +196,39 @@ func TestSecureAppDirTakesTheReleaseFilesButNotTheState(t *testing.T) {
 	}
 }
 
-// Rollback copies a snapshot back as root: what lands in the release tree is
-// nobody else's to write, even from a snapshot taken before this release.
-func TestRestoreLeavesNothingOthersCanWrite(t *testing.T) {
+// Rollback installs a snapshot's unit and binary as root, so it restores
+// only a snapshot nobody else could have changed: one another account can
+// write (as every snapshot taken before update.sh made them root's) is
+// refused with the live install untouched.
+func TestRestoreRefusesASnapshotOthersCouldChange(t *testing.T) {
 	requireTools(t, "rsync")
 	dir := t.TempDir()
 	live, backup := filepath.Join(dir, "live"), filepath.Join(dir, "backup")
 	unit, cli := filepath.Join(dir, "unit"), filepath.Join(dir, "cli")
 	tree(t, live, map[string]string{"bin/lens": "v2"})
-	tree(t, backup, map[string]string{"bin/lens": "v1", "static/main.js": "js", ".venv/python": "py",
-		"lens.service.previous": "unit"})
-	for _, rel := range []string{"bin/lens", "static", ".venv/python"} {
-		if err := os.Chmod(filepath.Join(backup, rel), 0o777); err != nil {
-			t.Fatal(err)
-		}
+	tree(t, backup, map[string]string{"bin/lens": "v1", "static/main.js": "js", "lens.service.previous": "unit", "lens-cli.previous": "cli"})
+	if err := os.Chmod(filepath.Join(backup, "static"), 0o777); err != nil {
+		t.Fatal(err)
 	}
-	r := bash(t, `source "$1"; export LENS_BIN_OWNER="$(id -un):$(id -gn)"; lens_restore_release "$2" "$3" "$4" "$5"`, []string{lib(t), live, backup, unit, cli})
-	if r.code != 0 {
-		t.Fatal(r.stderr)
+	restore := func() result {
+		return bash(t, `source "$1"; export LENS_BIN_OWNER="$(id -un):$(id -gn)"; lens_restore_release "$2" "$3" "$4" "$5"`, []string{lib(t), live, backup, unit, cli})
 	}
-	for _, rel := range []string{"bin/lens", "static", ".venv/python"} {
+	if r := restore(); r.code == 0 || !strings.Contains(r.stderr, "refusing to restore "+backup) {
+		t.Fatalf("restored a snapshot others can write: %d %s", r.code, r.stderr)
+	}
+	if readFile(t, filepath.Join(live, "bin/lens")) != "v2" || exists(unit) {
+		t.Fatal("a refused restore changed the live install")
+	}
+	if err := os.Chmod(filepath.Join(backup, "static"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if r := restore(); r.code != 0 || readFile(t, filepath.Join(live, "bin/lens")) != "v1" {
+		t.Fatalf("root's snapshot not restored: %d %s", r.code, r.stderr)
+	}
+	for _, rel := range []string{"bin/lens", "static"} {
 		if got := modeOf(t, filepath.Join(live, rel)); got&0o022 != 0 {
 			t.Errorf("%s restored as %v", rel, got)
 		}
-	}
-	if readFile(t, filepath.Join(live, "bin/lens")) != "v1" {
-		t.Fatal("not restored")
 	}
 }
 
@@ -998,5 +1005,136 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A snapshot another account owns (taken before update.sh made them root's)
+// is never restored, and its owner could keep it "newest" by touching it so
+// that pruning dropped root's own snapshots instead; pruning removes it and
+// counts only root's. As a plain user the stand-in is a linked snapshot,
+// whose target must survive; as root, also one owned by another uid.
+func TestPruneRollbacksRemovesSnapshotsOthersOwn(t *testing.T) {
+	dir := t.TempDir()
+	app := filepath.Join(dir, "lens")
+	outside := filepath.Join(t.TempDir(), "outside")
+	write(t, filepath.Join(outside, "keep"), "x", 0o644)
+	for n, name := range []string{"lens.rollback.aaaaaa", "lens.rollback.bbbbbb"} {
+		snap := filepath.Join(dir, name)
+		write(t, filepath.Join(snap, "bin/lens"), "v", 0o755)
+		ts := time.Unix(int64(1_000_000+n), 0)
+		if err := os.Chtimes(snap, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	untrusted := []string{filepath.Join(dir, "lens.rollback.linked")}
+	if err := os.Symlink(outside, untrusted[0]); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		foreign := filepath.Join(dir, "lens.rollback.foreign")
+		write(t, filepath.Join(foreign, "lens.service.previous"), "unit", 0o644)
+		if err := os.Chown(foreign, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		untrusted = append(untrusted, foreign)
+	}
+	// Newest of all, as their owner could make them.
+	for _, u := range untrusted {
+		ts := time.Unix(2_000_000, 0)
+		_ = os.Chtimes(u, ts, ts)
+	}
+	r := bash(t, `. "$1"; lens_prune_rollbacks "$2" 2`, []string{lib(t), app})
+	if r.code != 0 {
+		t.Fatal(r.stderr)
+	}
+	for _, u := range untrusted {
+		if _, err := os.Lstat(u); err == nil {
+			t.Errorf("%s survived pruning", u)
+		}
+	}
+	for _, name := range []string{"lens.rollback.aaaaaa", "lens.rollback.bbbbbb"} {
+		if !exists(filepath.Join(dir, name)) {
+			t.Errorf("pruned root's %s", name)
+		}
+	}
+	if !exists(filepath.Join(outside, "keep")) {
+		t.Fatal("followed a linked snapshot")
+	}
+	if !strings.Contains(r.stdout, fmt.Sprintf("removed %d rollback snapshot(s) another account owned", len(untrusted))) {
+		t.Fatalf("stdout = %q", r.stdout)
+	}
+}
+
+// Taking bin/ for root (lens_take_release_files) must not make the binary
+// in it look root's: when bin/lens could have been another account's before
+// (here: world-writable), bin/ gets the marker that keeps root from running
+// it, and the marker stays until bin/ is replaced. A bin/ that was root's
+// all along gets none.
+func TestSecureAppDirMarksABinaryItTookFromAnotherAccount(t *testing.T) {
+	secure := func(app string) result {
+		return bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app})
+	}
+	marker := func(app string) string { return filepath.Join(app, "bin", ".service-owned") }
+
+	trusted := t.TempDir()
+	write(t, filepath.Join(trusted, "bin/lens"), "#!/bin/sh\n", 0o755)
+	if r := secure(trusted); r.code != 0 || exists(marker(trusted)) {
+		t.Fatalf("root's own bin/ marked: %d %s", r.code, r.stderr)
+	}
+
+	for name, spoil := range map[string]func(app string) error{
+		"world-writable binary":  func(app string) error { return os.Chmod(filepath.Join(app, "bin/lens"), 0o777) },
+		"group-writable app dir": func(app string) error { return os.Chmod(app, 0o775) },
+		"linked binary": func(app string) error {
+			bin := filepath.Join(app, "bin/lens")
+			elsewhere := filepath.Join(t.TempDir(), "lens")
+			write(t, elsewhere, "#!/bin/sh\n", 0o755)
+			if err := os.Remove(bin); err != nil {
+				return err
+			}
+			return os.Symlink(elsewhere, bin)
+		},
+	} {
+		app := t.TempDir()
+		write(t, filepath.Join(app, "bin/lens"), "#!/bin/sh\n", 0o755)
+		if err := spoil(app); err != nil {
+			t.Fatal(err)
+		}
+		if r := secure(app); r.code != 0 || !exists(marker(app)) {
+			t.Fatalf("%s: not marked: %d %s", name, r.code, r.stderr)
+		}
+		// Root's now, and still marked on the next run.
+		if r := secure(app); r.code != 0 || !exists(marker(app)) {
+			t.Fatalf("%s: marker lost on a second run: %d %s", name, r.code, r.stderr)
+		}
+	}
+	src := read(t, "scripts/update.sh")
+	if !strings.Contains(src, `! -e "$APP_DIR/bin/$LENS_SERVICE_OWNED_MARKER"`) {
+		t.Error("update.sh's version check must not run a marked bin/lens")
+	}
+}
+
+// Rollback never makes a binary the service owned into root's CLI.
+func TestRestoreNeverInstallsAMarkedBinaryAsTheCLI(t *testing.T) {
+	requireTools(t, "rsync")
+	dir := t.TempDir()
+	live, backup := filepath.Join(dir, "live"), filepath.Join(dir, "backup")
+	unit, cli := filepath.Join(dir, "unit"), filepath.Join(dir, "cli")
+	tree(t, live, map[string]string{"bin/lens": "v2"})
+	tree(t, backup, map[string]string{"bin/.service-owned": "", "lens.service.previous": "unit"})
+	write(t, filepath.Join(backup, "bin/lens"), "planted", 0o755)
+	// The first Go releases linked the CLI into bin/.
+	if err := os.Symlink(filepath.Join(live, "bin/lens"), filepath.Join(backup, "lens-cli.previous")); err != nil {
+		t.Fatal(err)
+	}
+	r := bash(t, `source "$1"; export LENS_BIN_OWNER="$(id -un):$(id -gn)"; lens_restore_release "$2" "$3" "$4" "$5"`, []string{lib(t), live, backup, unit, cli})
+	if r.code != 0 {
+		t.Fatal(r.stderr)
+	}
+	if _, err := os.Lstat(cli); err == nil {
+		t.Fatalf("installed the service's binary as the CLI: %q", readFile(t, cli))
+	}
+	if !strings.Contains(r.stderr, "not restoring "+cli) || readFile(t, unit) != "unit" || readFile(t, filepath.Join(live, "bin/lens")) != "planted" {
+		t.Fatalf("restore: %s", r.stderr)
 	}
 }

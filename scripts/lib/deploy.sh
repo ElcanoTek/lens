@@ -108,12 +108,15 @@ LENS_SERVICE_DIRS=(managed-files .local .config .cache)
 # those names is a symlink or not a directory. Idempotent; bootstrap.sh and
 # update.sh run it before anything else touches $APP_DIR.
 lens_secure_app_dir() {
-  local app="$1" user="$2" owner="$3" gid name path
+  local app="$1" user="$2" owner="$3" gid name path bin_trusted=1
   gid="$(id -g "$user")" || return
   if [[ -L "$app" || ! -d "$app" ]]; then
     echo "$app is not a directory" >&2
     return 1
   fi
+  # Decided before anything changes owner: taking bin/ below makes it look
+  # root's whatever it holds.
+  lens_release_bin_trusted "$app" "$owner" || bin_trusted=0
   chown "$owner" "$app" && chmod 0755 "$app" || return
   for name in "${LENS_SERVICE_DIRS[@]}"; do
     path="$app/$name"
@@ -128,7 +131,39 @@ lens_secure_app_dir() {
     fi
   done
   lens_take_release_files "$app" "$owner" || return
+  if [[ "$bin_trusted" == 0 && -d "$app/bin" && ! -L "$app/bin" ]]; then
+    lens_mark_bin_service_owned "$app/bin" || return
+  fi
   lens_secure_env_file "$app/.env" "${owner%%:*}" "$gid"
+}
+
+# The file in bin/ that says its binary was another account's before root
+# took bin/ (lens_take_release_files): root never runs a bin/lens beside it
+# (update.sh's version check, lens doctor, rollback's CLI install). Replacing
+# bin/ (update's swap, bootstrap) drops it. internal/doctor names it too.
+LENS_SERVICE_OWNED_MARKER=.service-owned
+
+# lens_release_bin_trusted APP OWNER: true when APP/bin/lens can only have
+# come from OWNER: APP, bin/ and everything in bin/ are OWNER's, nothing in
+# bin/ is a link or writable by group or world, and no marker says otherwise.
+# No bin/ at all is trusted: there is nothing to run.
+lens_release_bin_trusted() {
+  local app="$1" owner="$2" uid found
+  uid="$(id -u "${owner%%:*}")" || return
+  [[ -e "$app/bin" || -L "$app/bin" ]] || return 0
+  [[ ! -L "$app/bin" && -d "$app/bin" ]] || return 1
+  [[ ! -e "$app/bin/$LENS_SERVICE_OWNED_MARKER" && ! -L "$app/bin/$LENS_SERVICE_OWNED_MARKER" ]] || return 1
+  [[ "$(stat -c %u -- "$app")" == "$uid" ]] && (( (8#$(stat -c %a -- "$app") & 8#022) == 0 )) || return 1
+  found="$(find -P "$app/bin" \( ! -uid "$uid" -o -type l -o -perm /022 \) -print -quit)" || return 1
+  [[ -z "$found" ]]
+}
+
+# lens_mark_bin_service_owned BIN: leave the marker in BIN, which must
+# already be root's (lens_take_release_files), so nothing can swap the name
+# between the rm and the exclusive create.
+lens_mark_bin_service_owned() {
+  local marker="$1/$LENS_SERVICE_OWNED_MARKER"
+  rm -f -- "$marker" && (set -C; : > "$marker")
 }
 
 # lens_take_release_files APP OWNER: give every entry directly in APP but
@@ -255,9 +290,15 @@ lens_install_cli() {
 # builds); lens-cli.previous holds whichever it was. Snapshots written by the Python-era update.sh have no lens-cli.previous,
 # so fall back to what the restored tree ships.
 lens_restore_release() {
-  local app="$1" backup="$2" unit="$3" cli="$4"
-  # As root's, nobody else's to write: snapshots taken before update.sh made
-  # them so still hold files the service user owned.
+  local app="$1" backup="$2" unit="$3" cli="$4" binary_ok=1
+  # Root installs the snapshot's unit (run by systemd as root) and maybe its
+  # bin/lens as the CLI, so only a snapshot nobody else could have changed:
+  # update.sh takes them root's with no group or world write. A snapshot
+  # taken before that (the service user owned it) is refused.
+  if ! lens_require_owned_tree "$backup"; then
+    echo "refusing to restore $backup: another account could have changed it" >&2
+    return 1
+  fi
   rsync -a --no-owner --no-group --chmod=go-w --checksum --delete "${LENS_STATE_EXCLUDES[@]}" \
     --exclude='/lens.service.previous' --exclude='/lens-cli.previous' \
     "$backup/" "$app/" || return
@@ -268,7 +309,14 @@ lens_restore_release() {
   install -m 0644 "$backup/lens.service.previous" "$unit" || return
   # rm first: install/cp onto a symlink would write through it into bin/lens.
   rm -f "$cli" || return
-  if [[ -L "$backup/lens-cli.previous" && -f "$app/bin/lens" ]]; then
+  # A binary the service owned before root took bin/ never becomes root's CLI.
+  if [[ -e "$app/bin/$LENS_SERVICE_OWNED_MARKER" || -L "$app/bin/$LENS_SERVICE_OWNED_MARKER" ]]; then
+    binary_ok=0
+  fi
+  if [[ -L "$backup/lens-cli.previous" && "$binary_ok" == 0 ]] ||
+     [[ ! -e "$backup/lens-cli.previous" && ! -L "$backup/lens-cli.previous" && -x "$app/bin/lens" && "$binary_ok" == 0 ]]; then
+    echo "not restoring $cli: the restored bin/lens was the service account's; run bash /opt/lens-src/scripts/update.sh to install a verified release and its CLI" >&2
+  elif [[ -L "$backup/lens-cli.previous" && -f "$app/bin/lens" ]]; then
     # The first Go releases linked the CLI into the service-owned tree;
     # restore it as a root-owned copy instead of reinstating the link.
     lens_install_cli "$app/bin/lens" "$cli" "${LENS_BIN_OWNER:-root:root}"
@@ -289,10 +337,23 @@ lens_latest_fedora() {
 }
 
 # Keep the newest KEEP (default 2, minimum 1) <app_dir>.rollback.* snapshots
-# and delete the rest. Older snapshots are never restore candidates.
+# and delete the rest. Older snapshots are never restore candidates. Only
+# snapshots the runner (root) owns count: one another account owns (taken
+# before update.sh made them root's) is never restored (lens_restore_release
+# refuses it), and its owner could keep it "newest" by touching it, so it is
+# removed (rm -r never follows a link inside it).
 lens_prune_rollbacks() {
-  local app_dir="$1" keep="${2:-2}"
+  local app_dir="$1" keep="${2:-2}" snap
   [[ "$keep" =~ ^[0-9]+$ && "$keep" -ge 1 ]] || keep=2
+  local untrusted=()
+  for snap in "${app_dir}".rollback.*; do
+    [[ -e "$snap" || -L "$snap" ]] || continue
+    if [[ -L "$snap" || ! -O "$snap" ]]; then untrusted+=("$snap"); fi
+  done
+  if (( ${#untrusted[@]} )); then
+    rm -rf -- "${untrusted[@]}"
+    printf 'removed %d rollback snapshot(s) another account owned and could have changed\n' "${#untrusted[@]}"
+  fi
   local old=()
   mapfile -t old < <(ls -1dt "${app_dir}".rollback.* 2>/dev/null | tail -n +"$((keep + 1))")
   (( ${#old[@]} )) || return 0

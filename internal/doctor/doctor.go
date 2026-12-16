@@ -22,6 +22,7 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -39,6 +40,7 @@ import (
 	lens "github.com/ElcanoTek/lens"
 	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/dotenv"
+	"github.com/ElcanoTek/lens/internal/pathguard"
 )
 
 // Check statuses as they appear in the text and JSON reports.
@@ -141,7 +143,7 @@ func (d *diagnosis) tools() {
 }
 
 func (d *diagnosis) deployedRevision() string {
-	raw, err := os.ReadFile(d.app(".deployed-revision"))
+	raw, err := pathguard.ReadRegular(d.app(".deployed-revision"), maxStateFile)
 	if err != nil {
 		return ""
 	}
@@ -162,6 +164,14 @@ func (d *diagnosis) binary() {
 	// replaced (a release from before lens update made /opt/lens root's).
 	if why := untrustedForRoot(d.serviceAccount(), d.opts.App, d.app("bin"), bin); why != "" {
 		d.add("binary", false, "", "Not run: "+why+"; run lens update, which makes "+d.opts.App+" and bin/ root's", false)
+		return
+	}
+	// Root took bin/ from the service account (lens_take_release_files) but
+	// not its contents' history: the binary is the service's until an update
+	// replaces it.
+	if _, err := lstatFile(d.app("bin", ServiceOwnedMarker)); err == nil {
+		d.add("binary", false, "", "Not run: "+bin+" was the service account's before lens update took "+d.opts.App+
+			" back, so it could hold anything; run lens update, which replaces it", false)
 		return
 	}
 	code, out := d.run(bin, "--version")
@@ -230,7 +240,11 @@ type envReport struct {
 // booleans; values never leave this function except the two database paths,
 // which are locations, not secrets.
 func inspectEnv(path string) (*envReport, error) {
-	pairs, err := dotenv.ValuesFile(path, false)
+	raw, err := pathguard.ReadRegular(path, maxStateFile)
+	if err != nil {
+		return nil, err
+	}
+	pairs, err := dotenv.Values(bytes.NewReader(raw), false)
 	if err != nil {
 		return nil, err
 	}
@@ -304,23 +318,36 @@ func (d *diagnosis) appDir() {
 	if err != nil {
 		return
 	}
-	fi, err := d.h.Stat(d.opts.App)
+	// Every step to it counts: a directory above it, or a link on the way the
+	// service could repoint, lets it swap the whole directory.
+	resolved, found, err := serviceReplaceablePath(d.opts.App, acct)
 	if err != nil {
 		return // disk reports a missing application directory
 	}
-	perm := fi.Mode.Perm()
-	writable := fi.UID == acct.UID || perm&0o002 != 0 ||
-		(perm&0o020 != 0 && (fi.GID == acct.GID || containsInt(acct.Groups, fi.GID)))
-	d.add("app-dir", !writable, d.opts.User+" cannot write "+d.opts.App,
-		fmt.Sprintf("%[1]s can write %[2]s and could plant links root follows; run lens update, which makes it root:root 0755 "+
-			"and leaves %[1]s only managed-files and its Podman directories", d.opts.User, d.opts.App), false)
+	if found == "" {
+		fi, err := lstatFile(resolved)
+		if err != nil {
+			return
+		}
+		if ServiceCanWrite(fi, acct) {
+			found = d.opts.App
+		}
+	}
+	d.add("app-dir", found == "", d.opts.User+" cannot write "+d.opts.App,
+		fmt.Sprintf("%[1]s can write %[3]s and could plant links root follows in %[2]s; run lens update, which makes %[2]s root:root 0755 "+
+			"and leaves %[1]s only managed-files and its Podman directories (a directory or link above it is yours to fix)", d.opts.User, d.opts.App, found), false)
 }
 
 func (d *diagnosis) configuration() *envReport {
 	envFile := d.app(".env")
-	fi, err := d.h.Stat(envFile)
+	fi, err := d.h.Lstat(envFile)
 	if err != nil {
 		d.add("configuration", false, "", "Cannot read configuration; run doctor with sudo or restore .env", false)
+		return nil
+	}
+	// A chown or chmod remedy would act on whatever a link points at.
+	if fi.Mode&fs.ModeSymlink != 0 {
+		d.add("configuration", false, "", envFile+" is a symlink; replace it with the real file (do not chown or chmod the link)", false)
 		return nil
 	}
 	perm := fi.Mode.Perm()
@@ -369,7 +396,7 @@ func (d *diagnosis) authDatabases(env *envReport) {
 			tokenDB = env.TokenDB
 		}
 	}
-	fi, err := d.h.Stat(accessDB)
+	fi, err := d.h.Lstat(accessDB)
 	switch {
 	case err != nil && central:
 		d.add("access-db", false, "",
@@ -379,7 +406,7 @@ func (d *diagnosis) authDatabases(env *envReport) {
 	default:
 		d.dbPerms("access-db", accessDB, fi, acct)
 	}
-	fi, err = d.h.Stat(tokenDB)
+	fi, err = d.h.Lstat(tokenDB)
 	if err != nil {
 		d.add("token-db", true, "no API tokens minted yet", "", false)
 		return
@@ -388,6 +415,13 @@ func (d *diagnosis) authDatabases(env *envReport) {
 }
 
 func (d *diagnosis) dbPerms(name, path string, fi FileInfo, acct Account) {
+	// The service owns /var/lib/lens and can plant a link there; a chown
+	// remedy would hand the link's target to it.
+	if fi.Mode&fs.ModeSymlink != 0 || !fi.Mode.IsRegular() {
+		d.add(name, false, "", path+" is not a regular file (a symlink or something else stands in its place); "+
+			"remove it and restore the database from a backup (do not chown or chmod it)", false)
+		return
+	}
 	if fi.UID != acct.UID || fi.Mode&0o600 != 0o600 {
 		d.add(name, false, "", fmt.Sprintf("chown %[1]s:%[1]s %[2]s && chmod 600 %[2]s; the service must read and write it", d.opts.User, path), false)
 		return
@@ -690,7 +724,9 @@ func (d *diagnosis) managedFiles() {
 // restart (production-support: no running/queued jobs in _jobs.json). Active
 // jobs are not a fault, so this stays ok and says what is in flight.
 func (d *diagnosis) jobs() {
-	raw, err := os.ReadFile(d.app("managed-files", "outputs", "_jobs.json"))
+	// The service's file: root reads it without following a link or
+	// blocking on a FIFO in its place.
+	raw, err := pathguard.ReadRegular(d.app("managed-files", "outputs", "_jobs.json"), maxJobsFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		d.add("jobs", true, "idle (no job state yet)", "", false)
 		return
