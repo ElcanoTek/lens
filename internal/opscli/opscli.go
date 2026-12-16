@@ -154,8 +154,14 @@ func (c *CLI) Main(cmd string, args []string) int {
 			return c.execAsRoot(append([]string{"journalctl", "-u", Service}, args...)...)
 		}
 		return c.execAsRoot("journalctl", "-fu", Service)
+	// update, rebuild and host run scripts from the source checkout as root,
+	// so they re-run as root first and look at the checkout before running
+	// anything from it (see trustedCheckout).
 	case "update":
-		if !c.haveCheckout() {
+		if c.Geteuid() != 0 {
+			return c.reexecAsRoot(cmd, args)
+		}
+		if !c.haveCheckout() || !c.trustedCheckout() {
 			return 1
 		}
 		return c.execAsRoot(append([]string{"bash", filepath.Join(c.srcDir(), "scripts", "update.sh")}, args...)...)
@@ -163,12 +169,21 @@ func (c *CLI) Main(cmd string, args []string) int {
 		// Rebuild and restart whatever is currently checked out, without
 		// fetching or fast-forwarding the branch. Useful after a manual
 		// rollback or when you know the checkout is already correct.
-		if !c.haveCheckout() {
+		if c.Geteuid() != 0 {
+			return c.reexecAsRoot(cmd, args)
+		}
+		if !c.haveCheckout() || !c.trustedCheckout() {
 			return 1
 		}
 		return c.execAsRoot(append([]string{"env", "LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1",
 			"bash", filepath.Join(c.srcDir(), "scripts", "update.sh")}, args...)...)
 	case "host":
+		if c.Geteuid() != 0 {
+			return c.reexecAsRoot(cmd, args)
+		}
+		if !c.trustedCheckout() {
+			return 1
+		}
 		return c.execAsRoot(append([]string{"bash", filepath.Join(c.srcDir(), "scripts", "host.sh")}, args...)...)
 	case "doctor":
 		// Doctor reads root-only state (sshd -T, .env, the auth databases)
@@ -197,6 +212,31 @@ func (c *CLI) haveCheckout() bool {
 	}
 	fmt.Fprintf(c.Stderr, "no source checkout at %s\n", c.srcDir())
 	return false
+}
+
+// trustedCheckout refuses a source checkout the service account could have
+// written (a file, a directory, or a directory above it), because root is
+// about to run update.sh or host.sh from it, and they source more scripts and
+// run git and make there. update.sh checks again (lens_claim_source_tree),
+// but only after bash has read it, which is too late for a script the
+// service changed. No service account means nothing to guard against.
+func (c *CLI) trustedCheckout() bool {
+	name, src := c.serviceUser(), c.srcDir()
+	uid, gid, err := c.LookupUser(name)
+	if err != nil {
+		return true
+	}
+	p, err := doctor.ServiceWritablePath(src, doctor.Account{UID: uid, GID: gid})
+	switch {
+	case err != nil:
+		fmt.Fprintf(c.Stderr, "lens: cannot check the source checkout %s: %v\n", src, err)
+		return false
+	case p != "":
+		fmt.Fprintf(c.Stderr, "lens: refusing to run scripts from %[1]s as root: the service account %[2]s can write %[3]s. "+
+			"Check nothing in it was changed, then run: chown -R root:root %[1]s && chmod -R go-w %[1]s\n", src, name, p)
+		return false
+	}
+	return true
 }
 
 // sudoPrefix is empty for root and the sudo invocation otherwise.

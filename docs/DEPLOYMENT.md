@@ -566,10 +566,22 @@ chown to `lens`. Linux's `fs.protected_symlinks` does not stop that, because the
 directory is not sticky. So:
 
 - `/opt/lens` itself, `bin/`, the release tree and `/opt/lens-src` are root's
-  (`0755`, nothing writable by anyone else). `lens update` refuses a source
-  checkout that is not (`lens_require_owned_tree`); fix one with
+  (`0755`, nothing writable by anyone else). `lens update`, `lens rebuild`
+  and `lens host` re-run as root and refuse, before running any script from
+  it, a source checkout the service account owns or can write (or a
+  directory above it); bootstrap and update then take a checkout only an
+  operator's account owned (as `rsync -a` seeding left it) for root
+  (`lens_claim_source_tree`). Fix a refused one with
   `chown -R root:root /opt/lens-src && chmod -R go-w /opt/lens-src`, after
   checking nothing in it was changed.
+- `lens doctor` runs as root, so it does not run `bin/lens --version` or
+  `git` where the service account could have changed them, and says so.
+- `/var/lib/lens` is the service's (`lens:lens 0750`). `migrate-access-db`
+  (root, during bootstrap and update) reads the legacy database and owns the
+  new one only through descriptors that do not follow links, and does its
+  SQLite work in a private temporary directory.
+- `lens env set` keeps `.env`'s owner and mode, and refuses a directory
+  another account can write.
 - The service keeps only what it writes: `managed-files/` and rootless
   Podman's `.local/`, `.config/` and `.cache/` (its `$HOME` is `/opt/lens`).
   Root never chowns into them recursively.

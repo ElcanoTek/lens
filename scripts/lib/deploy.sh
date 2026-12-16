@@ -59,6 +59,36 @@ lens_require_owned_tree() {
   fi
 }
 
+# lens_claim_source_tree DIR USER — make the source checkout the runner's
+# (root's) before root runs anything from it. Fails, changing nothing, when
+# USER (the service account) owns anything in DIR or could write it (world-
+# writable, or group-writable by one of USER's groups): a file there could
+# have been changed to run as root, so an operator has to look first.
+# Otherwise (a checkout an operator's sudo account seeded with rsync -a, as
+# bootstrap did before) it chowns DIR to the runner and drops group and world
+# write, without following links, then checks with lens_require_owned_tree.
+# A tree that is already the runner's is left alone.
+lens_claim_source_tree() {
+  local dir="$1" user="$2" uid g found
+  lens_require_owned_tree "$dir" 2>/dev/null && return 0
+  if [[ -L "$dir" || ! -d "$dir" ]]; then
+    echo "$dir is not a directory" >&2
+    return 1
+  fi
+  uid="$(id -u "$user")" || return
+  local writable=(-perm -0002)
+  for g in $(id -G "$user"); do writable+=(-o \( -perm -0020 -gid "$g" \)); done
+  found="$(find -P "$dir" \( -uid "$uid" -o \( ! -type l \( "${writable[@]}" \) \) \) -print -quit)" \
+    || { echo "could not check the ownership of $dir" >&2; return 1; }
+  if [[ -n "$found" ]]; then
+    printf '%s holds files the service account %s owns or can write (first: %s); check nothing in it was changed, then run: chown -R root:root %s && chmod -R go-w %s\n' \
+      "$dir" "$user" "$found" "$dir" "$dir" >&2
+    return 1
+  fi
+  chown -R -P "$(id -u):$(id -g)" -- "$dir" && chmod -R go-w -- "$dir" || return
+  lens_require_owned_tree "$dir"
+}
+
 # What the service writes under $APP_DIR, which is also its $HOME: uploads,
 # outputs, the job state and the `lens submit` spool (managed-files), and
 # rootless Podman's storage, config and cache. Everything else under $APP_DIR

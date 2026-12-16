@@ -271,11 +271,17 @@ func (c *CLI) envSet(path string, keys []string) int {
 // quotes escaped as \\ and \'), every other line is kept byte for byte, and a
 // missing key is appended, after a newline when the file did not end with one. A missing file is
 // created. The rewrite goes through a temporary file in the same directory
-// and a rename, with mode 0600. An existing file is read without following a
-// symlink (see openEnvFile): root runs this, and a link would put another
-// file's contents into the new .env.
+// and a rename; it keeps an existing file's owner and mode (root:lens 0640
+// once bootstrap or update has secured it), and a new file is 0600. An
+// existing file is read without following a symlink (see openEnvFile): root
+// runs this, and a link would put another file's contents into the new .env.
+// The directory must be the caller's and writable by no one else, or another
+// account could swap the temporary file before the rename.
 func SetKey(path, key, value string) error {
-	raw, err := readEnvFile(path)
+	if err := onlyMineToWrite(filepath.Dir(path)); err != nil {
+		return err
+	}
+	raw, old, err := readEnvFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -320,7 +326,17 @@ func SetKey(path, key, value string) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	mode := os.FileMode(0o600)
+	if old != nil {
+		mode = old.Mode().Perm()
+		if st, ok := sysStat(old); ok && (int(st.Uid) != os.Geteuid() || int(st.Gid) != os.Getegid()) {
+			if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
+				_ = tmp.Close()
+				return err
+			}
+		}
+	}
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -330,13 +346,38 @@ func SetKey(path, key, value string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func readEnvFile(path string) ([]byte, error) {
+// readEnvFile reads the .env at path through openEnvFile and returns its
+// contents and what it was (owner, mode).
+func readEnvFile(path string) ([]byte, os.FileInfo, error) {
 	f, err := openEnvFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(f)
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	raw, err := io.ReadAll(f)
+	return raw, fi, err
+}
+
+// onlyMineToWrite fails unless dir is a directory (not a link) the effective
+// user owns and no group or other account can write.
+func onlyMineToWrite(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	st, ok := sysStat(fi)
+	if !fi.IsDir() || !ok {
+		return fmt.Errorf("refusing: %s is not a directory", dir)
+	}
+	if int(st.Uid) != os.Geteuid() || fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("refusing: another account can write %s, so it could swap the new .env before it is "+
+			"renamed into place; run lens update, which makes the directory root's 0755", dir)
+	}
+	return nil
 }
 
 func splitKeepNewline(s string) []string {

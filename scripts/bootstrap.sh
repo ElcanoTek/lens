@@ -247,8 +247,9 @@ if [[ ! -d "$INSTALL_SRC_DIR/.git" || "$PINNED_SRC_CHECKOUT" == "1" || "$FROM_SO
   fi
 fi
 # Root runs git, scripts and make from the checkout: refuse one the service
-# user (or anyone but root) could have written.
-lens_require_owned_tree "$INSTALL_SRC_DIR" || die "source checkout $INSTALL_SRC_DIR is not root's"
+# user could have written, and take one an operator seeded with rsync -a
+# before this release (rsync --no-owner keeps the owner of unchanged files).
+lens_claim_source_tree "$INSTALL_SRC_DIR" "$APP_USER" || die "source checkout $INSTALL_SRC_DIR is not root's"
 
 step "3/7  Building bin/lens"
 if [[ "$FROM_SOURCE" != "1" ]]; then

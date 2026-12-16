@@ -83,8 +83,9 @@ lens_lock "$@"
 lens_secure_app_dir "$APP_DIR" "$APP_USER" "$BIN_OWNER" \
   || die "could not make $APP_DIR root's — live install untouched"
 # Root runs git, scripts and make from the checkout: refuse one the service
-# user (or anyone but root) could have written.
-lens_require_owned_tree "$SRC_DIR" || die "source checkout $SRC_DIR is not root's — live install untouched"
+# user could have written, and take one an operator seeded (lens update has
+# already refused the first before running this script).
+lens_claim_source_tree "$SRC_DIR" "$APP_USER" || die "source checkout $SRC_DIR is not root's — live install untouched"
 
 step "1/4  Fetching latest"
 cd "$SRC_DIR"

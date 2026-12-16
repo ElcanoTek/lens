@@ -318,3 +318,99 @@ func TestPyPath(t *testing.T) {
 		}
 	}
 }
+
+// Root runs the migration in /var/lib/lens, which the service account owns:
+// it could swap the temporary file for a link to a system file. The copy is
+// written through its own descriptor and only that file is published, so
+// the link's target is never written or chowned.
+func TestMigrationNeverWritesThroughASwappedTemporaryFile(t *testing.T) {
+	legacy, target := migratePaths(t)
+	createMarkerDB(t, legacy, "legacy")
+	victim := filepath.Join(t.TempDir(), "shadow")
+	if err := os.WriteFile(victim, []byte("root:secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testHookTempMade = func(string) {} })
+	testHookTempMade = func(path string) {
+		if err := os.Rename(path, path+".moved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := MigrateAccessDatabase(context.Background(), legacy, target, os.Getuid(), os.Getgid())
+	if err == nil || !strings.Contains(err.Error(), "was replaced while migrating") {
+		t.Fatalf("migrate: %v", err)
+	}
+	if raw, _ := os.ReadFile(victim); string(raw) != "root:secret\n" || modeOf(t, victim) != 0o600 {
+		t.Fatalf("victim changed: %q %v", raw, modeOf(t, victim))
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("target published: %v", err)
+	}
+}
+
+// data/ belonged to the service account before this release: a link there
+// would make root copy another database into one the service reads.
+func TestMigrationRefusesALinkedLegacyDirectory(t *testing.T) {
+	root := t.TempDir()
+	elsewhere := filepath.Join(root, "elsewhere")
+	createMarkerDB(t, filepath.Join(elsewhere, "access.db"), "not-lens")
+	if err := os.MkdirAll(filepath.Join(root, "opt", "lens"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(root, "opt", "lens", "data")); err != nil {
+		t.Fatal(err)
+	}
+	legacy, target := filepath.Join(root, "opt", "lens", "data", "access.db"), filepath.Join(root, "var", "lib", "lens", "access.db")
+	if _, err := MigrateAccessDatabase(context.Background(), legacy, target, os.Getuid(), os.Getgid()); err == nil ||
+		!strings.Contains(err.Error(), "refusing symlink at legacy access database directory") {
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("target published: %v", err)
+	}
+}
+
+// A release that stopped without a checkpoint leaves committed writes in the
+// WAL; the copy must carry them.
+func TestMigrationKeepsWritesStillInTheLegacyWAL(t *testing.T) {
+	legacy, target := migratePaths(t)
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{"PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0",
+		"CREATE TABLE state (marker TEXT NOT NULL)", "INSERT INTO state(marker) VALUES ('in-the-wal')"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Copy the files while the connection is open, as a crash would leave
+	// them, before close checkpoints the WAL.
+	crashed := t.TempDir()
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(legacy + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(crashed, "access.db"+suffix), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+	if fi, err := os.Stat(filepath.Join(crashed, "access.db-wal")); err != nil || fi.Size() == 0 {
+		t.Skipf("no WAL to replay (%v)", err)
+	}
+	if migrated, err := MigrateAccessDatabase(context.Background(), filepath.Join(crashed, "access.db"), target, os.Getuid(), os.Getgid()); err != nil || !migrated {
+		t.Fatalf("migrate %v %v", migrated, err)
+	}
+	if got := readMarker(t, target); got != "in-the-wal" {
+		t.Fatalf("marker = %q", got)
+	}
+}

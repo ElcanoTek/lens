@@ -158,6 +158,12 @@ func (d *diagnosis) binary() {
 		d.add("binary", false, "", "Run lens rebuild; "+bin+" is missing or not executable", false)
 		return
 	}
+	// Doctor runs as root: never run a binary the service account could have
+	// replaced (a release from before lens update made /opt/lens root's).
+	if why := untrustedForRoot(d.serviceAccount(), d.opts.App, d.app("bin"), bin); why != "" {
+		d.add("binary", false, "", "Not run: "+why+"; run lens update, which makes "+d.opts.App+" and bin/ root's", false)
+		return
+	}
 	code, out := d.run(bin, "--version")
 	deployed := d.deployedRevision()
 	good := code == 0 && deployed != "" && strings.Contains(out, deployed)
@@ -279,6 +285,16 @@ func ServiceUserCanRead(fi FileInfo, acct Account) bool {
 	return fi.Mode&0o004 != 0
 }
 
+// serviceAccount is the service account, or nil when it does not exist
+// (then nothing on the box runs as it, and there is nothing to guard).
+func (d *diagnosis) serviceAccount() *Account {
+	acct, err := d.h.LookupUser(d.opts.User)
+	if err != nil {
+		return nil
+	}
+	return &acct
+}
+
 // appDir checks that the service account cannot write the Lens home itself
 // (it keeps managed-files and its Podman directories). Root reads, writes and
 // chowns files there by name (.env, bin/, .deployed-revision); in a directory
@@ -397,7 +413,20 @@ func (d *diagnosis) service() {
 
 func (d *diagnosis) release() {
 	src := d.opts.Src
-	git := []string{"-c", "safe.directory=" + src, "-C", src}
+	// git runs as root here. In a checkout the service account could write,
+	// its .git/config could name an fsmonitor, a hook or a filter that git
+	// would run, so look before running git there at all, and keep hooks
+	// and fsmonitor off regardless (as lens_git does).
+	if acct := d.serviceAccount(); acct != nil {
+		if p, err := ServiceWritablePath(src, *acct); err == nil && p != "" {
+			remedy := fmt.Sprintf("Not checked: the service account %s can write %s, so root will not run git in %s; "+
+				"check nothing in it was changed, then run: chown -R root:root %[3]s && chmod -R go-w %[3]s", d.opts.User, p, src)
+			d.add("release", false, "", remedy, false)
+			d.add("checkout", false, "", remedy, false)
+			return
+		}
+	}
+	git := []string{"-c", "safe.directory=" + src, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", src}
 	code, head := d.run("git", append(git, "rev-parse", "HEAD")...)
 	deployed := d.deployedRevision()
 	d.add("release", code == 0 && head == deployed, "deployed "+short(head),

@@ -57,6 +57,61 @@ func ensureOwner(path string, uid, gid int) error {
 	return nil
 }
 
+// ownThrough gives the open file f to uid:gid when it is not theirs already:
+// through the descriptor, so a name swapped in the meantime cannot redirect
+// it. Root runs migrate-access-db, and the state directory is the service
+// account's, so any name in it may be a link the service planted.
+func ownThrough(f *os.File, uid, gid int) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if u, g, ok := ownerOf(info); ok && (u != uid || g != gid) {
+		return f.Chown(uid, gid)
+	}
+	return nil
+}
+
+// openNoFollow opens path read-only without following a symlink in its last
+// component (O_NONBLOCK keeps a FIFO there from hanging the open) and only
+// when it is a regular file.
+func openNoFollow(path, what string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // deployment path, opened without following links
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("refusing symlink at %s: %s", what, path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		if err == nil {
+			err = fmt.Errorf("%s is not a regular file: %s", what, path)
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// copyNoFollow copies the regular file at src (see openNoFollow) to a new
+// file dst, mode 0600.
+func copyNoFollow(src, dst, what string) error {
+	in, err := openNoFollow(src, what)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // our own private directory
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
 func ensureStateDirectory(path string, uid, gid int) error {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
 		return fmt.Errorf("refusing symlink at access database directory: %s", path)
@@ -64,17 +119,20 @@ func ensureStateDirectory(path string, uid, gid int) error {
 	if err := os.MkdirAll(path, 0o777); err != nil { //nolint:gosec // narrowed to 0750 right below, as the Python did
 		return err
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
+	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0) //nolint:gosec // deployment path, opened without following links
+	switch {
+	case errors.Is(err, syscall.ELOOP):
+		return fmt.Errorf("refusing symlink at access database directory: %s", path)
+	case errors.Is(err, syscall.ENOTDIR):
 		return fmt.Errorf("access database parent is not a directory: %s", path)
-	}
-	if err := ensureOwner(path, uid, gid); err != nil {
+	case err != nil:
 		return err
 	}
-	return os.Chmod(path, 0o750) //nolint:gosec // the service group reads its state directory
+	defer func() { _ = dir.Close() }()
+	if err := ownThrough(dir, uid, gid); err != nil {
+		return err
+	}
+	return dir.Chmod(0o750) // the service group reads its state directory
 }
 
 func quickCheck(ctx context.Context, db *sql.DB, what string) error {
@@ -105,10 +163,11 @@ type backupConn interface {
 	NewBackup(dstURI string) (*sqlite.Backup, error)
 }
 
-// backupDatabase copies the SQLite database at source (opened read-only) into
-// destination with SQLite's online backup API, then checks the copy.
+// backupDatabase copies the SQLite database at source (a private copy, so it
+// may be opened read-write and replay a copied WAL) into destination with
+// SQLite's online backup API, then checks the copy.
 func backupDatabase(ctx context.Context, source, destination string) error {
-	sourceDSN, err := sqliteDSN(source, "mode=ro")
+	sourceDSN, err := sqliteDSN(source)
 	if err != nil {
 		return err
 	}
@@ -158,10 +217,21 @@ func backupDatabase(ctx context.Context, source, destination string) error {
 	return quickCheck(ctx, dest, "migrated access database")
 }
 
+// testHookTempMade runs once the temporary file is in the target directory
+// (tests swap it, as the service account could).
+var testHookTempMade = func(string) {}
+
 // MigrateAccessDatabase atomically copies a legacy SQLite access database to
 // target, never replacing an existing target. It returns true when it
 // created target. An existing target is validated and re-owned/re-moded
 // instead; a missing legacy database is not an error.
+//
+// Root runs this, and both the legacy directory (data/) and the target's
+// directory (/var/lib/lens) belong to the service account, which could swap
+// any name in them for a link. So root reads the legacy files and owns the
+// target only through descriptors opened without following links, does its
+// SQLite work in a private directory of its own, and publishes the result
+// by writing it into a fresh O_EXCL file and linking that, never by name.
 func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid int) (bool, error) {
 	if err := ensureStateDirectory(filepath.Dir(target), uid, gid); err != nil {
 		return false, err
@@ -176,10 +246,15 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 		if err := validateDatabase(ctx, target); err != nil {
 			return false, err
 		}
-		if err := ensureOwner(target, uid, gid); err != nil {
+		f, err := openNoFollow(target, "access database target")
+		if err != nil {
 			return false, err
 		}
-		return false, os.Chmod(target, 0o600)
+		defer func() { _ = f.Close() }()
+		if err := ownThrough(f, uid, gid); err != nil {
+			return false, err
+		}
+		return false, f.Chmod(0o600)
 	}
 	info, err := os.Lstat(legacy)
 	if err == nil && info.Mode()&fs.ModeSymlink != 0 {
@@ -188,32 +263,61 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 	if err != nil || !info.Mode().IsRegular() {
 		return false, nil
 	}
+	if dir, err := os.Lstat(filepath.Dir(legacy)); err == nil && dir.Mode()&fs.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing symlink at legacy access database directory: %s", filepath.Dir(legacy))
+	}
+
+	private, err := os.MkdirTemp("", "lens-migrate-access-db-*")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = os.RemoveAll(private) }()
+	legacyCopy, migratedPath := filepath.Join(private, "legacy.db"), filepath.Join(private, "access.db")
+	if err := copyNoFollow(legacy, legacyCopy, "legacy access database path"); err != nil {
+		return false, err
+	}
+	// A WAL the release left behind holds committed writes not yet in the
+	// main file; SQLite replays it from the copy.
+	if err := copyNoFollow(legacy+"-wal", legacyCopy+"-wal", "legacy access database WAL"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	if err := backupDatabase(ctx, legacyCopy, migratedPath); err != nil {
+		return false, err
+	}
 
 	temp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".migrating-*")
 	if err != nil {
 		return false, err
 	}
 	tempPath := temp.Name()
-	_ = temp.Close()
-	defer func() { _ = os.Remove(tempPath) }()
-
-	if err := backupDatabase(ctx, legacy, tempPath); err != nil {
-		return false, err
-	}
-	if err := os.Chmod(tempPath, 0o600); err != nil {
-		return false, err
-	}
-	if err := ensureOwner(tempPath, uid, gid); err != nil {
-		return false, err
-	}
-	migrated, err := os.Open(tempPath) //nolint:gosec // our own temporary file
+	defer func() { _ = temp.Close(); _ = os.Remove(tempPath) }()
+	testHookTempMade(tempPath)
+	migrated, err := os.Open(migratedPath) //nolint:gosec // our own private directory
 	if err != nil {
 		return false, err
 	}
-	syncErr := migrated.Sync()
+	_, err = io.Copy(temp, migrated)
 	_ = migrated.Close()
-	if syncErr != nil {
-		return false, syncErr
+	if err != nil {
+		return false, err
+	}
+	if err := temp.Chmod(0o600); err != nil {
+		return false, err
+	}
+	if err := ownThrough(temp, uid, gid); err != nil {
+		return false, err
+	}
+	if err := temp.Sync(); err != nil {
+		return false, err
+	}
+	// Link only the file written above: if the name now stands for something
+	// else, the service swapped it.
+	written, err := temp.Stat()
+	if err != nil {
+		return false, err
+	}
+	if named, err := os.Lstat(tempPath); err != nil || !os.SameFile(written, named) {
+		return false, fmt.Errorf("refusing to publish %s: %s was replaced while migrating", target, tempPath)
 	}
 	// A hard link is an atomic create-without-replace operation. Both paths
 	// live in the target directory, so it also cannot cross a filesystem

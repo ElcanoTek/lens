@@ -148,7 +148,7 @@ func TestDeployNeverHandsTheAppDirToTheServiceUser(t *testing.T) {
 	if lock < 0 || sec < lock || sec > strings.Index(update, `"$APP_DIR/bin/lens" --version`) || sec > strings.Index(update, "git rev-parse") {
 		t.Error("update.sh must make $APP_DIR root's right after taking the lock")
 	}
-	if !strings.Contains(update, `lens_require_owned_tree "$SRC_DIR"`) || !strings.Contains(boot, `lens_require_owned_tree "$INSTALL_SRC_DIR"`) {
+	if !strings.Contains(update, `lens_claim_source_tree "$SRC_DIR" "$APP_USER"`) || !strings.Contains(boot, `lens_claim_source_tree "$INSTALL_SRC_DIR" "$APP_USER"`) {
 		t.Error("the deploy scripts must refuse a source checkout root does not own")
 	}
 }
@@ -780,6 +780,69 @@ func TestRequireOwnedTreeRefusesFilesOthersCanWrite(t *testing.T) {
 	if r := bash(t, check, []string{lib(t), filepath.Join(src, "link")}); r.code == 0 {
 		t.Fatal("a symlink was accepted as the tree")
 	}
+}
+
+// A checkout an operator's account seeded (rsync -a kept that owner) is
+// taken for root; one the service account owns or can write is refused
+// untouched, because a file in it may already have been changed.
+func TestClaimSourceTreeTakesAnOperatorsTreeAndRefusesTheServices(t *testing.T) {
+	requireTools(t, "find", "chown", "chmod", "id")
+	if _, err := user.Lookup("nobody"); err != nil {
+		t.Skip("needs a nobody account to stand in for the service")
+	}
+	claim := `source "$1"; lens_claim_source_tree "$2" "$3"`
+	newSrc := func() string {
+		src := filepath.Join(t.TempDir(), "src")
+		write(t, filepath.Join(src, "Makefile"), "build:\n", 0o644)
+		write(t, filepath.Join(src, "scripts/update.sh"), "true\n", 0o775)
+		must(t, os.Chmod(filepath.Join(src, "scripts"), 0o775))
+		return src
+	}
+
+	// The runner's own tree is accepted as it is.
+	src := newSrc()
+	if r := bash(t, claim, []string{lib(t), src, "nobody"}); r.code != 0 {
+		t.Fatalf("the runner's tree was refused: %s", r.stderr)
+	}
+	// Group-writable for another of the operator's groups, which the service
+	// is not in: taken, with group write dropped.
+	if gid := otherGroup(t); gid >= 0 {
+		src = newSrc()
+		must(t, os.Lchown(filepath.Join(src, "scripts/update.sh"), -1, gid))
+		if r := bash(t, claim, []string{lib(t), src, "nobody"}); r.code != 0 {
+			t.Fatalf("an operator's tree was refused: %s", r.stderr)
+		}
+		if fi, _ := os.Stat(filepath.Join(src, "scripts/update.sh")); fi.Mode().Perm()&0o022 != 0 {
+			t.Errorf("update.sh still group-writable: %v", fi.Mode())
+		}
+	}
+
+	// World-writable: the service could have written it.
+	src = newSrc()
+	must(t, os.Chmod(filepath.Join(src, "scripts/update.sh"), 0o777))
+	r := bash(t, claim, []string{lib(t), src, "nobody"})
+	if r.code == 0 || !strings.Contains(r.stderr, "owns or can write (first: "+filepath.Join(src, "scripts/update.sh")) {
+		t.Fatalf("a world-writable script was accepted: %d %s", r.code, r.stderr)
+	}
+	if fi, _ := os.Stat(filepath.Join(src, "scripts")); fi.Mode().Perm() != 0o775 {
+		t.Errorf("a refused tree was changed: scripts is %v", fi.Mode())
+	}
+}
+
+// otherGroup is one of the runner's supplementary groups other than its
+// primary one, or -1.
+func otherGroup(t *testing.T) int {
+	t.Helper()
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range groups {
+		if g != os.Getgid() {
+			return g
+		}
+	}
+	return -1
 }
 
 // chownLogger is a chown stub that logs its arguments and runs the real one.

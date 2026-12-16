@@ -699,3 +699,107 @@ func TestCaddyRemedyRestartsAfterHelperExit3(t *testing.T) {
 		}
 	}
 }
+
+// Doctor runs as root, so it must not run bin/lens or git where the service
+// account could have put code: a replaced binary, or a .git/config naming an
+// fsmonitor or hook. Its own git keeps hooks and fsmonitor off.
+func TestDoctorRunsNothingTheServiceAccountCanWrite(t *testing.T) {
+	rev := strings.Repeat("ab", 20)
+	setup := func(t *testing.T) (app, src string) {
+		app, src = t.TempDir(), t.TempDir()
+		goRelease(t, app, rev)
+		writeFile(t, filepath.Join(src, ".git/config"), "[core]\n", 0o644)
+		return app, src
+	}
+	diagnose := func(app, src string, acct *Account) (map[string]Check, [][]string) {
+		f := &fakeHost{acct: acct}
+		f.run = func(_ RunOptions, argv []string) (int, string) {
+			if argv[0] == "git" && contains(argv, "rev-parse") {
+				return 0, rev
+			}
+			if argv[0] == "git" {
+				return 0, ""
+			}
+			return 0, "lens v1 (" + rev + ")"
+		}
+		checks := byName(Diagnose(context.Background(), Options{App: app, Src: src, User: "lens"}, f.host(t.TempDir())))
+		return checks, f.calls
+	}
+	ran := func(calls [][]string, name string) []string {
+		for _, argv := range calls {
+			if argv[0] == name {
+				return argv
+			}
+		}
+		return nil
+	}
+
+	t.Run("root's tree", func(t *testing.T) {
+		app, src := setup(t)
+		checks, calls := diagnose(app, src, &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1})
+		if checks["binary"].Status != StatusOK || checks["release"].Status != StatusOK || checks["checkout"].Status != StatusOK {
+			t.Fatalf("binary=%+v release=%+v checkout=%+v", checks["binary"], checks["release"], checks["checkout"])
+		}
+		git := strings.Join(ran(calls, "git"), " ")
+		if !strings.Contains(git, "-c core.hooksPath=/dev/null -c core.fsmonitor=false") {
+			t.Fatalf("git ran with hooks or fsmonitor on: %s", git)
+		}
+	})
+	t.Run("service-owned tree", func(t *testing.T) {
+		app, src := setup(t)
+		checks, calls := diagnose(app, src, selfAccount())
+		if c := checks["binary"]; c.Status != StatusFail || !strings.Contains(c.Detail, "Not run: the service account can write") {
+			t.Fatalf("binary = %+v", c)
+		}
+		for _, name := range []string{"release", "checkout"} {
+			if c := checks[name]; c.Status != StatusFail || !strings.Contains(c.Detail, "root will not run git in "+src) {
+				t.Fatalf("%s = %+v", name, c)
+			}
+		}
+		if argv := ran(calls, filepath.Join(app, "bin/lens")); argv != nil {
+			t.Fatalf("ran the service's binary: %v", argv)
+		}
+		if argv := ran(calls, "git"); argv != nil {
+			t.Fatalf("ran git in the service's checkout: %v", argv)
+		}
+	})
+	t.Run("one writable file", func(t *testing.T) {
+		app, src := setup(t)
+		other := &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}
+		if err := os.Chmod(filepath.Join(src, ".git/config"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(app, "bin"), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		checks, calls := diagnose(app, src, other)
+		if c := checks["binary"]; c.Status != StatusFail || !strings.Contains(c.Detail, filepath.Join(app, "bin")) {
+			t.Fatalf("binary = %+v", c)
+		}
+		if c := checks["checkout"]; c.Status != StatusFail || !strings.Contains(c.Detail, filepath.Join(src, ".git/config")) {
+			t.Fatalf("checkout = %+v", c)
+		}
+		if ran(calls, "git") != nil || ran(calls, filepath.Join(app, "bin/lens")) != nil {
+			t.Fatalf("ran code the service could write: %v", calls)
+		}
+	})
+	t.Run("linked binary", func(t *testing.T) {
+		app, src := setup(t)
+		elsewhere := filepath.Join(t.TempDir(), "lens")
+		writeFile(t, elsewhere, "#!/bin/sh\n", 0o755)
+		bin := filepath.Join(app, "bin/lens")
+		if err := os.Remove(bin); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(elsewhere, bin); err != nil {
+			t.Fatal(err)
+		}
+		checks, calls := diagnose(app, src, &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1})
+		if c := checks["binary"]; c.Status != StatusFail || !strings.Contains(c.Detail, bin+" is a symlink") {
+			t.Fatalf("binary = %+v", c)
+		}
+		if ran(calls, bin) != nil {
+			t.Fatal("ran a linked binary")
+		}
+	})
+}

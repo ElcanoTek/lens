@@ -112,7 +112,12 @@ func TestServiceCommandsUseSudoOnlyWhenNotRoot(t *testing.T) {
 				continue
 			}
 			want := tc.want
-			if euid != 0 {
+			switch {
+			case euid != 0 && (tc.cmd == "update" || tc.cmd == "rebuild" || tc.cmd == "host"):
+				// Re-run as root, which checks the checkout before running
+				// a script from it.
+				want = strings.Join(append([]string{sudoPrefix, "/opt/lens/bin/lens", tc.cmd}, tc.args...), " ")
+			case euid != 0:
 				want = sudoPrefix + " " + want
 			}
 			if got := strings.Join(h.lastExec(t).argv, " "); got != want {
@@ -130,6 +135,39 @@ func TestUpdateNeedsACheckout(t *testing.T) {
 		}
 		if !strings.Contains(h.stderr.String(), "no source checkout at") {
 			t.Fatalf("stderr = %q", h.stderr.String())
+		}
+	}
+}
+
+// update, rebuild and host run scripts from the checkout as root: one the
+// service account could have changed is refused before bash reads a line.
+func TestRootScriptsRefuseACheckoutTheServiceCanWrite(t *testing.T) {
+	for _, rel := range []string{"scripts/update.sh", "scripts/lib", "scripts/host.sh", ".git/config", "."} {
+		for _, cmd := range []string{"update", "rebuild", "host"} {
+			src := t.TempDir()
+			for _, f := range []string{"scripts/update.sh", "scripts/host.sh", "scripts/lib/deploy.sh", ".git/config"} {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(src, f)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(src, f), []byte("true\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(src, rel)
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, fi.Mode().Perm()|0o002); err != nil {
+				t.Fatal(err)
+			}
+			h := newHarness(t, 0, map[string]string{"LENS_SRC_DIR": src})
+			if code := h.Main(cmd, nil); code != 1 || len(h.execs) != 0 {
+				t.Fatalf("%s with %s writable: code=%d execs=%v", cmd, rel, code, h.execs)
+			}
+			if want := "the service account lens can write " + path; !strings.Contains(h.stderr.String(), want) {
+				t.Fatalf("%s: stderr = %q, want %q", cmd, h.stderr.String(), want)
+			}
 		}
 	}
 }
@@ -320,6 +358,52 @@ func TestEnvEditRefusesADirectoryTheServiceUserCanWrite(t *testing.T) {
 	}
 }
 
+// `lens env set` rewrites .env: it must keep the owner and mode bootstrap
+// or update gave it (root:lens 0640), or every job, which reads .env as the
+// service user, fails. And it writes a temporary file and renames it, so it
+// refuses a directory another account could write.
+func TestEnvSetKeepsTheOwnerAndModeAndRefusesASharedDirectory(t *testing.T) {
+	app := t.TempDir()
+	if err := os.Chmod(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := filepath.Join(app, ".env")
+	if err := os.WriteFile(env, []byte("K=v\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(env, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0, map[string]string{"NEW_KEY": "v"})
+	if code := h.Main("env", []string{"set", env, "NEW_KEY"}); code != 0 {
+		t.Fatalf("code %d stderr %q", code, h.stderr.String())
+	}
+	if fi, err := os.Stat(env); err != nil || fi.Mode().Perm() != 0o640 {
+		t.Fatalf(".env is %v after env set (%v), want -rw-r-----", fi.Mode(), err)
+	}
+	// A new file stays private to its writer.
+	fresh := filepath.Join(app, "fresh.env")
+	if code := h.Main("env", []string{"set", fresh, "NEW_KEY"}); code != 0 {
+		t.Fatalf("code %d stderr %q", code, h.stderr.String())
+	}
+	if fi, err := os.Stat(fresh); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("new .env is %v (%v), want -rw-------", fi.Mode(), err)
+	}
+	for _, mode := range []os.FileMode{0o775, 0o757} {
+		if err := os.Chmod(app, mode); err != nil {
+			t.Fatal(err)
+		}
+		h := newHarness(t, 0, map[string]string{"NEW_KEY": "w"})
+		if code := h.Main("env", []string{"set", env, "NEW_KEY"}); code != 1 ||
+			!strings.Contains(h.stderr.String(), "another account can write "+app) {
+			t.Fatalf("dir %v: code %d stderr %q", mode, code, h.stderr.String())
+		}
+	}
+	if raw, _ := os.ReadFile(env); strings.Contains(string(raw), "NEW_KEY='w'") {
+		t.Fatalf("written through a shared directory: %q", raw)
+	}
+}
+
 // bootstrap.sh runs `lens env set` as root: reading through a planted link
 // would copy the target (say /etc/shadow) into a .env the service reads.
 func TestEnvSetNeverReadsThroughASymlink(t *testing.T) {
@@ -387,7 +471,9 @@ func TestEnvSetMatchesPythonDotenvSetKey(t *testing.T) {
 	if string(raw) != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", raw, want)
 	}
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+	// The rewrite keeps the file's mode (see
+	// TestEnvSetKeepsTheOwnerAndModeAndRefusesASharedDirectory).
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o640 {
 		t.Fatalf("mode = %v", fi.Mode())
 	}
 	if code := h.Main("env", []string{"set", path, "UNSET_KEY"}); code != 1 {

@@ -155,11 +155,7 @@ func statFile(path string) (FileInfo, error) {
 	if err != nil {
 		return FileInfo{}, err
 	}
-	out := FileInfo{Mode: fi.Mode(), IsDir: fi.IsDir(), UID: -1, GID: -1}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		out.UID, out.GID = int(st.Uid), int(st.Gid)
-	}
-	return out, nil
+	return fileInfo(fi), nil
 }
 
 func sameFile(a, b string) bool {
