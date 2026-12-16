@@ -239,8 +239,10 @@ func (s *Server) deepModeOff(mode string) bool {
 	return mode == "deep" && !s.cfg.DeepRetryEnabled
 }
 
-// admitJob holds a queued job to this Lens's config.json when it starts, so
-// a job queued before a switch was turned off cannot start Chrome anyway.
+// admitJob holds a queued job to the config.json this lens serve loaded at
+// startup, so a job queued before deep_retry_enabled was turned off cannot
+// start Chrome once the service has been restarted. Editing config.json
+// alone changes nothing until that restart: s.cfg is read once.
 func (s *Server) admitJob(job jobs.Job) error {
 	if s.deepModeOff(job.Mode) {
 		return errDeepModeOff

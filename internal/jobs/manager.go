@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ElcanoTek/lens/internal/logx"
+	"github.com/ElcanoTek/lens/internal/progress"
 )
 
 var logger = logx.New("lens.web")
@@ -256,7 +257,7 @@ func (m *Manager) save() error {
 		logger.Error("could not create outputs dir: " + err.Error())
 		return err
 	}
-	tmp := m.Dirs.StatePath() + ".tmp"
+	tmp := m.Dirs.StatePath() + progress.TempSuffix
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil { //nolint:gosec // operators read _jobs.json to drain before updates
 		logger.Error("could not save job state: " + err.Error())
 		_ = os.Remove(tmp)

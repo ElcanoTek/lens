@@ -762,6 +762,33 @@ printf '{"summary": {"processed": 3, "total_domains": 10}, "cost": {"usd": 1.234
 
 // Results CSVs download without Cost_USD, singly and in a zip; the file on
 // disk keeps it, and other files are served untouched.
+// A save writes <name>.tmp beside the file and renames it, so a download
+// that lands mid-save (or after a save that died before the rename) must not
+// get the progress file's spend, or the job state, under the temp name.
+func TestInFlightSaveFilesAreNotDownloadable(t *testing.T) {
+	h := newHarness(t, false)
+	h.writeOutput("run_output.csv", "Domain,Quality\r\nexample.com,High\r\n")
+	h.writeOutput("run_progress.json.tmp", `{"cost": {"usd": "0.0012", "calls": 2}}`)
+	h.writeOutput("_jobs.json.tmp", `{"jobs": []}`)
+	for _, name := range []string{"run_progress.json.tmp", "_jobs.json.tmp"} {
+		if resp, body := h.get("/files/download/outputs/" + name); resp.StatusCode != 404 {
+			t.Errorf("download %s: %d %q", name, resp.StatusCode, body)
+		}
+	}
+	_, data := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(withToken(url.Values{"destination": {"outputs"}, "filenames": {"run_output.csv", "run_progress.json.tmp", "run!progress.json.tmp", "_jobs.json.tmp"}}, h.csrf()).Encode()), "application/x-www-form-urlencoded")
+	zr, err := zip.NewReader(strings.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("zip: %v", err)
+	}
+	names := make([]string, 0, len(zr.File))
+	for _, f := range zr.File {
+		names = append(names, f.Name)
+	}
+	if len(names) != 1 || names[0] != "run_output.csv" {
+		t.Fatalf("zip held %v, want only run_output.csv", names)
+	}
+}
+
 func TestResultDownloadsDropCostColumn(t *testing.T) {
 	h := newHarness(t, false)
 	onDisk := "Domain,Cost_USD,Quality\r\nexample.com,0.0012,High\r\n"
