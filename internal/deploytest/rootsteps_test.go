@@ -364,3 +364,54 @@ func TestLensEnsureGit(t *testing.T) {
 		t.Fatal("bootstrap.sh must run lens_ensure_git before it reads the release tag")
 	}
 }
+
+// version.sh --repo reads a checkout another account may own (it sets
+// safe.directory), so it turns off the checkout's programs itself instead
+// of relying on the caller's lens_git_harden: run on its own, as root, its
+// `git status` must not run a core.fsmonitor the checkout names.
+func TestVersionScriptRepoRunsNoCheckoutPrograms(t *testing.T) {
+	requireTools(t, "git")
+	dir := filepath.Join(t.TempDir(), "lens-src")
+	write(t, filepath.Join(dir, "scripts/version.sh"), read(t, "scripts/version.sh"), 0o755)
+	marker := filepath.Join(t.TempDir(), "ran")
+	monitor := filepath.Join(t.TempDir(), "monitor")
+	write(t, monitor, "#!"+bashPath(t)+"\necho \"$0 $*\" >> "+marker+"\n", 0o755)
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"commit", "-q", "-m", "x"}, {"tag", "-a", "v2026.12.17.2", "-m", "r"}, {"config", "core.fsmonitor", monitor}} {
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	// No GIT_CONFIG_COUNT from a caller, and git treats the checkout as
+	// another account's, as root on a service-owned checkout does.
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_CONFIG_") {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	for _, args := range [][]string{{"--repo", dir, "describe"}, {"--repo", dir, "current"}, {"--repo", dir, "released-at", "HEAD"}} {
+		r := runCmd(t, append([]string{bashPath(t), filepath.Join(dir, "scripts/version.sh")}, args...), func(c *exec.Cmd) {
+			c.Dir = t.TempDir()
+			c.Env = env
+		})
+		if r.code != 0 || !strings.Contains(r.stdout, "2026.12.17.2") {
+			t.Fatalf("version.sh %v = %+v", args, r)
+		}
+	}
+	if got, err := os.ReadFile(marker); err == nil {
+		t.Fatalf("version.sh --repo ran the checkout's core.fsmonitor: %s", got)
+	}
+	// Control: the planted monitor is live for a plain git status.
+	cmd := exec.Command("git", "-C", dir, "status", "--porcelain")
+	control := append([]string{}, env...)
+	control = append(control, "GIT_TEST_ASSUME_DIFFERENT_OWNER=0")
+	cmd.Env = control
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("control git status: %v %s", err, out)
+	}
+	if _, err := os.ReadFile(marker); err != nil {
+		t.Fatal("control: a plain git status did not run the planted core.fsmonitor, so this test proves nothing")
+	}
+}

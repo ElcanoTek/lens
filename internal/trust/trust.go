@@ -42,14 +42,17 @@
 package trust
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -380,12 +383,19 @@ func (c checker) checkTree(path string) error {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return &UntrustedError{Path: path, Component: resolved, Reason: "cannot be checked", Err: err}
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return nil // a trusted regular file has nothing below it
-	}
 	inGit := false
 	for _, name := range strings.Split(resolved, "/") {
 		inGit = inGit || name == ".git"
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		// A trusted regular file has nothing below it, but one inside .git
+		// is held to the walk's rule for it.
+		if inGit {
+			if cerr := gitPointer(fd, resolved, filepath.Base(resolved)); cerr != nil {
+				return &UntrustedError{Path: path, Component: resolved, Reason: cerr.reason, Err: cerr.err}
+			}
+		}
+		return nil
 	}
 	return tree{c: c, path: path, top: resolved}.walk(fd, resolved, inGit)
 }
@@ -499,10 +509,44 @@ func (w tree) symlink(fd int, st *unix.Stat_t, entry string, inGit bool) error {
 // clone's own config is a few hundred bytes.
 const maxGitConfig = 1 << 20
 
-// gitIncludeRE finds an [include] or [includeIf ...] section header (git
-// matches section names case-insensitively) in a config line with its
-// comment removed.
-var gitIncludeRE = regexp.MustCompile(`(?i)\[\s*include`)
+// gitParseTimeout bounds the git that parses a config for gitConfigNames.
+const gitParseTimeout = 30 * time.Second
+
+// gitConfigNames returns the names of the variables a git config file sets,
+// in git's own spelling (section lowercased). git does the parsing: the
+// format has quoted subsection names, escapes and several section headers
+// on one line, which a hand-written scanner gets wrong in ways git does
+// not. The contents go in on stdin and `--no-includes` keeps git from
+// following an include, so the parse reads nothing else and runs nothing;
+// no system or global config is read. An error (git missing, a file git
+// cannot parse) is returned, and the caller fails closed.
+var gitConfigNames = func(data []byte) ([]string, error) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), gitParseTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, git, "config", "--file", "-", "--no-includes", "--null", "--name-only", "--list") //nolint:gosec // git from root's PATH, fixed argv; the config goes in on stdin, never as an argument
+	cmd.Dir = "/"
+	cmd.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME=/nonexistent", "LC_ALL=C"}
+	cmd.Stdin = bytes.NewReader(data)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+	var names []string
+	for _, name := range strings.Split(stdout.String(), "\x00") {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
 
 // gitPointer refuses a file inside .git that points git at another
 // repository, whose config or objects the walk never saw:
@@ -513,7 +557,8 @@ var gitIncludeRE = regexp.MustCompile(`(?i)\[\s*include`)
 //     reads another config file.
 //
 // fd is the file's O_PATH descriptor; a config is read through
-// /proc/self/fd, which reopens that very inode.
+// /proc/self/fd, which reopens that very inode, and git parses what was
+// read (gitConfigNames), never the path.
 func gitPointer(fd int, entry, name string) *checkError {
 	const elsewhere = "points git at another repository"
 	switch name {
@@ -536,12 +581,13 @@ func gitPointer(fd int, entry, name string) *checkError {
 		if len(data) > maxGitConfig {
 			return &checkError{fmt.Sprintf("is too large for a git config (over %d bytes)", maxGitConfig), nil}
 		}
-		for _, line := range strings.Split(string(data), "\n") {
-			if i := strings.IndexAny(line, "#;"); i >= 0 {
-				line = line[:i]
-			}
-			if gitIncludeRE.MatchString(line) {
-				return &checkError{"includes another file ([include]), which git would read as config", nil}
+		names, err := gitConfigNames(data)
+		if err != nil {
+			return &checkError{"is a config git cannot parse", err}
+		}
+		for _, name := range names {
+			if lower := strings.ToLower(name); strings.HasPrefix(lower, "include.") || strings.HasPrefix(lower, "includeif.") {
+				return &checkError{"includes another file (" + name + "), which git would read as config", nil}
 			}
 		}
 	}

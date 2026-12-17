@@ -523,6 +523,27 @@ func TestTreeCheckRefusesGitPointersOutOfTheRepository(t *testing.T) {
 		{"config [include] after other text on the line", func(t *testing.T, src string) {
 			write(t, filepath.Join(src, ".git/config"), "[core] bare = false\n[remote \"o\"] url = x ; [include]\n[include] path = /var/lib/lens/gitconfig\n")
 		}, "/opt/lens-src/.git/config", "includes another file"},
+		// A '#' or ';' inside a quoted subsection name is not a comment,
+		// and git reads a second section header on the same line.
+		{"config [include] after a quoted '#' on the same line", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), "[core]\n\tbare = false\n[foo \"#\"][include]\n\tpath = /var/lib/lens/gitconfig\n")
+		}, "/opt/lens-src/.git/config", "includes another file"},
+		{"config [include] after a quoted ';' on the same line", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), "[foo \";\"] [include]\n\tpath = /var/lib/lens/gitconfig\n")
+		}, "/opt/lens-src/.git/config", "includes another file"},
+		{"config [InClUdE] in mixed case after a quoted '#'", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), "[foo \"#\"][InClUdE]\n\tpath = /var/lib/lens/gitconfig\n")
+		}, "/opt/lens-src/.git/config", "includes another file"},
+		{"config [includeIf] after a quoted ';'", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), "[foo \";\"][includeIf \"gitdir:/\"]\n\tpath = /var/lib/lens/gitconfig\n")
+		}, "/opt/lens-src/.git/config", "includes another file"},
+		{"a worktree's config.worktree [include]", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config.worktree"), "[a \"#\"][include]\npath = /var/lib/lens/gitconfig\n")
+		}, "/opt/lens-src/.git/config.worktree", "includes another file"},
+		// What git cannot parse, the check cannot vouch for.
+		{"config git cannot parse", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), "[core\n\tbare = false\n")
+		}, "/opt/lens-src/.git/config", "git cannot parse"},
 		{"oversized config", func(t *testing.T, src string) {
 			write(t, filepath.Join(src, ".git/config"), strings.Repeat("#", 2<<20))
 		}, "/opt/lens-src/.git/config", "too large"},
@@ -533,6 +554,45 @@ func TestTreeCheckRefusesGitPointersOutOfTheRepository(t *testing.T) {
 			tc.plant(t, src)
 			requireUntrusted(t, c.checkTree("/opt/lens-src"), tc.component, tc.reason)
 		})
+	}
+}
+
+// The config's verdict comes from git; without a git to ask, a config is
+// refused rather than taken on trust.
+func TestTreeCheckRefusesAConfigWhenGitIsMissing(t *testing.T) {
+	c, src := fakeCheckout(t)
+	if err := os.WriteFile(filepath.Join(src, ".git/config"), []byte("[core]\n\tbare = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	requireUntrusted(t, c.checkTree("/opt/lens-src"), "/opt/lens-src/.git/config", "git cannot parse")
+}
+
+// The same files are refused when the tree check is asked about them
+// directly, not only when a walk reaches them.
+func TestTreeCheckRefusesGitPointersNamedDirectly(t *testing.T) {
+	c, src := fakeCheckout(t)
+	mkdir(t, filepath.Join(src, ".git/objects/info"), 0o755)
+	for rel, content := range map[string]string{
+		".git/commondir":               "/var/lib/lens/git\n",
+		".git/objects/info/alternates": "/var/lib/lens/objects\n",
+		".git/config":                  "[include]\n\tpath = /var/lib/lens/gitconfig\n",
+	} {
+		if err := os.WriteFile(filepath.Join(src, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for rel, reason := range map[string]string{
+		".git/commondir":               "commondir",
+		".git/objects/info/alternates": "alternates",
+		".git/config":                  "includes another file",
+	} {
+		requireUntrusted(t, c.checkTree("/opt/lens-src/"+rel), "/opt/lens-src/"+rel, reason)
+	}
+	// A regular file outside .git named like one is an ordinary file.
+	writeFile(t, filepath.Join(src, "scripts/commondir"), 0o644)
+	if err := c.checkTree("/opt/lens-src/scripts/commondir"); err != nil {
+		t.Fatal(err)
 	}
 }
 

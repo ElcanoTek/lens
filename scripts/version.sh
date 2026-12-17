@@ -57,9 +57,13 @@ readonly DEV_SENTINEL='dev'
 # The --repo directory, or empty for the working directory's repository.
 REPO=''
 
+# With --repo, git may read a checkout another account owns (that is what
+# safe.directory allows), so the programs a checkout's config can name and a
+# setting can turn off are turned off here, not left to the caller's
+# lens_git_harden: hooks, and the fsmonitor that `git status` would run.
 git() {
 	if [ -n "$REPO" ]; then
-		command git -c "safe.directory=$REPO" -C "$REPO" "$@"
+		command git -c "safe.directory=$REPO" -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$REPO" "$@"
 	else
 		command git "$@"
 	fi

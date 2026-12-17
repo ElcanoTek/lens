@@ -690,3 +690,43 @@ func TestReleaseCheckRunsGitWithHooksAndFsmonitorOff(t *testing.T) {
 		t.Fatal("doctor ran no git; the test checks nothing")
 	}
 }
+
+// git compares safe.directory with the checkout's real path (git before
+// 2.46 literally), so doctor names a relative or symlinked LENS_SRC_DIR
+// resolved, as lens_git and version.sh do; otherwise a checkout another
+// account owns reads as a failed release check that lens update passes.
+func TestReleaseCheckNamesTheCheckoutResolved(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "real-src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real-src", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(filepath.Join(dir, "real-src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	for _, src := range []string{filepath.Join(dir, "link"), "link/", "real-src", "./real-src/."} {
+		f := &fakeHost{}
+		run(context.Background(), nil, &bytes.Buffer{}, &bytes.Buffer{},
+			mapEnv(map[string]string{"LENS_APP_DIR": dir, "LENS_SRC_DIR": src}), f.host(dir), Diagnose)
+		var gits int
+		for _, argv := range f.calls {
+			if argv[0] != "git" {
+				continue
+			}
+			gits++
+			got := strings.Join(argv, " ")
+			for _, w := range []string{"-c safe.directory=" + want + " ", "-C " + want + " "} {
+				if !strings.Contains(got, w) {
+					t.Errorf("LENS_SRC_DIR=%s: %s: missing %q", src, got, w)
+				}
+			}
+		}
+		if gits == 0 {
+			t.Fatalf("LENS_SRC_DIR=%s: doctor ran no git; the test checks nothing", src)
+		}
+	}
+}
