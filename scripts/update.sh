@@ -94,13 +94,19 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
   if [[ "${LENS_UPDATE_REEXEC:-0}" == "1" ]]; then
     after_sha="$before_sha"
     before_sha="${LENS_UPDATE_BASE_SHA:-$before_sha}"
-    RELEASE_TAG="${RELEASE_TAG:-$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD 2>/dev/null || true)}"
+    if [[ -z "${RELEASE_TAG:-}" ]]; then
+      RELEASE_TAG="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD)" || die "could not read HEAD's release tag in $SRC_DIR"
+    fi
     [[ -n "$RELEASE_TAG" ]] || die "re-executed release update lost its tag"
     ok "re-executed on verified release $RELEASE_TAG (${after_sha:0:12})"
     say
   elif [[ "${LENS_UPDATE_NO_PULL:-0}" == "1" && -z "${LENS_UPDATE_BASE_SHA:-}" ]]; then
     after_sha="$before_sha"
-    RELEASE_TAG="${RELEASE_TAG:-$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD 2>/dev/null || true)}"
+    if [[ -z "${RELEASE_TAG:-}" ]]; then
+      # Empty means HEAD carries no release tag; a failure stops here
+      # rather than reading as "no tag" and skipping the signed release.
+      RELEASE_TAG="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD)" || die "could not read HEAD's release tag in $SRC_DIR"
+    fi
     if [[ -z "$RELEASE_TAG" ]]; then
       if [[ "$EXPLICIT_ARTIFACT" == "1" ]]; then
         die "HEAD (${after_sha:0:12}) has no release tag — pass --from-source or run: lens update"

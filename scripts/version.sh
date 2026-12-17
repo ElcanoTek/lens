@@ -43,7 +43,10 @@
 #               scripts pass their source checkout this way, so the answer
 #               never depends on where this script sits or on the working
 #               directory. Without it, the repository is the one this script
-#               belongs to, as seen from the working directory.
+#               belongs to, as seen from the working directory. DIR is read
+#               whoever owns it (safe.directory scoped to DIR, as the deploy's
+#               lens_git does), and a DIR git cannot read as a lens checkout
+#               is an error, never `dev` or "no tag".
 
 set -euo pipefail
 
@@ -56,7 +59,7 @@ REPO=''
 
 git() {
 	if [ -n "$REPO" ]; then
-		command git -C "$REPO" "$@"
+		command git -c "safe.directory=$REPO" -C "$REPO" "$@"
 	else
 		command git "$@"
 	fi
@@ -80,6 +83,15 @@ in_lens_git_repo() {
 		want="$(CDPATH='' cd -- "$(dirname -- "$(script_path)")/.." && pwd -P)" || return 1
 	fi
 	[ "$(CDPATH='' cd -- "$toplevel" && pwd -P)" = "$want" ]
+}
+
+# lens_repo: true when the repository can be read as a lens checkout. With
+# --repo, a checkout that cannot be is an error: the caller named it, and a
+# silent `dev` or "no tag" would send a deploy to a source build.
+lens_repo() {
+	in_lens_git_repo && return 0
+	[ -z "$REPO" ] || die "--repo $REPO is not a lens checkout git can read"
+	return 1
 }
 
 script_path() {
@@ -124,7 +136,7 @@ newest_tag() {
 
 cmd_current() {
 	local tag=''
-	if in_lens_git_repo; then
+	if lens_repo; then
 		tag="$(newest_tag)"
 	fi
 	if [ -z "$tag" ]; then
@@ -136,14 +148,14 @@ cmd_current() {
 
 cmd_released_at() {
 	local rev="${1:-HEAD}" tag
-	in_lens_git_repo || return 0
+	lens_repo || return 0
 	tag="$(describe_release_tag --exact-match "$rev")" || return 0
 	is_release_tag "$tag" || return 0
 	printf '%s\n' "$tag"
 }
 
 cmd_describe() {
-	if ! in_lens_git_repo; then
+	if ! lens_repo; then
 		echo "$DEV_SENTINEL"
 		return 0
 	fi
@@ -245,7 +257,7 @@ main() {
 	released-at) cmd_released_at "$@" ;;
 	filter) cmd_filter "$@" ;;
 	-h | --help | help)
-		sed -n '4,46p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '4,49p' "$0" | sed 's/^# \{0,1\}//'
 		;;
 	*) die "unknown subcommand '$cmd' (want: current | describe | next | released-at | filter)" ;;
 	esac

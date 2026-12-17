@@ -559,12 +559,28 @@ func TestFUSEIsAskedOfTheCheckedDescriptor(t *testing.T) {
 
 // A real FUSE mount, where the host lets this test make one (root and
 // fuse-overlayfs; CI's root step installs it).
+//
+// It skips only on a host without FUSE (no fuse-overlayfs, or no /dev/fuse
+// to open), and not even then under LENS_TEST_REQUIRE_FUSE=1, which CI's
+// root step sets. Where FUSE is there, a mount that fails fails the test.
 func TestRootRealFUSEMountIsUntrusted(t *testing.T) {
 	requireRoot(t)
+	noFUSE := func(why string, err error) {
+		t.Helper()
+		if os.Getenv("LENS_TEST_REQUIRE_FUSE") == "1" {
+			t.Fatalf("%s (LENS_TEST_REQUIRE_FUSE=1): %v", why, err)
+		}
+		t.Skipf("%s: %v", why, err)
+	}
 	bin, err := exec.LookPath("fuse-overlayfs")
 	if err != nil {
-		t.Skip("fuse-overlayfs is not installed")
+		noFUSE("fuse-overlayfs is not installed", err)
 	}
+	dev, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
+	if err != nil {
+		noFUSE("this host has no /dev/fuse to open", err)
+	}
+	_ = dev.Close()
 	c, root := rootFakeRoot(t)
 	for _, d := range []string{"lower", "upper", "work", "mnt"} {
 		mkdir(t, filepath.Join(root, "opt", d), 0o755)
@@ -572,7 +588,7 @@ func TestRootRealFUSEMountIsUntrusted(t *testing.T) {
 	mnt := filepath.Join(root, "opt/mnt")
 	o := "lowerdir=" + filepath.Join(root, "opt/lower") + ",upperdir=" + filepath.Join(root, "opt/upper") + ",workdir=" + filepath.Join(root, "opt/work")
 	if out, err := exec.Command(bin, "-o", o, mnt).CombinedOutput(); err != nil {
-		t.Skipf("cannot mount FUSE here: %v: %s", err, out)
+		t.Fatalf("mount: %v: %s", err, out)
 	}
 	t.Cleanup(func() { _ = unix.Unmount(mnt, unix.MNT_DETACH) })
 	requireUntrusted(t, c.check("/opt/mnt"), "/opt/mnt", "FUSE")
@@ -616,9 +632,9 @@ func TestProcfsIsUntrusted(t *testing.T) {
 // symlink to /proc/self/fd/0), is refused at /proc itself, whoever runs
 // the check: /proc is root's and mode 0555, so only its filesystem tells.
 func TestRealProcPathsAreUntrusted(t *testing.T) {
-	f, err := os.Open("/etc/os-release")
+	f, err := os.CreateTemp(t.TempDir(), "fd")
 	if err != nil {
-		t.Skip("no /etc/os-release")
+		t.Fatal(err)
 	}
 	defer f.Close()
 	for _, p := range []string{"/proc", "/proc/self/fd/" + fmt.Sprint(f.Fd()), "/dev/stdin", "/dev/fd/0"} {

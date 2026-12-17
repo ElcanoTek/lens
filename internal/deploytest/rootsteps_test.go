@@ -220,16 +220,75 @@ func TestVersionScriptRepoOption(t *testing.T) {
 		{[]string{"--repo", dir, "describe"}, "2026.12.17.2"},
 		{[]string{"current"}, "dev"},
 		{[]string{"released-at", "HEAD"}, ""},
-		// DIR must be the repository's top level.
-		{[]string{"--repo", filepath.Join(dir, "scripts"), "current"}, "dev"},
 	} {
 		if r := at(tc.args...); r.code != 0 || strings.TrimSpace(r.stdout) != tc.want {
 			t.Errorf("version.sh %v = (%d, %q, %q), want %q", tc.args, r.code, r.stdout, r.stderr, tc.want)
 		}
 	}
+
+	// Root reads a checkout another account owns (a legacy service-owned
+	// /opt/lens-src, an operator's clone under sudo) as lens_git does, with
+	// safe.directory scoped to it, instead of taking git's refusal for "no
+	// tag" and building from source. GIT_TEST_ASSUME_DIFFERENT_OWNER makes
+	// git treat the test's own repository as someone else's.
+	otherOwner := func(args ...string) result {
+		return runCmd(t, append([]string{bashPath(t), script}, args...), func(c *exec.Cmd) {
+			c.Dir = elsewhere
+			c.Env = append(os.Environ(), "GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		})
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--repo", dir, "released-at", "HEAD"}, "v2026.12.17.2"},
+		{[]string{"--repo", dir, "describe"}, "2026.12.17.2"},
+	} {
+		if r := otherOwner(tc.args...); r.code != 0 || strings.TrimSpace(r.stdout) != tc.want {
+			t.Errorf("another owner's checkout: version.sh %v = (%d, %q, %q), want %q", tc.args, r.code, r.stdout, r.stderr, tc.want)
+		}
+	}
+
+	// With --repo the caller names the checkout, so one git cannot read
+	// as a lens checkout is an error, not "dev" or "no tag". DIR must be
+	// the repository's top level.
+	for _, args := range [][]string{
+		{"--repo", filepath.Join(dir, "scripts"), "current"},
+		{"--repo", filepath.Join(dir, "scripts"), "released-at", "HEAD"},
+		{"--repo", filepath.Join(dir, "scripts"), "describe"},
+		{"--repo", elsewhere, "released-at", "HEAD"},
+	} {
+		if r := at(args...); r.code == 0 || !strings.Contains(r.stderr, "not a lens checkout") {
+			t.Errorf("version.sh %v = (%d, %q, %q), want an error", args, r.code, r.stdout, r.stderr)
+		}
+	}
 	for _, bad := range [][]string{{"--repo"}, {"--repo", ""}, {"--repo="}} {
 		if r := at(bad...); r.code == 0 {
 			t.Errorf("version.sh %v succeeded", bad)
+		}
+	}
+}
+
+// update.sh and bootstrap.sh decide between the signed release and a source
+// build on version.sh's released-at, which already answers "no tag" with
+// success and an empty line. Any failure of it must stop the deploy, never
+// read as "no tag": that would build from source and skip the release's
+// signature check.
+func TestReleasedAtFailuresStopTheDeploy(t *testing.T) {
+	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+		n := 0
+		for i, line := range strings.Split(read(t, script), "\n") {
+			code := strings.TrimSpace(line)
+			if strings.HasPrefix(code, "#") || !strings.Contains(code, "released-at") {
+				continue
+			}
+			n++
+			if strings.Contains(code, "|| true") || strings.Contains(code, "2>/dev/null") || !strings.Contains(code, "|| die ") {
+				t.Errorf("%s:%d swallows a released-at failure: %s", script, i+1, code)
+			}
+		}
+		if n == 0 {
+			t.Errorf("%s: no released-at call found", script)
 		}
 	}
 }
