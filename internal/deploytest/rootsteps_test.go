@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package deploytest
+
+import (
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// LENS_APP_DIR=/opt/lens/ is the same home as /opt/lens: the staging tree
+// and the rollback snapshot sit beside it, never inside it, where the swap's
+// rsync --delete would remove them mid-update.
+func TestUpdateWithATrailingSlashStagesBesideTheHome(t *testing.T) {
+	b := newUpdateBox(t)
+	r := b.run(t, "APP_DIR="+b.app+"/", "SRC_DIR="+b.src+"/")
+	if r.code != 0 {
+		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if inside, _ := filepath.Glob(filepath.Join(b.app, ".*.*")); len(inside) != 0 {
+		t.Fatalf("staging or snapshot inside the home: %v", inside)
+	}
+	if snaps, _ := filepath.Glob(b.app + ".rollback.*"); len(snaps) != 1 ||
+		readFile(t, filepath.Join(snaps[0], "web_service.py")) != "python" {
+		t.Fatalf("snapshot beside the home: %v", snaps)
+	}
+	if !strings.Contains(readFile(t, filepath.Join(b.app, "bin/lens")), b.sha) {
+		t.Fatal("release not deployed")
+	}
+	b.assertState(t)
+}
+
+// The operator CLI names the service account LENS_APP_USER and carries that
+// across sudo (APP_USER does not cross it), so update.sh must give the
+// service's files to that account, not to "lens".
+func TestUpdateHonoursLensAppUser(t *testing.T) {
+	b := newUpdateBox(t)
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chownLog := filepath.Join(b.dir, "chown.log")
+	stub(t, b.stubs, "chown", `echo "$*" >> "`+chownLog+`"`)
+	r := b.run(t, "APP_USER=", "LENS_APP_USER="+u.Username)
+	if r.code != 0 {
+		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	calls := readFile(t, chownLog)
+	if !strings.Contains(calls, "-R "+u.Username+":"+u.Username+" ") || strings.Contains(calls, "lens:lens") {
+		t.Fatalf("chown calls:\n%s", calls)
+	}
+}
+
+// Root's update starts from umask 022 whatever its caller's was: under
+// Fedora's 0002 the release directories it builds would be group-writable.
+func TestUpdateUnderAGroupWritableUmaskInstallsNoGroupWritableRelease(t *testing.T) {
+	b := newUpdateBox(t)
+	r := runCmd(t, []string{bashPath(t), "-c", `umask 0002; exec bash "$1"`, "test", filepath.Join(b.src, "scripts/update.sh")},
+		extend(b.env(t)...))
+	if r.code != 0 {
+		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	for _, rel := range []string{"bin", "bin/lens"} {
+		fi, err := os.Stat(filepath.Join(b.app, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			t.Errorf("%s is %v: writable by group or others", rel, fi.Mode())
+		}
+	}
+}
+
+// Every script root runs starts from umask 022, before it creates anything.
+func TestRootScriptsSetUmask022First(t *testing.T) {
+	for _, script := range []string{"install.sh", "scripts/bootstrap.sh", "scripts/update.sh", "scripts/host.sh"} {
+		src := read(t, script)
+		set := strings.Index(src, "\nset -euo pipefail\n")
+		umask := strings.Index(src, "\numask 022\n")
+		if set < 0 || umask < 0 {
+			t.Errorf("%s: no set -euo pipefail / umask 022", script)
+			continue
+		}
+		// Only comments between the two.
+		for _, line := range strings.Split(strings.TrimSpace(src[set+len("\nset -euo pipefail\n"):umask]), "\n") {
+			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+				t.Errorf("%s runs %q before umask 022", script, line)
+			}
+		}
+	}
+}
+
+// bootstrap.sh takes the same service account and the same path spelling as
+// update.sh, and asks version.sh about the checkout it names.
+func TestBootstrapSharesUpdatesRootPathRules(t *testing.T) {
+	src := read(t, "scripts/bootstrap.sh")
+	for _, want := range []string{
+		`APP_USER="${APP_USER:-${LENS_APP_USER:-lens}}"`,
+		`APP_DIR="$(lens_clean_dir "$APP_DIR")"`,
+		`INSTALL_SRC_DIR="$(lens_clean_dir "$INSTALL_SRC_DIR")"`,
+		`scripts/version.sh" --repo "$SRC_DIR" released-at HEAD`,
+		`scripts/version.sh" --repo "$INSTALL_SRC_DIR" describe`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("bootstrap.sh lost %q", want)
+		}
+	}
+	if regexp.MustCompile(`version\.sh"? (released-at|describe|current)`).MatchString(src) {
+		t.Error("bootstrap.sh asks version.sh without --repo")
+	}
+}
+
+// No root script makes a temp file in the shared temp dir: every bare mktemp
+// goes through lens_mktemp, and the rest name a directory beside $APP_DIR.
+func TestRootScriptsMakeNoSharedTempFiles(t *testing.T) {
+	bare := regexp.MustCompile(`(^|[^_])mktemp( -d)?\)`)
+	for _, script := range []string{"install.sh", "scripts/bootstrap.sh", "scripts/update.sh", "scripts/host.sh",
+		"scripts/lib/deploy.sh", "scripts/lib/release.sh", "scripts/lib/caddy-site.sh", "scripts/lib/hostname.sh", "scripts/lib/dnscheck.sh"} {
+		for i, line := range strings.Split(read(t, script), "\n") {
+			if bare.MatchString(line) {
+				t.Errorf("%s:%d makes a temp file in the shared temp dir: %s", script, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+}
+
+func TestLensCleanDir(t *testing.T) {
+	for in, want := range map[string]string{"/opt/lens": "/opt/lens", "/opt/lens/": "/opt/lens", "/opt/lens///": "/opt/lens", "/": "/", "//": "/"} {
+		r := bash(t, `. "$1"; lens_clean_dir "$2"`, []string{lib(t), in})
+		if r.code != 0 || r.stdout != want {
+			t.Errorf("lens_clean_dir %q = %q (%d), want %q", in, r.stdout, r.code, want)
+		}
+	}
+}
+
+// lens_mktemp makes root's temp files in a 0700 directory of its own and
+// refuses one that is a symlink or not a directory.
+func TestLensMktemp(t *testing.T) {
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, "deploy-tmp")
+	r := bash(t, `. "$1"; f="$(lens_mktemp)"; d="$(lens_mktemp -d)"; printf '%s\n%s\n' "$f" "$d"`, []string{lib(t)},
+		extend("LENS_DEPLOY_TMP="+tmp))
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	paths := strings.Fields(r.stdout)
+	if len(paths) != 2 || filepath.Dir(paths[0]) != tmp || filepath.Dir(paths[1]) != tmp {
+		t.Fatalf("temp paths %v, want both in %s", paths, tmp)
+	}
+	if fi, err := os.Stat(tmp); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("%s: %v %v", tmp, fi.Mode(), err)
+	}
+	// An existing directory is narrowed to 0700.
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if r := bash(t, `. "$1"; lens_mktemp >/dev/null`, []string{lib(t)}, extend("LENS_DEPLOY_TMP="+tmp)); r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if fi, _ := os.Stat(tmp); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+	// A symlink (to a directory this user owns) or a file is refused.
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(tmp, link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "file")
+	write(t, file, "", 0o600)
+	for _, bad := range []string{link, file} {
+		r := bash(t, `. "$1"; lens_mktemp`, []string{lib(t)}, extend("LENS_DEPLOY_TMP="+bad))
+		if r.code == 0 || !strings.Contains(r.stderr, "refusing") {
+			t.Errorf("%s: %+v", bad, r)
+		}
+	}
+}
+
+// version.sh --repo DIR answers for DIR's repository wherever it runs from;
+// without it, from a directory outside the repository, it knows nothing.
+func TestVersionScriptRepoOption(t *testing.T) {
+	requireTools(t, "git")
+	dir := filepath.Join(t.TempDir(), "lens-src")
+	script := filepath.Join(dir, "scripts/version.sh")
+	write(t, script, read(t, "scripts/version.sh"), 0o755)
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"commit", "-q", "-m", "x"}, {"tag", "-a", "v2026.12.17.2", "-m", "r"}} {
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	elsewhere := t.TempDir()
+	at := func(args ...string) result {
+		return runCmd(t, append([]string{bashPath(t), script}, args...), func(c *exec.Cmd) { c.Dir = elsewhere })
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--repo", dir, "released-at", "HEAD"}, "v2026.12.17.2"},
+		{[]string{"--repo=" + dir, "current"}, "2026.12.17.2"},
+		{[]string{"--repo", dir, "describe"}, "2026.12.17.2"},
+		{[]string{"current"}, "dev"},
+		{[]string{"released-at", "HEAD"}, ""},
+		// DIR must be the repository's top level.
+		{[]string{"--repo", filepath.Join(dir, "scripts"), "current"}, "dev"},
+	} {
+		if r := at(tc.args...); r.code != 0 || strings.TrimSpace(r.stdout) != tc.want {
+			t.Errorf("version.sh %v = (%d, %q, %q), want %q", tc.args, r.code, r.stdout, r.stderr, tc.want)
+		}
+	}
+	for _, bad := range [][]string{{"--repo"}, {"--repo", ""}, {"--repo="}} {
+		if r := at(bad...); r.code == 0 {
+			t.Errorf("version.sh %v succeeded", bad)
+		}
+	}
+}

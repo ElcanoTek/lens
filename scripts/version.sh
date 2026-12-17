@@ -36,12 +36,31 @@
 #   filter    read names on stdin, print the release tags among them, oldest
 #             first (numeric per field, so .10 sorts after .9). Used by
 #             release.yml to decide which superseded release objects to prune.
+#
+# Option (before the subcommand):
+#
+#   --repo DIR  read the git repository whose top level is DIR. The deploy
+#               scripts pass their source checkout this way, so the answer
+#               never depends on where this script sits or on the working
+#               directory. Without it, the repository is the one this script
+#               belongs to, as seen from the working directory.
 
 set -euo pipefail
 
 readonly TAG_GLOB='v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[1-9]*'
 readonly TAG_RE='^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$'
 readonly DEV_SENTINEL='dev'
+
+# The --repo directory, or empty for the working directory's repository.
+REPO=''
+
+git() {
+	if [ -n "$REPO" ]; then
+		command git -C "$REPO" "$@"
+	else
+		command git "$@"
+	fi
+}
 
 die() {
 	printf 'version.sh: %s\n' "$1" >&2
@@ -53,10 +72,14 @@ is_release_tag() {
 }
 
 in_lens_git_repo() {
-	local toplevel script_root
+	local toplevel want
 	toplevel="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
-	script_root="$(CDPATH='' cd -- "$(dirname -- "$(script_path)")/.." && pwd -P)" || return 1
-	[ "$(CDPATH='' cd -- "$toplevel" && pwd -P)" = "$script_root" ]
+	if [ -n "$REPO" ]; then
+		want="$(CDPATH='' cd -- "$REPO" && pwd -P)" || return 1
+	else
+		want="$(CDPATH='' cd -- "$(dirname -- "$(script_path)")/.." && pwd -P)" || return 1
+	fi
+	[ "$(CDPATH='' cd -- "$toplevel" && pwd -P)" = "$want" ]
 }
 
 script_path() {
@@ -201,6 +224,18 @@ cmd_filter() {
 }
 
 main() {
+	case "${1:-}" in
+	--repo)
+		[ $# -ge 2 ] && [ -n "$2" ] || die "--repo needs a directory"
+		REPO="$2"
+		shift 2
+		;;
+	--repo=*)
+		REPO="${1#--repo=}"
+		[ -n "$REPO" ] || die "--repo needs a directory"
+		shift
+		;;
+	esac
 	local cmd="${1:-describe}"
 	shift || true
 	case "$cmd" in
@@ -210,7 +245,7 @@ main() {
 	released-at) cmd_released_at "$@" ;;
 	filter) cmd_filter "$@" ;;
 	-h | --help | help)
-		sed -n '4,38p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '4,46p' "$0" | sed 's/^# \{0,1\}//'
 		;;
 	*) die "unknown subcommand '$cmd' (want: current | describe | next | released-at | filter)" ;;
 	esac

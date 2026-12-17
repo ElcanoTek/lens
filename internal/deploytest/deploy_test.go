@@ -511,7 +511,8 @@ func (b sshBox) run(t *testing.T, kv ...string) (string, string) {
 	t.Helper()
 	r := runCmd(t, []string{bashPath(t), "-c", `set -euo pipefail; . "$1"; info() { echo "INFO $*"; }; ok() { echo "OK $*"; }; ` +
 		`warn() { echo "WARN $*"; }; lens_ssh_key_only; echo "RC=$?"`, "test", lib(t)},
-		env(append([]string{"PATH=" + b.bin + ":/usr/bin:/bin", "STUB_LOG=" + b.log, "SSH_KEY_ONLY_ROOT=" + b.root}, kv...)...))
+		env(append([]string{"PATH=" + b.bin + ":/usr/bin:/bin", "STUB_LOG=" + b.log, "SSH_KEY_ONLY_ROOT=" + b.root,
+			"LENS_DEPLOY_TMP=" + filepath.Join(filepath.Dir(b.root), "deploy-tmp")}, kv...)...))
 	if r.code != 0 || !strings.Contains(r.stdout, "RC=0") {
 		t.Fatalf("%+v", r)
 	}

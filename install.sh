@@ -4,6 +4,8 @@
 # Public entry point. Bash parses the complete function before installation;
 # a truncated download cannot execute a partial function. Prompts use the TTY.
 set -euo pipefail
+# Root starts from umask 022 (see scripts/update.sh).
+umask 022
 main() {
   if [[ "${1:-}" == --help ]]; then
     echo 'Usage: sudo bash install.sh [--help] (installs main into /opt/lens-src)'

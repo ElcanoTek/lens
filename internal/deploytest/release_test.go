@@ -164,6 +164,8 @@ type releaseFixture struct {
 	mu         sync.Mutex
 	root       string
 	cache      string
+	tmp        string // LENS_DEPLOY_TMP: root's deploy temp dir, here the test user's
+	lib        string // sources deploy.sh then release.sh, as update.sh does
 	tag        string
 	commit     string
 	binaryBody []byte
@@ -190,6 +192,10 @@ func newReleaseFixture(t *testing.T, tag, commit string) *releaseFixture {
 	root := filepath.Join(dir, "repo")
 	cache := filepath.Join(dir, "cosign-cache")
 	write(t, filepath.Join(root, "scripts/lib/release.sh"), read(t, "scripts/lib/release.sh"), 0o755)
+	// release.sh makes its temp dirs with deploy.sh's lens_mktemp.
+	write(t, filepath.Join(root, "scripts/lib/deploy.sh"), read(t, "scripts/lib/deploy.sh"), 0o755)
+	lib := filepath.Join(root, "scripts/lib/libs.sh")
+	write(t, lib, ". \"${BASH_SOURCE%/*}/deploy.sh\"\n. \"${BASH_SOURCE%/*}/release.sh\"\n", 0o644)
 
 	// Fake cosign binary whose SHA-256 is pinned in root/scripts/cosign.lock.
 	cosignScript := []byte(`#!/bin/sh
@@ -217,6 +223,8 @@ esac
 	f := &releaseFixture{
 		root:       root,
 		cache:      cache,
+		tmp:        filepath.Join(dir, "deploy-tmp"),
+		lib:        lib,
 		tag:        tag,
 		commit:     commit,
 		binaryBody: binBody,
@@ -297,6 +305,10 @@ func (f *releaseFixture) env() []string {
 		"LENS_RELEASE_BASE_URL=" + f.server.URL + "/releases",
 		"LENS_RELEASE_LATEST_URL=" + f.server.URL + "/latest",
 		"LENS_COSIGN_CACHE=" + f.cache,
+		"LENS_DEPLOY_TMP=" + f.tmp,
+		// Temp dirs go to LENS_DEPLOY_TMP: one in the shared temp dir
+		// would fail here.
+		"TMPDIR=" + filepath.Join(f.tmp, "..", "no-shared-tmp"),
 	}
 }
 
@@ -313,7 +325,7 @@ tag="$(lens_release_latest_tag)"
 lens_release_verify_manifest %q "$tag" %q %q
 bin="$(lens_release_fetch %q "$tag" %q %q %q)"
 "$bin" --version
-`, filepath.Join(f.root, "scripts/lib/release.sh"), tag, f.root, commit, f.cache, f.root, outDir, f.cache, commit)
+`, f.lib, tag, f.root, commit, f.cache, f.root, outDir, f.cache, commit)
 
 	r := bash(t, call, nil, extend(f.env()...))
 	if r.code != 0 || !strings.Contains(r.stdout, commit) {
@@ -323,7 +335,7 @@ bin="$(lens_release_fetch %q "$tag" %q %q %q)"
 	// Tampered binary is rejected.
 	f.update(func(f *releaseFixture) { f.tamperBin = true })
 	r = bash(t, fmt.Sprintf(`. %q && lens_release_fetch %q %q %q %q %q`,
-		filepath.Join(f.root, "scripts/lib/release.sh"), f.root, tag, filepath.Join(filepath.Dir(f.root), "bad-bin"), f.cache, commit),
+		f.lib, f.root, tag, filepath.Join(filepath.Dir(f.root), "bad-bin"), f.cache, commit),
 		nil, extend(f.env()...))
 	f.update(func(f *releaseFixture) { f.tamperBin = false })
 	if r.code == 0 || !strings.Contains(r.stderr, "does not match the signed SHA256SUMS") {
@@ -333,7 +345,7 @@ bin="$(lens_release_fetch %q "$tag" %q %q %q)"
 	// Tampered release.json is rejected.
 	f.update(func(f *releaseFixture) { f.tamperJSON = true })
 	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`,
-		filepath.Join(f.root, "scripts/lib/release.sh"), f.root, tag, commit, f.cache),
+		f.lib, f.root, tag, commit, f.cache),
 		nil, extend(f.env()...))
 	f.update(func(f *releaseFixture) { f.tamperJSON = false })
 	if r.code == 0 || !strings.Contains(r.stderr, "release.json does not match the signed SHA256SUMS") {
@@ -343,7 +355,7 @@ bin="$(lens_release_fetch %q "$tag" %q %q %q)"
 	// Wrong tag in release.json is rejected.
 	f.update(func(f *releaseFixture) { f.wrongTag = true })
 	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`,
-		filepath.Join(f.root, "scripts/lib/release.sh"), f.root, tag, commit, f.cache),
+		f.lib, f.root, tag, commit, f.cache),
 		nil, extend(f.env()...))
 	f.update(func(f *releaseFixture) { f.wrongTag = false })
 	if r.code == 0 || !strings.Contains(r.stderr, "release.json does not name "+tag) {
@@ -353,7 +365,7 @@ bin="$(lens_release_fetch %q "$tag" %q %q %q)"
 	// Wrong commit in release.json is rejected.
 	f.update(func(f *releaseFixture) { f.wrongSHA = true })
 	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`,
-		filepath.Join(f.root, "scripts/lib/release.sh"), f.root, tag, commit, f.cache),
+		f.lib, f.root, tag, commit, f.cache),
 		nil, extend(f.env()...))
 	f.update(func(f *releaseFixture) { f.wrongSHA = false })
 	if r.code == 0 || !strings.Contains(r.stderr, "does not name commit "+commit) {
@@ -363,7 +375,7 @@ bin="$(lens_release_fetch %q "$tag" %q %q %q)"
 	// Invalid Sigstore bundle is rejected.
 	f.update(func(f *releaseFixture) { f.failVerify = true })
 	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`,
-		filepath.Join(f.root, "scripts/lib/release.sh"), f.root, tag, commit, f.cache),
+		f.lib, f.root, tag, commit, f.cache),
 		nil, extend(f.env()...))
 	f.update(func(f *releaseFixture) { f.failVerify = false })
 	if r.code == 0 || !strings.Contains(r.stderr, "signature verification FAILED") {
@@ -374,7 +386,7 @@ bin="$(lens_release_fetch %q "$tag" %q %q %q)"
 	write(t, filepath.Join(f.root, "scripts/cosign.lock"),
 		"version v3.1.4\nlinux/amd64 "+strings.Repeat("0", 64)+"\nlinux/arm64 "+strings.Repeat("0", 64)+"\n", 0o644)
 	r = bash(t, fmt.Sprintf(`. %q && lens_release_cosign %q %q`,
-		filepath.Join(f.root, "scripts/lib/release.sh"), f.root, filepath.Join(filepath.Dir(f.root), "bad-cosign")),
+		f.lib, f.root, filepath.Join(filepath.Dir(f.root), "bad-cosign")),
 		nil, extend(f.env()...))
 	if r.code == 0 || !strings.Contains(r.stderr, "does not match the digest pinned in cosign.lock") {
 		t.Fatalf("tampered cosign was not rejected: (%d, %s)", r.code, r.stderr)

@@ -426,3 +426,20 @@ func TestSetKeyRoundTripsBackslashesAndQuotes(t *testing.T) {
 		}
 	}
 }
+
+// LENS_APP_DIR=/srv/lens/ names the same home as /srv/lens: the re-run as
+// the service user starts there and sees it without the trailing slash.
+func TestAppDirIsCleaned(t *testing.T) {
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": "/srv//lens/", "LENS_SRC_DIR": "/srv/lens-src/"})
+	if got := h.appDir(); got != "/srv/lens" {
+		t.Fatalf("appDir = %q", got)
+	}
+	if got := h.srcDir(); got != "/srv/lens-src" {
+		t.Fatalf("srcDir = %q", got)
+	}
+	h.AsServiceUser([]string{"token", "list"})
+	call := h.lastExec(t)
+	if call.dir != "/srv/lens" || !strings.Contains(strings.Join(call.argv, " "), " LENS_HOME=/srv/lens ") {
+		t.Fatalf("exec = %v (dir %s)", call.argv, call.dir)
+	}
+}

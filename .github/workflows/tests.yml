@@ -84,6 +84,15 @@ jobs:
           cd internal/deploytest
           sudo "$RUNNER_TEMP/deploytest.test" -test.count=1 -test.v -test.run 'TestPythonEraUpdateReexecsIntoTheGoUpdate'
 
+      # The T check's cases that need files another uid owns (a non-root
+      # symlink or directory, a root:<group> 0775 parent) can only be built
+      # as root. Same pattern: a test binary built as the runner user.
+      - name: Root-trusted path check (as root)
+        run: |
+          go test -c -o "$RUNNER_TEMP/trust.test" ./internal/trust
+          cd internal/trust
+          sudo "$RUNNER_TEMP/trust.test" -test.count=1 -test.v
+
       # Call-graph-aware scan of the dependency tree and the stdlib for known
       # vulnerabilities reachable from Lens. The advisory database is live on
       # purpose: this step can turn red with no commit involved, and that is

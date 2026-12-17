@@ -21,11 +21,74 @@ LENS_STATE_EXCLUDES=(
 # (systemd and sudo -i differ), and reruns reuse the downloaded modules.
 LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
 
+# Root runs git in the source checkout: through lens_git, and inside
+# scripts/version.sh. A checkout's own config can name programs for git to
+# run, so these settings are fixed for every git this deploy starts, through
+# the environment: command scope, which overrides every config file.
+#   - core.hooksPath=/dev/null, core.fsmonitor=false: never run the
+#     checkout's hooks or its file-system monitor;
+#   - gc.auto=0, maintenance.auto=false: no background gc or maintenance;
+#   - https only: protocol.allow=never with protocol.https.allow=always, and
+#     GIT_ALLOW_PROTOCOL=https, which also overrides a protocol.<name>.allow
+#     in the checkout's config (protocol.allow alone loses to a
+#     protocol.ext.allow=always there, and an ext:: remote runs a command).
+#     LENS_GIT_TEST_FILE_PROTOCOL=1 adds file, for tests whose origin is a
+#     local path; it never crosses sudo.
+# Diff and log calls also pass --no-ext-diff --no-textconv, which only those
+# subcommands accept.
+lens_git_harden() {
+  local -a kv=(
+    core.hooksPath /dev/null core.fsmonitor false
+    gc.auto 0 maintenance.auto false
+    protocol.allow never protocol.https.allow always
+  )
+  local allow=https i
+  if [[ "${LENS_GIT_TEST_FILE_PROTOCOL:-0}" == 1 ]]; then
+    kv+=(protocol.file.allow always)
+    allow=https:file
+  fi
+  export GIT_CONFIG_COUNT=$(( ${#kv[@]} / 2 )) GIT_ALLOW_PROTOCOL="$allow"
+  for (( i = 0; i < ${#kv[@]}; i += 2 )); do
+    export "GIT_CONFIG_KEY_$(( i / 2 ))=${kv[i]}" "GIT_CONFIG_VALUE_$(( i / 2 ))=${kv[i + 1]}"
+  done
+}
+lens_git_harden
+
 lens_git() {
   local source="$1"; shift
   # Legacy installs have a service-owned checkout. Scope trust to this command
   # instead of writing root's global config (HOME may be unset under systemd).
   command git -c "safe.directory=$source" -C "$source" "$@"
+}
+
+# lens_clean_dir PATH — PATH without trailing slashes (/ stays /). Root's own
+# paths (APP_DIR, SRC_DIR) take this one spelling: ${APP_DIR}.staging.* must
+# sit beside APP_DIR, not inside it, and /opt/lens/ must name /opt/lens.
+lens_clean_dir() {
+  local p="$1"
+  while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done
+  printf '%s' "$p"
+}
+
+# Root's temp files live in LENS_DEPLOY_TMP (/run/lens-deploy), never the
+# shared /tmp: only root can create a name in /run, and only root can enter
+# the 0700 directory, so no other account can take a temp name first or
+# point it elsewhere. The override is for internal/deploytest.
+LENS_DEPLOY_TMP="${LENS_DEPLOY_TMP:-/run/lens-deploy}"
+
+# lens_mktemp [-d] — mktemp inside $LENS_DEPLOY_TMP, which is made 0700 when
+# missing and refused when it is a symlink, not a directory, or not this
+# user's.
+# shellcheck disable=SC2120 # release.sh passes -d
+lens_mktemp() {
+  local dir="$LENS_DEPLOY_TMP"
+  mkdir -m 0700 -- "$dir" 2>/dev/null || true
+  if [[ -L "$dir" || ! -d "$dir" || ! -O "$dir" ]]; then
+    echo "$dir is not a directory this user owns — refusing to make temp files there" >&2
+    return 1
+  fi
+  chmod 0700 -- "$dir" || return
+  mktemp -p "$dir" "$@"
 }
 
 lens_lock() {
@@ -236,9 +299,9 @@ lens_ssh_key_only() {
     info "[dry-run] would write $conf (key-only SSH), check it with sshd -t and reload sshd"
     return 0
   fi
-  tmp="$(mktemp)" || { warn "could not write $conf — SSH still accepts passwords"; return 0; }
+  tmp="$(lens_mktemp)" || { warn "could not write $conf — SSH still accepts passwords"; return 0; }
   # Keep a differing hand-made copy so a failed sshd -t puts it back.
-  if [[ -f "$conf" ]]; then prev="$(mktemp)" && cp -p "$conf" "$prev" || prev=""; fi
+  if [[ -f "$conf" ]]; then prev="$(lens_mktemp)" && cp -p "$conf" "$prev" || prev=""; fi
   printf '%s\n' "$SSH_KEY_ONLY_CONF" >"$tmp"
   if ! install -m 0600 "$tmp" "$conf"; then
     rm -f "$tmp" ${prev:+"$prev"}
@@ -247,7 +310,7 @@ lens_ssh_key_only() {
   fi
   rm -f "$tmp"
   if ! sshd -t >/dev/null 2>&1; then
-    # cp onto the new inode, not mv: mv would carry /tmp's SELinux label along.
+    # cp onto the new inode, not mv: mv would carry the temp dir's SELinux label along.
     if [[ -n "$prev" ]]; then cp "$prev" "$conf"; rm -f "$prev"; else rm -f "$conf"; fi
     warn "sshd -t rejected the key-only drop-in — reverted $conf; sshd left as it was"
     return 0

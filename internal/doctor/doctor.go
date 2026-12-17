@@ -375,7 +375,10 @@ func (d *diagnosis) service() {
 
 func (d *diagnosis) release() {
 	src := d.opts.Src
-	git := []string{"-c", "safe.directory=" + src, "-C", src}
+	// Root runs git in the checkout: never its hooks or fsmonitor, the
+	// programs a checkout's own config names (scripts/lib/deploy.sh sets the
+	// same for the deploy scripts).
+	git := []string{"-c", "safe.directory=" + src, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", src}
 	code, head := d.run("git", append(git, "rev-parse", "HEAD")...)
 	deployed := d.deployedRevision()
 	d.add("release", code == 0 && head == deployed, "deployed "+short(head),
@@ -708,8 +711,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		return 2
 	}
 	opts := Options{
-		App:       firstNonEmpty(getenv("LENS_APP_DIR"), "/opt/lens"),
-		Src:       firstNonEmpty(getenv("LENS_SRC_DIR"), "/opt/lens-src"),
+		// Cleaned as opscli and the deploy scripts do, so the paths in
+		// remedies never carry a trailing slash (which makes chown -R and
+		// rsync follow a symlink at the end).
+		App:       filepath.Clean(firstNonEmpty(getenv("LENS_APP_DIR"), "/opt/lens")),
+		Src:       filepath.Clean(firstNonEmpty(getenv("LENS_SRC_DIR"), "/opt/lens-src")),
 		User:      firstNonEmpty(getenv("APP_USER"), getenv("LENS_APP_USER"), "lens"),
 		PublicURL: *publicURL,
 	}

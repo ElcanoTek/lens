@@ -665,3 +665,28 @@ func TestCaddyRemedyRestartsAfterHelperExit3(t *testing.T) {
 		}
 	}
 }
+
+// Doctor runs git as root in the source checkout: never with the checkout's
+// hooks or fsmonitor, and from the cleaned LENS_SRC_DIR.
+func TestReleaseCheckRunsGitWithoutTheCheckoutsPrograms(t *testing.T) {
+	f := &fakeHost{}
+	dir := t.TempDir()
+	run(context.Background(), nil, &bytes.Buffer{}, &bytes.Buffer{},
+		mapEnv(map[string]string{"LENS_APP_DIR": dir + "/", "LENS_SRC_DIR": dir + "/src/"}), f.host(dir), Diagnose)
+	var gits int
+	for _, argv := range f.calls {
+		if argv[0] != "git" {
+			continue
+		}
+		gits++
+		got := strings.Join(argv, " ")
+		for _, want := range []string{"-c core.hooksPath=/dev/null", "-c core.fsmonitor=false", "-C " + dir + "/src "} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: missing %q", got, want)
+			}
+		}
+	}
+	if gits == 0 {
+		t.Fatal("doctor ran no git; the test checks nothing")
+	}
+}

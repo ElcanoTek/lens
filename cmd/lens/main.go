@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/ElcanoTek/lens/internal/apitoken"
 	"github.com/ElcanoTek/lens/internal/auth"
@@ -18,11 +19,26 @@ import (
 	"github.com/ElcanoTek/lens/internal/opscli"
 	"github.com/ElcanoTek/lens/internal/pipeline"
 	"github.com/ElcanoTek/lens/internal/submit"
+	"github.com/ElcanoTek/lens/internal/trust"
 	"github.com/ElcanoTek/lens/internal/version"
 	"github.com/ElcanoTek/lens/internal/web"
 )
 
-func main() { os.Exit(run(os.Args[1:])) }
+func main() {
+	setRootUmask(os.Geteuid, syscall.Umask)
+	os.Exit(run(os.Args[1:]))
+}
+
+// setRootUmask gives every command root runs the same umask, 022, whatever
+// the caller's shell had: under Fedora's 0002 a directory root creates would
+// be group-writable (and so not root-trusted), and under 077 the service could
+// not read a release root installed. Commands that need a tighter mode set it
+// on the file they create.
+func setRootUmask(geteuid func() int, umask func(int) int) {
+	if geteuid() == 0 {
+		umask(0o022)
+	}
+}
 
 func run(args []string) int {
 	if len(args) == 0 {
@@ -68,6 +84,9 @@ func run(args []string) int {
 	case "migrate-access-db":
 		return auth.MigrateAccessDBMain(rest)
 
+	case "internal":
+		return internalMain(rest)
+
 	case "doctor", "start", "stop", "restart", "status", "logs", "update", "rebuild", "host", "env", "tls":
 		return opscli.Main(cmd, rest)
 	}
@@ -93,4 +112,33 @@ func loadInstanceEnv() {
 		}
 	}
 	config.LoadDotenv()
+}
+
+// internalMain runs `lens internal <verb>`: helpers the deploy scripts call,
+// not operator commands, so they are not in the help text. They never
+// elevate.
+//
+//	lens internal check-trusted PATH...
+//	    exit 0 when every PATH is root-trusted (internal/trust), 1 with the
+//	    reason on stderr when one is not (or cannot be checked), 2 on misuse.
+func internalMain(args []string) int {
+	if len(args) == 0 || args[0] != "check-trusted" {
+		if len(args) > 0 {
+			fmt.Fprintf(os.Stderr, "unknown internal command: %q\n", args[0])
+		}
+		fmt.Fprintln(os.Stderr, "usage: lens internal check-trusted PATH...")
+		return 2
+	}
+	paths := args[1:]
+	if len(paths) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: lens internal check-trusted PATH...")
+		return 2
+	}
+	for _, p := range paths {
+		if err := trust.Check(p); err != nil {
+			fmt.Fprintf(os.Stderr, "lens: %v\n", err)
+			return 1
+		}
+	}
+	return 0
 }
