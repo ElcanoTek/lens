@@ -62,18 +62,35 @@ func TestSetRootUmask(t *testing.T) {
 // 0 only when every path is root-trusted, 1 when any is not, 2 on misuse.
 func TestInternalCheckTrustedExitStatus(t *testing.T) {
 	untrusted := t.TempDir() // under the world-writable temp dir, and not root's
+	// A root-owned regular file every Linux host has; check-trusted-tree of
+	// it is a plain path check.
+	const rootFile = "/etc/passwd"
+	if got := run([]string{"internal", "check-trusted", rootFile}); got != 0 {
+		t.Fatalf("fixture: %s is not root-trusted on this host (%d)", rootFile, got)
+	}
 	for _, tc := range []struct {
 		args []string
 		want int
 	}{
 		{[]string{"internal", "check-trusted", "/"}, 0},
+		{[]string{"internal", "check-trusted", "--", "/"}, 0},
 		{[]string{"internal", "check-trusted", untrusted}, 1},
 		{[]string{"internal", "check-trusted", "/", untrusted}, 1},
 		{[]string{"internal", "check-trusted", "relative/path"}, 1},
-		{[]string{"internal", "check-trusted", "--tree", "/proc/self"}, 1},
-		{[]string{"internal", "check-trusted", "--tree", untrusted}, 1},
+		{[]string{"internal", "check-trusted-tree", rootFile}, 0},
+		{[]string{"internal", "check-trusted-tree", "--", rootFile}, 0},
+		{[]string{"internal", "check-trusted-tree", "/proc/self"}, 1},
+		{[]string{"internal", "check-trusted-tree", untrusted}, 1},
+		// No options: an argument that looks like one is a path, and a
+		// relative one, so a variable holding "--tree" or "-x" can never
+		// change what the others are checked for.
+		{[]string{"internal", "check-trusted", "--tree", rootFile}, 1},
+		{[]string{"internal", "check-trusted", rootFile, "--tree"}, 1},
+		{[]string{"internal", "check-trusted", "--", "--tree", rootFile}, 1},
+		{[]string{"internal", "check-trusted-tree", "-x", rootFile}, 1},
 		{[]string{"internal", "check-trusted"}, 2},
-		{[]string{"internal", "check-trusted", "--tree"}, 2},
+		{[]string{"internal", "check-trusted", "--"}, 2},
+		{[]string{"internal", "check-trusted-tree"}, 2},
 		{[]string{"internal"}, 2},
 		{[]string{"internal", "nope"}, 2},
 	} {

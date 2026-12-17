@@ -482,6 +482,75 @@ func TestTreeCheckAppliesGitRulesToItsOwnPath(t *testing.T) {
 	}
 }
 
+// Files inside .git that point git at another repository (its config, its
+// objects) would make the walk check one repository while git reads
+// another, so they are refused whatever they name.
+func TestTreeCheckRefusesGitPointersOutOfTheRepository(t *testing.T) {
+	write := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name      string
+		plant     func(t *testing.T, src string)
+		component string
+		reason    string
+	}{
+		{"commondir", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/commondir"), "/var/lib/lens/git\n")
+		}, "/opt/lens-src/.git/commondir", "another repository"},
+		{"a worktree's commondir", func(t *testing.T, src string) {
+			mkdir(t, filepath.Join(src, ".git/worktrees"), 0o755)
+			mkdir(t, filepath.Join(src, ".git/worktrees/w"), 0o755)
+			write(t, filepath.Join(src, ".git/worktrees/w/commondir"), "../..\n")
+		}, "/opt/lens-src/.git/worktrees/w/commondir", "another repository"},
+		{"objects/info/alternates", func(t *testing.T, src string) {
+			mkdir(t, filepath.Join(src, ".git/objects/info"), 0o755)
+			write(t, filepath.Join(src, ".git/objects/info/alternates"), "/var/lib/lens/objects\n")
+		}, "/opt/lens-src/.git/objects/info/alternates", "another repository"},
+		{"objects/info/http-alternates", func(t *testing.T, src string) {
+			mkdir(t, filepath.Join(src, ".git/objects/info"), 0o755)
+			write(t, filepath.Join(src, ".git/objects/info/http-alternates"), "https://example.invalid/objects\n")
+		}, "/opt/lens-src/.git/objects/info/http-alternates", "another repository"},
+		{"config [include]", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), "[core]\n\tbare = false\n[include]\n\tpath = /var/lib/lens/gitconfig\n")
+		}, "/opt/lens-src/.git/config", "includes another file"},
+		{"config [includeIf]", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), "[core]\n  [IncludeIf \"gitdir:/opt/\"]\n    path = /var/lib/lens/gitconfig\n")
+		}, "/opt/lens-src/.git/config", "includes another file"},
+		{"config [include] after other text on the line", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), "[core] bare = false\n[remote \"o\"] url = x ; [include]\n[include] path = /var/lib/lens/gitconfig\n")
+		}, "/opt/lens-src/.git/config", "includes another file"},
+		{"oversized config", func(t *testing.T, src string) {
+			write(t, filepath.Join(src, ".git/config"), strings.Repeat("#", 2<<20))
+		}, "/opt/lens-src/.git/config", "too large"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, src := fakeCheckout(t)
+			tc.plant(t, src)
+			requireUntrusted(t, c.checkTree("/opt/lens-src"), tc.component, tc.reason)
+		})
+	}
+}
+
+// A clone's own config (no include) passes, and so does a file named
+// commondir or alternates outside .git.
+func TestTreeCheckAcceptsAPlainGitConfig(t *testing.T) {
+	c, src := fakeCheckout(t)
+	config := "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/ElcanoTek/lens.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n# [include] in a comment names nothing\n"
+	if err := os.WriteFile(filepath.Join(src, ".git/config"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(src, "scripts/commondir"), 0o644)
+	writeFile(t, filepath.Join(src, "scripts/alternates"), 0o644)
+	if err := c.checkTree("/opt/lens-src"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A regular file passes the tree check when it passes the path check.
 func TestTreeCheckOfAFile(t *testing.T) {
 	c, _ := fakeCheckout(t)

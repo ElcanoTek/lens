@@ -118,23 +118,34 @@ func loadInstanceEnv() {
 // not operator commands, so they are not in the help text. They never
 // elevate.
 //
-//	lens internal check-trusted [--tree] PATH...
+//	lens internal check-trusted [--] PATH...
+//	lens internal check-trusted-tree [--] PATH...
 //	    exit 0 when every PATH is root-trusted (internal/trust), 1 with the
 //	    reason on stderr when one is not (or cannot be checked), 2 on misuse.
-//	    --tree also checks everything below each PATH (trust.CheckTree), the
-//	    check a source checkout must pass before root runs git in it.
+//	    check-trusted-tree also checks everything below each PATH
+//	    (trust.CheckTree), the check a source checkout must pass before root
+//	    runs git in it.
+//
+// The verbs take no options, so every argument after an optional leading
+// "--" is a path: one that looks like an option is a relative path, and
+// untrusted, and can never change how the others are checked.
 func internalMain(args []string) int {
-	const usage = "usage: lens internal check-trusted [--tree] PATH..."
-	if len(args) == 0 || args[0] != "check-trusted" {
+	const usage = "usage: lens internal check-trusted|check-trusted-tree [--] PATH..."
+	checks := map[string]func(string) error{"check-trusted": trust.Check, "check-trusted-tree": trust.CheckTree}
+	var check func(string) error
+	if len(args) > 0 {
+		check = checks[args[0]]
+	}
+	if check == nil {
 		if len(args) > 0 {
 			fmt.Fprintf(os.Stderr, "unknown internal command: %q\n", args[0])
 		}
 		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
-	check, paths := trust.Check, args[1:]
-	if len(paths) > 0 && paths[0] == "--tree" {
-		check, paths = trust.CheckTree, paths[1:]
+	paths := args[1:]
+	if len(paths) > 0 && paths[0] == "--" {
+		paths = paths[1:]
 	}
 	if len(paths) == 0 {
 		fmt.Fprintln(os.Stderr, usage)

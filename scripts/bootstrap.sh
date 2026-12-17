@@ -155,6 +155,9 @@ step "1/7  Installing system dependencies via dnf"
 # that pinned commit from source.
 PINNED_SRC_CHECKOUT=0
 if [[ "$FROM_SOURCE" != "1" && -z "$RELEASE_TAG" && "$EXPLICIT_ARTIFACT" != "1" && -d "$SRC_DIR/.git" ]]; then
+  # version.sh needs git, which the dnf step below installs on a host
+  # that lacks it; a checkout copied there gets git now instead.
+  lens_ensure_git || die "git is missing and dnf could not install it"
   # Empty means HEAD carries no release tag; a failure stops here rather
   # than reading as "no tag" and building from source.
   _head_tag="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD)" || die "could not read HEAD's release tag in $SRC_DIR"

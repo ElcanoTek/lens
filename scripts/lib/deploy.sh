@@ -42,7 +42,7 @@ LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
 # can still name programs no setting turns off as a class (filter drivers,
 # credential helpers, alternateRefsCommand, a gpg.program for signed logs).
 # Nobody but root may therefore write a checkout root runs git in: on the new
-# layout the root-only clone must pass `lens internal check-trusted --tree`
+# layout the root-only clone must pass `lens internal check-trusted-tree`
 # first. A box on the old layout keeps main's behaviour until it migrates.
 lens_git_harden() {
   local -a kv=(
@@ -63,10 +63,13 @@ lens_git_harden() {
 lens_git_harden
 
 lens_git() {
-  local source="$1"; shift
+  local source="$1" real; shift
   # Legacy installs have a service-owned checkout. Scope trust to this command
   # instead of writing root's global config (HOME may be unset under systemd).
-  command git -c "safe.directory=$source" -C "$source" "$@"
+  # git compares safe.directory with the checkout's real path (git before
+  # 2.46 literally), so name it resolved: no symlink, no relative path.
+  real="$(CDPATH='' cd -P -- "$source" 2>/dev/null && pwd -P)" || real="$source"
+  command git -c "safe.directory=$real" -C "$real" "$@"
 }
 
 # lens_clean_dir PATH — PATH spelled as Go's filepath.Clean spells it, which
@@ -161,6 +164,15 @@ lens_build() {
 
 # lens_ensure_go — install the distro Go toolchain (plus make) when missing.
 # Any Go >= 1.21 is enough: GOTOOLCHAIN=auto downloads the pinned release.
+# lens_ensure_git — install git when it is missing. Bootstrap reads the
+# checkout's release tag before its dnf step, and a checkout copied to a
+# host without git must get git first, not fail (or read as untagged).
+lens_ensure_git() {
+  command -v git >/dev/null 2>&1 && return 0
+  dnf install -y git >/dev/null || return
+  command -v git >/dev/null 2>&1
+}
+
 lens_ensure_go() {
   local -a missing=()
   command -v go >/dev/null 2>&1 || missing+=(golang)

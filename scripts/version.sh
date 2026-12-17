@@ -248,6 +248,13 @@ main() {
 		shift
 		;;
 	esac
+	if [ -n "$REPO" ]; then
+		# git compares safe.directory with the checkout's real path (git
+		# before 2.46 literally), so name it resolved.
+		local real
+		real="$(CDPATH='' cd -P -- "$REPO" 2>/dev/null && pwd -P)" || die "--repo $REPO is not a directory"
+		REPO="$real"
+	fi
 	local cmd="${1:-describe}"
 	shift || true
 	case "$cmd" in

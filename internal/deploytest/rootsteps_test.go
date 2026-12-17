@@ -9,6 +9,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -231,11 +232,18 @@ func TestVersionScriptRepoOption(t *testing.T) {
 	// safe.directory scoped to it, instead of taking git's refusal for "no
 	// tag" and building from source. GIT_TEST_ASSUME_DIFFERENT_OWNER makes
 	// git treat the test's own repository as someone else's.
-	otherOwner := func(args ...string) result {
+	otherOwner := func(cwd string, args ...string) result {
 		return runCmd(t, append([]string{bashPath(t), script}, args...), func(c *exec.Cmd) {
-			c.Dir = elsewhere
+			c.Dir = cwd
 			c.Env = append(os.Environ(), "GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 		})
+	}
+	// git's ownership check compares safe.directory with the checkout's
+	// real path (older git literally), so a relative --repo or one through
+	// a symlink must reach git resolved.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(filepath.Dir(dir), link); err != nil {
+		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		args []string
@@ -243,9 +251,19 @@ func TestVersionScriptRepoOption(t *testing.T) {
 	}{
 		{[]string{"--repo", dir, "released-at", "HEAD"}, "v2026.12.17.2"},
 		{[]string{"--repo", dir, "describe"}, "2026.12.17.2"},
+		{[]string{"--repo", filepath.Join(link, "lens-src"), "released-at", "HEAD"}, "v2026.12.17.2"},
+		{[]string{"--repo", "../" + filepath.Base(filepath.Dir(dir)) + "/lens-src", "released-at", "HEAD"}, "v2026.12.17.2"},
 	} {
-		if r := otherOwner(tc.args...); r.code != 0 || strings.TrimSpace(r.stdout) != tc.want {
+		if r := otherOwner(filepath.Dir(dir), tc.args...); r.code != 0 || strings.TrimSpace(r.stdout) != tc.want {
 			t.Errorf("another owner's checkout: version.sh %v = (%d, %q, %q), want %q", tc.args, r.code, r.stdout, r.stderr, tc.want)
+		}
+	}
+	// lens_git, which the deploy runs root's own git through, the same way.
+	for _, src := range []string{dir, filepath.Join(link, "lens-src"), "lens-src"} {
+		r := bash(t, `. "$1"; cd "$2" && lens_git "$3" rev-parse --show-toplevel`, []string{lib(t), filepath.Dir(dir), src},
+			extend("GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"))
+		if r.code != 0 {
+			t.Errorf("another owner's checkout: lens_git %q = (%d, %q)", src, r.code, r.stderr)
 		}
 	}
 
@@ -290,5 +308,59 @@ func TestReleasedAtFailuresStopTheDeploy(t *testing.T) {
 		if n == 0 {
 			t.Errorf("%s: no released-at call found", script)
 		}
+	}
+}
+
+// Bootstrap reads the checkout's release tag before its dnf step, so on a
+// host without git it installs git first rather than failing there.
+func TestLensEnsureGit(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := exec.LookPath("ln")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		hasGit   bool
+		dnfOK    bool
+		wantCode int
+		wantDnf  string
+	}{
+		{"git present: nothing installed", true, true, 0, ""},
+		{"git missing: dnf installs it", false, true, 0, "install -y git\n"},
+		{"git missing and dnf fails", false, false, 1, "install -y git\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubs := t.TempDir()
+			log := filepath.Join(stubs, "dnf.log")
+			if tc.hasGit {
+				if err := os.Symlink(realGit, filepath.Join(stubs, "git")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dnf := "#!" + bashPath(t) + "\necho \"$*\" >> " + log + "\n"
+			if tc.dnfOK {
+				dnf += ln + " -s " + realGit + " " + filepath.Join(stubs, "git") + "\n"
+			} else {
+				dnf += "exit 1\n"
+			}
+			write(t, filepath.Join(stubs, "dnf"), dnf, 0o755)
+			r := bash(t, `. "$1"; PATH="$2"; rc=0; lens_ensure_git || rc=$?; echo "rc=$rc"`, []string{lib(t), stubs})
+			if r.stdout != "rc="+strconv.Itoa(tc.wantCode)+"\n" {
+				t.Fatalf("%+v", r)
+			}
+			got, _ := os.ReadFile(log)
+			if string(got) != tc.wantDnf {
+				t.Fatalf("dnf calls %q, want %q", got, tc.wantDnf)
+			}
+		})
+	}
+	src := read(t, "scripts/bootstrap.sh")
+	ensure, tag := strings.Index(src, "lens_ensure_git || die"), strings.Index(src, "released-at HEAD")
+	if ensure < 0 || tag < 0 || ensure > tag {
+		t.Fatal("bootstrap.sh must run lens_ensure_git before it reads the release tag")
 	}
 }

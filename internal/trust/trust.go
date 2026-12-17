@@ -36,8 +36,9 @@
 // Any error (a missing component, a permission error, a symlink loop, an
 // unreadable ACL) means untrusted: the check fails closed.
 //
-// Scripts reach the check through `lens internal check-trusted`, so there is
-// one implementation and no dependence on getfacl.
+// Scripts reach the checks through `lens internal check-trusted` and
+// `check-trusted-tree`, so there is one implementation and no dependence on
+// getfacl.
 package trust
 
 import (
@@ -46,6 +47,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -92,8 +94,10 @@ func Check(path string) error { return checker{}.check(path) }
 // CheckTree returns nil when path is root-trusted (Check) and so is
 // everything below it: every entry is root's, nothing but a symlink is
 // writable by group or others, nothing carries an ACL or is a device, FIFO
-// or socket, no directory is on FUSE, and nothing under a .git directory is
-// a symlink. Symlinks in the tree are not followed. Root runs git, scripts
+// or socket, nothing is on FUSE or procfs, every .git is a real directory
+// with no symlink below it, nothing in it points git at another repository
+// (commondir, object alternates, a config [include]), and every other
+// symlink resolves inside the tree. Root runs git, scripts
 // and builds only in a source checkout that passes it: a checkout's own
 // config can name programs (hooks, filters, credential helpers, ...) that no
 // git setting turns off as a class, so only who can write it decides.
@@ -445,6 +449,11 @@ func (w tree) entry(fd int, entry, name string, inGit bool) error {
 		if cerr := w.c.verifyOwnerModeFSACL(fd, &st); cerr != nil {
 			return w.fail(entry, cerr.reason, cerr.err)
 		}
+		if inGit {
+			if cerr := gitPointer(fd, entry, name); cerr != nil {
+				return w.fail(entry, cerr.reason, cerr.err)
+			}
+		}
 		return nil
 	case unix.S_IFDIR:
 		if cerr := w.c.verifyOwnerModeFSACL(fd, &st); cerr != nil {
@@ -482,6 +491,59 @@ func (w tree) symlink(fd int, st *unix.Stat_t, entry string, inGit bool) error {
 	_ = unix.Close(destFD)
 	if resolved != w.top && !strings.HasPrefix(resolved, strings.TrimSuffix(w.top, "/")+"/") {
 		return w.fail(entry, fmt.Sprintf("is a symlink out of the tree (to %q, resolving to %q)", target, resolved), nil)
+	}
+	return nil
+}
+
+// maxGitConfig bounds how much of a repository config gitPointer reads; a
+// clone's own config is a few hundred bytes.
+const maxGitConfig = 1 << 20
+
+// gitIncludeRE finds an [include] or [includeIf ...] section header (git
+// matches section names case-insensitively) in a config line with its
+// comment removed.
+var gitIncludeRE = regexp.MustCompile(`(?i)\[\s*include`)
+
+// gitPointer refuses a file inside .git that points git at another
+// repository, whose config or objects the walk never saw:
+//   - commondir (in .git or a worktree's directory) sets $GIT_COMMON_DIR,
+//     which supplies the config and objects;
+//   - objects/info/alternates and http-alternates add object stores;
+//   - an [include] or [includeIf] section in a config or config.worktree
+//     reads another config file.
+//
+// fd is the file's O_PATH descriptor; a config is read through
+// /proc/self/fd, which reopens that very inode.
+func gitPointer(fd int, entry, name string) *checkError {
+	const elsewhere = "points git at another repository"
+	switch name {
+	case "commondir":
+		return &checkError{"is a commondir, which " + elsewhere, nil}
+	case "alternates", "http-alternates":
+		if filepath.Base(filepath.Dir(entry)) == "info" {
+			return &checkError{"is an object alternates file, which " + elsewhere, nil}
+		}
+	case "config", "config.worktree":
+		f, err := os.Open("/proc/self/fd/" + strconv.Itoa(fd))
+		if err != nil {
+			return &checkError{"cannot be read", err}
+		}
+		defer func() { _ = f.Close() }()
+		data, err := io.ReadAll(io.LimitReader(f, maxGitConfig+1))
+		if err != nil {
+			return &checkError{"cannot be read", err}
+		}
+		if len(data) > maxGitConfig {
+			return &checkError{fmt.Sprintf("is too large for a git config (over %d bytes)", maxGitConfig), nil}
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if i := strings.IndexAny(line, "#;"); i >= 0 {
+				line = line[:i]
+			}
+			if gitIncludeRE.MatchString(line) {
+				return &checkError{"includes another file ([include]), which git would read as config", nil}
+			}
+		}
 	}
 	return nil
 }
