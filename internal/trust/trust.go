@@ -12,8 +12,12 @@
 //
 // and lies on a filesystem whose owners the kernel vouches for: FUSE, the one
 // filesystem an unprivileged user can mount on this host, reports whatever
-// owner its daemon likes, so it is never trusted. A symlink component is
-// followed only when root owns it, and its target is checked the same way.
+// owner its daemon likes, so it is never trusted. Nor is procfs: its magic
+// links (/proc/self/fd/N, and /dev/stdin through it) open a file their
+// readlink text does not name, so no path through /proc is trusted. A
+// symlink component is followed only when root owns it, and its target
+// (its text, which on any other filesystem is what the kernel follows) is
+// checked the same way.
 //
 // Root's deploy steps act only on trusted paths. Because every component is
 // root's and closed to everyone else, nothing the service account can do
@@ -51,6 +55,9 @@ import (
 // fuseSuperMagic is FUSE_SUPER_MAGIC (linux/magic.h), the f_type statfs
 // reports for fuse and fuseblk mounts.
 const fuseSuperMagic = 0x65735546
+
+// procSuperMagic is PROC_SUPER_MAGIC (linux/magic.h), procfs's f_type.
+const procSuperMagic = 0x9fa0
 
 // gitNotDir is why a .git that is a symlink or a "gitdir:" file is refused:
 // either sends git to a repository the check never saw.
@@ -302,14 +309,9 @@ func (c checker) verify(fd int, st *unix.Stat_t, last bool) *checkError {
 	return c.verifyOwnerModeFSACL(fd, st)
 }
 
-// verifyOwnerModeFSACL checks owner, mode, filesystem and ACL of fd.
+// verifyOwnerModeFSACL checks filesystem, owner, mode and ACL of fd. The
+// filesystem comes first: on FUSE or procfs the owner and mode say nothing.
 func (c checker) verifyOwnerModeFSACL(fd int, st *unix.Stat_t) *checkError {
-	if st.Uid != c.rootUID {
-		return &checkError{fmt.Sprintf("is owned by uid %d, not root", st.Uid), nil}
-	}
-	if perm := st.Mode & 0o7777; perm&0o022 != 0 {
-		return &checkError{fmt.Sprintf("is writable by its group or others (mode %04o)", perm), nil}
-	}
 	var sfs unix.Statfs_t
 	fstatfs := unix.Fstatfs
 	if c.fstatfs != nil {
@@ -318,8 +320,21 @@ func (c checker) verifyOwnerModeFSACL(fd int, st *unix.Stat_t) *checkError {
 	if err := fstatfs(fd, &sfs); err != nil {
 		return &checkError{"cannot be checked", err}
 	}
-	if uint32(sfs.Type) == fuseSuperMagic { //nolint:gosec // f_type is a 32-bit magic number
+	switch uint32(sfs.Type) { //nolint:gosec // f_type is a 32-bit magic number
+	case fuseSuperMagic:
 		return &checkError{"is on a FUSE filesystem, whose owners its daemon makes up", nil}
+	case procSuperMagic:
+		// procfs's magic links (/proc/self/fd/N, /proc/<pid>/root, and
+		// /dev/stdin through them) open the descriptor's own file, which
+		// may sit in another mount namespace; readlink only returns text
+		// naming some path, so following that text checks the wrong file.
+		return &checkError{"is on procfs, whose magic links open a file other than the path they name", nil}
+	}
+	if st.Uid != c.rootUID {
+		return &checkError{fmt.Sprintf("is owned by uid %d, not root", st.Uid), nil}
+	}
+	if perm := st.Mode & 0o7777; perm&0o022 != 0 {
+		return &checkError{fmt.Sprintf("is writable by its group or others (mode %04o)", perm), nil}
 	}
 	// getxattr cannot take an O_PATH descriptor; /proc/self/fd/N names the
 	// very inode the descriptor holds, without resolving the path again.

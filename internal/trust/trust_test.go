@@ -577,3 +577,51 @@ func TestRootRealFUSEMountIsUntrusted(t *testing.T) {
 	t.Cleanup(func() { _ = unix.Unmount(mnt, unix.MNT_DETACH) })
 	requireUntrusted(t, c.check("/opt/mnt"), "/opt/mnt", "FUSE")
 }
+
+// fsAt makes c report filesystem magic for the inode at path (and the real
+// answer for everything else), as the kernel does for a mount there.
+func fsAt(t *testing.T, c *checker, path string, magic int64) {
+	t.Helper()
+	var want unix.Stat_t
+	if err := unix.Stat(path, &want); err != nil {
+		t.Fatal(err)
+	}
+	c.fstatfs = func(fd int, buf *unix.Statfs_t) error {
+		if err := unix.Fstatfs(fd, buf); err != nil {
+			return err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return err
+		}
+		if st.Dev == want.Dev && st.Ino == want.Ino {
+			buf.Type = magic
+		}
+		return nil
+	}
+}
+
+// procfs's magic links (/proc/self/fd/N, /proc/<pid>/root, ...) open the
+// descriptor's own file, which readlink's text does not name: the walk
+// would check one file while root opened another. Nothing on procfs is
+// trusted, so no path through /proc is.
+func TestProcfsIsUntrusted(t *testing.T) {
+	c, root := fakeRoot(t)
+	fsAt(t, &c, filepath.Join(root, "opt/lens/releases"), procSuperMagic)
+	requireUntrusted(t, c.check("/opt/lens/releases/r1/bin/lens"), "/opt/lens/releases", "procfs")
+	requireUntrusted(t, c.checkTree("/opt/lens"), "/opt/lens/releases", "procfs")
+}
+
+// The real /proc, reached directly or through /dev/stdin (a devtmpfs
+// symlink to /proc/self/fd/0), is refused at /proc itself, whoever runs
+// the check: /proc is root's and mode 0555, so only its filesystem tells.
+func TestRealProcPathsAreUntrusted(t *testing.T) {
+	f, err := os.Open("/etc/os-release")
+	if err != nil {
+		t.Skip("no /etc/os-release")
+	}
+	defer f.Close()
+	for _, p := range []string{"/proc", "/proc/self/fd/" + fmt.Sprint(f.Fd()), "/dev/stdin", "/dev/fd/0"} {
+		requireUntrusted(t, Check(p), "/proc", "procfs")
+	}
+}
