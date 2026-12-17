@@ -61,13 +61,17 @@ const maxLinks = 40
 // treated the same way. Any of them, whatever it says, makes a path untrusted.
 var aclAttrs = []string{"system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl"}
 
-// checker is the check with its test hook: root is a directory that stands
-// in for / (empty in production), and rootUID the uid that counts as root
-// (0 in production). Tests build a tree under t.TempDir() owned by the test
-// user and point the check at it.
+// checker is the check with its test hooks: root is a directory that
+// stands in for / (empty in production), rootUID the uid that counts as
+// root (0 in production), and fstatfs the filesystem query (unix.Fstatfs
+// when nil). Tests build a tree under t.TempDir() owned by the test user
+// and point the check at it.
 type checker struct {
 	root    string
 	rootUID uint32
+	// fstatfs stands in for unix.Fstatfs when set, so tests can report a
+	// FUSE filesystem without mounting one.
+	fstatfs func(fd int, buf *unix.Statfs_t) error
 }
 
 // Check returns nil when path is root-trusted, and otherwise an error that
@@ -281,7 +285,11 @@ func (c checker) verifyOwnerModeFSACL(fd int, st *unix.Stat_t) *checkError {
 		return &checkError{fmt.Sprintf("is writable by its group or others (mode %04o)", perm), nil}
 	}
 	var sfs unix.Statfs_t
-	if err := unix.Fstatfs(fd, &sfs); err != nil {
+	fstatfs := unix.Fstatfs
+	if c.fstatfs != nil {
+		fstatfs = c.fstatfs
+	}
+	if err := fstatfs(fd, &sfs); err != nil {
 		return &checkError{"cannot be checked", err}
 	}
 	if uint32(sfs.Type) == fuseSuperMagic { //nolint:gosec // f_type is a 32-bit magic number
@@ -330,33 +338,45 @@ func (c checker) checkTree(path string) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil // a trusted regular file has nothing below it
 	}
-	return c.walk(path, fd, resolved, filepath.Base(resolved) == ".git")
+	inGit := false
+	for _, name := range strings.Split(resolved, "/") {
+		inGit = inGit || name == ".git"
+	}
+	return tree{c: c, path: path, top: resolved}.walk(fd, resolved, inGit)
+}
+
+// tree is one CheckTree walk: path as asked, top as resolved.
+type tree struct {
+	c    checker
+	path string
+	top  string
+}
+
+func (w tree) fail(component, reason string, err error) error {
+	return &UntrustedError{Path: w.path, Component: component, Reason: reason, Err: err}
 }
 
 // walk checks every entry below the verified directory dirFD (an O_PATH
-// descriptor for dir). inGit is set below a .git directory.
-func (c checker) walk(path string, dirFD int, dir string, inGit bool) error {
-	fail := func(component, reason string, err error) error {
-		return &UntrustedError{Path: path, Component: component, Reason: reason, Err: err}
-	}
+// descriptor for dir). inGit is set at or below a .git directory.
+func (w tree) walk(dirFD int, dir string, inGit bool) error {
 	// O_PATH cannot list a directory; reopen the same inode for reading.
 	listFD, err := unix.Openat(dirFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fail(dir, "cannot be listed", err)
+		return w.fail(dir, "cannot be listed", err)
 	}
 	list := os.NewFile(uintptr(listFD), dir)
 	names, err := list.Readdirnames(-1)
 	_ = list.Close()
 	if err != nil && !errors.Is(err, io.EOF) {
-		return fail(dir, "cannot be listed", err)
+		return w.fail(dir, "cannot be listed", err)
 	}
 	for _, name := range names {
 		entry := strings.TrimSuffix(dir, "/") + "/" + name
 		fd, err := unix.Openat(dirFD, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
-			return fail(entry, "cannot be checked", err)
+			return w.fail(entry, "cannot be checked", err)
 		}
-		werr := c.walkEntry(path, fd, entry, name, inGit)
+		werr := w.entry(fd, entry, name, inGit)
 		_ = unix.Close(fd)
 		if werr != nil {
 			return werr
@@ -365,36 +385,64 @@ func (c checker) walk(path string, dirFD int, dir string, inGit bool) error {
 	return nil
 }
 
-func (c checker) walkEntry(path string, fd int, entry, name string, inGit bool) error {
-	fail := func(reason string, err error) error {
-		return &UntrustedError{Path: path, Component: entry, Reason: reason, Err: err}
-	}
+func (w tree) entry(fd int, entry, name string, inGit bool) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return fail("cannot be checked", err)
+		return w.fail(entry, "cannot be checked", err)
 	}
-	switch st.Mode & unix.S_IFMT {
+	kind := st.Mode & unix.S_IFMT
+	// git follows a .git symlink, and a .git file ("gitdir: ...") names its
+	// repository elsewhere: either would send root's git to config the walk
+	// never saw.
+	if name == ".git" && kind != unix.S_IFDIR {
+		return w.fail(entry, "is a .git that is not a directory, so git would read a repository outside the tree", nil)
+	}
+	switch kind {
 	case unix.S_IFLNK:
-		if inGit {
-			return fail("is a symlink inside .git", nil)
-		}
-		if st.Uid != c.rootUID {
-			return fail(fmt.Sprintf("is a symlink owned by uid %d, not root", st.Uid), nil)
-		}
-		return nil
+		return w.symlink(fd, &st, entry, inGit)
 	case unix.S_IFREG:
-		if cerr := c.verifyOwnerModeFSACL(fd, &st); cerr != nil {
-			return fail(cerr.reason, cerr.err)
+		if cerr := w.c.verifyOwnerModeFSACL(fd, &st); cerr != nil {
+			return w.fail(entry, cerr.reason, cerr.err)
 		}
 		return nil
 	case unix.S_IFDIR:
-		if cerr := c.verifyOwnerModeFSACL(fd, &st); cerr != nil {
-			return fail(cerr.reason, cerr.err)
+		if cerr := w.c.verifyOwnerModeFSACL(fd, &st); cerr != nil {
+			return w.fail(entry, cerr.reason, cerr.err)
 		}
-		return c.walk(path, fd, entry, inGit || name == ".git")
+		return w.walk(fd, entry, inGit || name == ".git")
 	default:
-		return fail(fmt.Sprintf("is not a directory, regular file or symlink (type %#o)", st.Mode&unix.S_IFMT), nil)
+		return w.fail(entry, fmt.Sprintf("is not a directory, regular file or symlink (type %#o)", kind), nil)
 	}
+}
+
+// symlink accepts a root-owned link outside .git whose target resolves,
+// through trusted components, to a path inside the tree, so whatever it
+// names is checked by this same walk. A link out of the tree could name a
+// file the service can write, which a build or script would then read as
+// root. The target is resolved the way the kernel would (resolve follows
+// links and applies ".." to the directory it is in), not cleaned
+// lexically: "s/../x" leaves the tree when s is a link to "..".
+func (w tree) symlink(fd int, st *unix.Stat_t, entry string, inGit bool) error {
+	if inGit {
+		return w.fail(entry, "is a symlink inside .git", nil)
+	}
+	target, cerr := w.c.readLink(fd, st)
+	if cerr != nil {
+		return w.fail(entry, cerr.reason, cerr.err)
+	}
+	dest := target
+	if !filepath.IsAbs(target) {
+		dest = filepath.Dir(entry) + "/" + target
+	}
+	destFD, resolved, err := w.c.resolve(dest)
+	if err != nil {
+		return w.fail(entry, fmt.Sprintf("is a symlink (to %q) whose target is not root-trusted", target), err)
+	}
+	_ = unix.Close(destFD)
+	if resolved != w.top && !strings.HasPrefix(resolved, strings.TrimSuffix(w.top, "/")+"/") {
+		return w.fail(entry, fmt.Sprintf("is a symlink out of the tree (to %q, resolving to %q)", target, resolved), nil)
+	}
+	return nil
 }
 
 // hostRoot is the directory that stands for / (the test root, when set).

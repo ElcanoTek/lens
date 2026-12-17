@@ -17,22 +17,26 @@ import (
 // and the rollback snapshot sit beside it, never inside it, where the swap's
 // rsync --delete would remove them mid-update.
 func TestUpdateWithATrailingSlashStagesBesideTheHome(t *testing.T) {
-	b := newUpdateBox(t)
-	r := b.run(t, "APP_DIR="+b.app+"/", "SRC_DIR="+b.src+"/")
-	if r.code != 0 {
-		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	for _, suffix := range []string{"/", "/.", "/./", "//."} {
+		t.Run(suffix, func(t *testing.T) {
+			b := newUpdateBox(t)
+			r := b.run(t, "APP_DIR="+b.app+suffix, "SRC_DIR="+b.src+suffix)
+			if r.code != 0 {
+				t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+			}
+			if inside, _ := filepath.Glob(filepath.Join(b.app, ".*.*")); len(inside) != 0 {
+				t.Fatalf("staging or snapshot inside the home: %v", inside)
+			}
+			if snaps, _ := filepath.Glob(b.app + ".rollback.*"); len(snaps) != 1 ||
+				readFile(t, filepath.Join(snaps[0], "web_service.py")) != "python" {
+				t.Fatalf("snapshot beside the home: %v", snaps)
+			}
+			if !strings.Contains(readFile(t, filepath.Join(b.app, "bin/lens")), b.sha) {
+				t.Fatal("release not deployed")
+			}
+			b.assertState(t)
+		})
 	}
-	if inside, _ := filepath.Glob(filepath.Join(b.app, ".*.*")); len(inside) != 0 {
-		t.Fatalf("staging or snapshot inside the home: %v", inside)
-	}
-	if snaps, _ := filepath.Glob(b.app + ".rollback.*"); len(snaps) != 1 ||
-		readFile(t, filepath.Join(snaps[0], "web_service.py")) != "python" {
-		t.Fatalf("snapshot beside the home: %v", snaps)
-	}
-	if !strings.Contains(readFile(t, filepath.Join(b.app, "bin/lens")), b.sha) {
-		t.Fatal("release not deployed")
-	}
-	b.assertState(t)
 }
 
 // The operator CLI names the service account LENS_APP_USER and carries that
@@ -129,11 +133,21 @@ func TestRootScriptsMakeNoSharedTempFiles(t *testing.T) {
 	}
 }
 
+// lens_clean_dir spells a path exactly as filepath.Clean does, so the
+// scripts and the Go operator commands (opscli, doctor) agree on it, and
+// ${APP_DIR}.staging.* lands beside the home however LENS_APP_DIR is
+// written.
 func TestLensCleanDir(t *testing.T) {
-	for in, want := range map[string]string{"/opt/lens": "/opt/lens", "/opt/lens/": "/opt/lens", "/opt/lens///": "/opt/lens", "/": "/", "//": "/"} {
+	inputs := []string{
+		"/opt/lens", "/opt/lens/", "/opt/lens///", "/", "//", "/opt/lens/.", "/opt/lens/./",
+		"/opt/./lens", "/opt//lens", "/opt/lens/..", "/opt/x/../lens", "/..", "/../opt", "/opt/lens/.../",
+		"/opt/lens/..staging", "opt/lens/", "./opt", "../opt/../..", ".", "", "a/b/../../..", "/opt/lens name/",
+	}
+	for _, in := range inputs {
+		want := filepath.Clean(in)
 		r := bash(t, `. "$1"; lens_clean_dir "$2"`, []string{lib(t), in})
 		if r.code != 0 || r.stdout != want {
-			t.Errorf("lens_clean_dir %q = %q (%d), want %q", in, r.stdout, r.code, want)
+			t.Errorf("lens_clean_dir %q = %q (%d), want %q as filepath.Clean", in, r.stdout, r.code, want)
 		}
 	}
 }

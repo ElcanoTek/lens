@@ -67,13 +67,33 @@ lens_git() {
   command git -c "safe.directory=$source" -C "$source" "$@"
 }
 
-# lens_clean_dir PATH — PATH without trailing slashes (/ stays /). Root's own
+# lens_clean_dir PATH — PATH spelled as Go's filepath.Clean spells it, which
+# is what opscli and doctor use: no repeated, trailing or "." components, and
+# ".." applied to the component before it ("/.." stays "/"). Root's own
 # paths (APP_DIR, SRC_DIR) take this one spelling: ${APP_DIR}.staging.* must
-# sit beside APP_DIR, not inside it, and /opt/lens/ must name /opt/lens.
+# sit beside APP_DIR, not inside it, so /opt/lens/ and /opt/lens/. must both
+# name /opt/lens. Lexical only: symlinks are not resolved.
 lens_clean_dir() {
-  local p="$1"
-  while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done
-  printf '%s' "$p"
+  local p="$1" lead="" part
+  local -a parts out=()
+  [[ "$p" == /* ]] && lead=/
+  IFS=/ read -r -a parts <<<"$p"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      "" | .) ;;
+      ..)
+        if ((${#out[@]})) && [[ "${out[-1]}" != .. ]]; then
+          unset 'out[-1]'
+        elif [[ -z "$lead" ]]; then
+          out+=(..)
+        fi
+        ;;
+      *) out+=("$part") ;;
+    esac
+  done
+  local IFS=/
+  p="$lead${out[*]}"
+  printf '%s' "${p:-.}"
 }
 
 # Root's temp files live in LENS_DEPLOY_TMP (/run/lens-deploy), never the

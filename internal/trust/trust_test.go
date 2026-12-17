@@ -6,11 +6,15 @@ package trust
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // fakeRoot builds a tree under a temp dir that stands in for /, owned by the
@@ -329,14 +333,46 @@ func TestTreeCheckRefusesWhatTheServiceCouldChangeBelow(t *testing.T) {
 			_ = os.Chmod(filepath.Join(src, ".git/objects/ab/cdef"), 0o664)
 		}, "/opt/lens-src/.git/objects/ab/cdef", "mode 0664"},
 		{"other-writable directory", func(_ *testing.T, src string) {
-			_ = os.Chmod(filepath.Join(src, "scripts"), 0o757)
-		}, "/opt/lens-src/scripts", "mode 0757"},
+			_ = os.Chmod(filepath.Join(src, ".git/objects"), 0o757)
+		}, "/opt/lens-src/.git/objects", "mode 0757"},
 		{"symlink inside .git", func(t *testing.T, src string) {
 			symlink(t, "/srv/lens-config", filepath.Join(src, ".git/info/exclude"))
 		}, "/opt/lens-src/.git/info/exclude", "symlink inside .git"},
 		{"ACL on a file", func(t *testing.T, src string) {
 			setACL(t, filepath.Join(src, ".git/config"), "system.posix_acl_access")
 		}, "/opt/lens-src/.git/config", "has an ACL"},
+		{".git as a symlink", func(t *testing.T, src string) {
+			_ = os.RemoveAll(filepath.Join(src, ".git"))
+			symlink(t, "/opt/lens/releases", filepath.Join(src, ".git"))
+		}, "/opt/lens-src/.git", "not a directory"},
+		{".git as a gitfile", func(t *testing.T, src string) {
+			_ = os.RemoveAll(filepath.Join(src, ".git"))
+			writeFile(t, filepath.Join(src, ".git"), 0o644)
+		}, "/opt/lens-src/.git", "not a directory"},
+		{"a nested .git file", func(t *testing.T, src string) {
+			writeFile(t, filepath.Join(src, "scripts/.git"), 0o644)
+		}, "/opt/lens-src/scripts/.git", "not a directory"},
+		{"symlink to an absolute path outside the tree", func(t *testing.T, src string) {
+			symlink(t, "/opt/lens/.env", filepath.Join(src, "scripts/Makefile"))
+		}, "/opt/lens-src/scripts/Makefile", "out of the tree"},
+		{"symlink up out of the tree", func(t *testing.T, src string) {
+			symlink(t, "../../lens/.env", filepath.Join(src, "scripts/Makefile"))
+		}, "/opt/lens-src/scripts/Makefile", "out of the tree"},
+		{"symlink whose target is writable by others", func(t *testing.T, src string) {
+			mkdir(t, filepath.Join(filepath.Dir(src), "drop"), 0o777)
+			writeFile(t, filepath.Join(filepath.Dir(src), "drop/x.go"), 0o644)
+			symlink(t, "/opt/drop/x.go", filepath.Join(src, "scripts/x.go"))
+		}, "/opt/lens-src/scripts/x.go", "target is not root-trusted"},
+		{"symlink that leaves the tree through another link's ..", func(t *testing.T, src string) {
+			// up -> ".." is inside the tree (it names /opt/lens-src), and
+			// "up/../lens/.env" cleans lexically to scripts/lens/.env,
+			// inside it too; the kernel resolves it to /opt/lens/.env.
+			symlink(t, "..", filepath.Join(src, "scripts/up"))
+			symlink(t, "up/../lens/.env", filepath.Join(src, "scripts/env"))
+		}, "/opt/lens-src/scripts/env", "out of the tree"},
+		{"dangling symlink", func(t *testing.T, src string) {
+			symlink(t, "missing", filepath.Join(src, "scripts/gone"))
+		}, "/opt/lens-src/scripts/gone", "target is not root-trusted"},
 		{"FIFO", func(t *testing.T, src string) {
 			if err := syscall.Mkfifo(filepath.Join(src, "scripts/fifo"), 0o600); err != nil {
 				t.Fatal(err)
@@ -391,10 +427,116 @@ func TestRootTreeCheckRefusesAServiceOwnedSymlink(t *testing.T) {
 	requireUntrusted(t, c.checkTree("/opt/lens-src"), "/opt/lens-src/update", "symlink owned by uid 65534")
 }
 
+// A link that stays inside the tree, through other links too, is fine.
+func TestTreeCheckAcceptsLinksThatStayInside(t *testing.T) {
+	c, src := fakeCheckout(t)
+	symlink(t, "..", filepath.Join(src, "scripts/up"))
+	symlink(t, "up/update", filepath.Join(src, "scripts/again"))
+	symlink(t, "/opt/lens-src/scripts/update.sh", filepath.Join(src, "abs"))
+	if err := c.checkTree("/opt/lens-src"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Checking a directory inside .git applies the .git rules to it.
+func TestTreeCheckBelowGitRefusesSymlinks(t *testing.T) {
+	c, src := fakeCheckout(t)
+	symlink(t, "../config", filepath.Join(src, ".git/info/exclude"))
+	requireUntrusted(t, c.checkTree("/opt/lens-src/.git/info"), "/opt/lens-src/.git/info/exclude", "symlink inside .git")
+}
+
 // A regular file passes the tree check when it passes the path check.
 func TestTreeCheckOfAFile(t *testing.T) {
 	c, _ := fakeCheckout(t)
 	if err := c.checkTree("/opt/lens-src/scripts/update.sh"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// fuseAt makes c report a FUSE filesystem for the inode at path (and for
+// nothing else), as the kernel does for a mount there.
+func fuseAt(t *testing.T, c *checker, path string) {
+	t.Helper()
+	var want unix.Stat_t
+	if err := unix.Stat(path, &want); err != nil {
+		t.Fatal(err)
+	}
+	c.fstatfs = func(fd int, buf *unix.Statfs_t) error {
+		if err := unix.Fstatfs(fd, buf); err != nil {
+			return err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return err
+		}
+		if st.Dev == want.Dev && st.Ino == want.Ino {
+			buf.Type = fuseSuperMagic
+		}
+		return nil
+	}
+}
+
+// FUSE reports whatever owner and mode its daemon likes, so a root 0755
+// directory on it is still untrusted, and so is everything through it.
+// TestRootRealFUSEMountIsUntrusted mounts a real one where it can.
+func TestFUSEIsUntrusted(t *testing.T) {
+	c, root := fakeRoot(t)
+	fuseAt(t, &c, filepath.Join(root, "opt/lens/releases"))
+	requireUntrusted(t, c.check("/opt/lens/releases"), "/opt/lens/releases", "FUSE")
+	requireUntrusted(t, c.check("/opt/lens/releases/r1/bin/lens"), "/opt/lens/releases", "FUSE")
+	requireUntrusted(t, c.checkTree("/opt/lens"), "/opt/lens/releases", "FUSE")
+	if err := c.check("/opt/lens/.env"); err != nil {
+		t.Fatalf("a path beside the mount: %v", err)
+	}
+}
+
+// The FUSE answer comes from the descriptor the walk holds, not a second
+// lookup of the path: the query sees the same inode the owner check saw.
+func TestFUSEIsAskedOfTheCheckedDescriptor(t *testing.T) {
+	c, root := fakeRoot(t)
+	var asked []uint64
+	c.fstatfs = func(fd int, buf *unix.Statfs_t) error {
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return err
+		}
+		asked = append(asked, st.Ino)
+		return unix.Fstatfs(fd, buf)
+	}
+	if err := c.check("/opt/lens/.env"); err != nil {
+		t.Fatal(err)
+	}
+	components := []string{"", "opt", "opt/lens", "opt/lens/.env"}
+	want := make([]uint64, 0, len(components))
+	for _, p := range components {
+		var st unix.Stat_t
+		if err := unix.Stat(filepath.Join(root, p), &st); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, st.Ino)
+	}
+	if fmt.Sprint(asked) != fmt.Sprint(want) {
+		t.Fatalf("filesystem asked of inodes %v, want %v", asked, want)
+	}
+}
+
+// A real FUSE mount, where the host lets this test make one (root and
+// fuse-overlayfs; CI's root step installs it).
+func TestRootRealFUSEMountIsUntrusted(t *testing.T) {
+	requireRoot(t)
+	bin, err := exec.LookPath("fuse-overlayfs")
+	if err != nil {
+		t.Skip("fuse-overlayfs is not installed")
+	}
+	c, root := rootFakeRoot(t)
+	for _, d := range []string{"lower", "upper", "work", "mnt"} {
+		mkdir(t, filepath.Join(root, "opt", d), 0o755)
+	}
+	mnt := filepath.Join(root, "opt/mnt")
+	o := "lowerdir=" + filepath.Join(root, "opt/lower") + ",upperdir=" + filepath.Join(root, "opt/upper") + ",workdir=" + filepath.Join(root, "opt/work")
+	if out, err := exec.Command(bin, "-o", o, mnt).CombinedOutput(); err != nil {
+		t.Skipf("cannot mount FUSE here: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(mnt, unix.MNT_DETACH) })
+	requireUntrusted(t, c.check("/opt/mnt"), "/opt/mnt", "FUSE")
 }

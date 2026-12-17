@@ -87,8 +87,11 @@ jobs:
       # The T check's cases that need files another uid owns (a non-root
       # symlink or directory, a root:<group> 0775 parent) can only be built
       # as root. Same pattern: a test binary built as the runner user.
+      # fuse-overlayfs lets TestRootRealFUSEMountIsUntrusted mount a real
+      # FUSE filesystem (it skips where the runner cannot).
       - name: Root-trusted path check (as root)
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fuse-overlayfs
           go test -c -o "$RUNNER_TEMP/trust.test" ./internal/trust
           cd internal/trust
           sudo "$RUNNER_TEMP/trust.test" -test.count=1 -test.v
