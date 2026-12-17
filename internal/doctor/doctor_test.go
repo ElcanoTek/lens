@@ -666,9 +666,9 @@ func TestCaddyRemedyRestartsAfterHelperExit3(t *testing.T) {
 	}
 }
 
-// Doctor runs git as root in the source checkout: never with the checkout's
-// hooks or fsmonitor, and from the cleaned LENS_SRC_DIR.
-func TestReleaseCheckRunsGitWithoutTheCheckoutsPrograms(t *testing.T) {
+// Doctor runs git as root in the source checkout with the checkout's hooks
+// and fsmonitor off, and from the cleaned LENS_SRC_DIR.
+func TestReleaseCheckRunsGitWithHooksAndFsmonitorOff(t *testing.T) {
 	f := &fakeHost{}
 	dir := t.TempDir()
 	run(context.Background(), nil, &bytes.Buffer{}, &bytes.Buffer{},

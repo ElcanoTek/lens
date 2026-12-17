@@ -70,7 +70,10 @@ func TestInternalCheckTrustedExitStatus(t *testing.T) {
 		{[]string{"internal", "check-trusted", untrusted}, 1},
 		{[]string{"internal", "check-trusted", "/", untrusted}, 1},
 		{[]string{"internal", "check-trusted", "relative/path"}, 1},
+		{[]string{"internal", "check-trusted", "--tree", "/proc/self"}, 1},
+		{[]string{"internal", "check-trusted", "--tree", untrusted}, 1},
 		{[]string{"internal", "check-trusted"}, 2},
+		{[]string{"internal", "check-trusted", "--tree"}, 2},
 		{[]string{"internal"}, 2},
 		{[]string{"internal", "nope"}, 2},
 	} {

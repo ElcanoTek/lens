@@ -118,24 +118,30 @@ func loadInstanceEnv() {
 // not operator commands, so they are not in the help text. They never
 // elevate.
 //
-//	lens internal check-trusted PATH...
+//	lens internal check-trusted [--tree] PATH...
 //	    exit 0 when every PATH is root-trusted (internal/trust), 1 with the
 //	    reason on stderr when one is not (or cannot be checked), 2 on misuse.
+//	    --tree also checks everything below each PATH (trust.CheckTree), the
+//	    check a source checkout must pass before root runs git in it.
 func internalMain(args []string) int {
+	const usage = "usage: lens internal check-trusted [--tree] PATH..."
 	if len(args) == 0 || args[0] != "check-trusted" {
 		if len(args) > 0 {
 			fmt.Fprintf(os.Stderr, "unknown internal command: %q\n", args[0])
 		}
-		fmt.Fprintln(os.Stderr, "usage: lens internal check-trusted PATH...")
+		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
-	paths := args[1:]
+	check, paths := trust.Check, args[1:]
+	if len(paths) > 0 && paths[0] == "--tree" {
+		check, paths = trust.CheckTree, paths[1:]
+	}
 	if len(paths) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: lens internal check-trusted PATH...")
+		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
 	for _, p := range paths {
-		if err := trust.Check(p); err != nil {
+		if err := check(p); err != nil {
 			fmt.Fprintf(os.Stderr, "lens: %v\n", err)
 			return 1
 		}

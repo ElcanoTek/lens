@@ -295,3 +295,106 @@ func TestRootServiceGroupWritableParentIsUntrusted(t *testing.T) {
 	}
 	requireUntrusted(t, c.check("/opt/lens/.env"), "/opt/lens", "mode 0775")
 }
+
+// fakeCheckout adds a source checkout to fakeRoot's tree: /opt/lens-src
+// (0700) with tracked files, a tracked symlink, and a .git holding config,
+// info/attributes and an object.
+func fakeCheckout(t *testing.T) (checker, string) {
+	t.Helper()
+	c, root := fakeRoot(t)
+	src := filepath.Join(root, "opt/lens-src")
+	mkdir(t, src, 0o700)
+	for _, d := range []string{"scripts", ".git", ".git/info", ".git/objects", ".git/objects/ab"} {
+		mkdir(t, filepath.Join(src, d), 0o755)
+	}
+	writeFile(t, filepath.Join(src, "scripts/update.sh"), 0o755)
+	writeFile(t, filepath.Join(src, ".git/config"), 0o644)
+	writeFile(t, filepath.Join(src, ".git/info/attributes"), 0o644)
+	writeFile(t, filepath.Join(src, ".git/objects/ab/cdef"), 0o444)
+	symlink(t, "scripts/update.sh", filepath.Join(src, "update"))
+	if err := c.checkTree("/opt/lens-src"); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	return c, src
+}
+
+func TestTreeCheckRefusesWhatTheServiceCouldChangeBelow(t *testing.T) {
+	cases := []struct {
+		name      string
+		plant     func(t *testing.T, src string)
+		component string
+		reason    string
+	}{
+		{"group-writable file deep inside", func(_ *testing.T, src string) {
+			_ = os.Chmod(filepath.Join(src, ".git/objects/ab/cdef"), 0o664)
+		}, "/opt/lens-src/.git/objects/ab/cdef", "mode 0664"},
+		{"other-writable directory", func(_ *testing.T, src string) {
+			_ = os.Chmod(filepath.Join(src, "scripts"), 0o757)
+		}, "/opt/lens-src/scripts", "mode 0757"},
+		{"symlink inside .git", func(t *testing.T, src string) {
+			symlink(t, "/srv/lens-config", filepath.Join(src, ".git/info/exclude"))
+		}, "/opt/lens-src/.git/info/exclude", "symlink inside .git"},
+		{"ACL on a file", func(t *testing.T, src string) {
+			setACL(t, filepath.Join(src, ".git/config"), "system.posix_acl_access")
+		}, "/opt/lens-src/.git/config", "has an ACL"},
+		{"FIFO", func(t *testing.T, src string) {
+			if err := syscall.Mkfifo(filepath.Join(src, "scripts/fifo"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "/opt/lens-src/scripts/fifo", "not a directory, regular file or symlink"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, src := fakeCheckout(t)
+			tc.plant(t, src)
+			requireUntrusted(t, c.checkTree("/opt/lens-src"), tc.component, tc.reason)
+			if err := c.check("/opt/lens-src"); err != nil {
+				t.Fatalf("the path alone should still pass: %v", err)
+			}
+		})
+	}
+}
+
+// The tree check starts with the path check: a trusted tree under an
+// untrusted parent is untrusted.
+func TestTreeCheckChecksThePathFirst(t *testing.T) {
+	c, src := fakeCheckout(t)
+	if err := os.Chmod(filepath.Dir(src), 0o775); err != nil {
+		t.Fatal(err)
+	}
+	requireUntrusted(t, c.checkTree("/opt/lens-src"), "/opt", "mode 0775")
+}
+
+// A checkout whose files the service owns is refused whatever its config
+// says: that is what keeps root's git from running a filter, credential
+// helper or any other program a planted .git/config names.
+func TestRootTreeCheckRefusesAServiceOwnedGitConfig(t *testing.T) {
+	requireRoot(t)
+	c, src := fakeCheckout(t)
+	c.rootUID = 0
+	if err := c.checkTree("/opt/lens-src"); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	if err := os.Chown(filepath.Join(src, ".git/config"), 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	requireUntrusted(t, c.checkTree("/opt/lens-src"), "/opt/lens-src/.git/config", "owned by uid 65534")
+}
+
+func TestRootTreeCheckRefusesAServiceOwnedSymlink(t *testing.T) {
+	requireRoot(t)
+	c, src := fakeCheckout(t)
+	c.rootUID = 0
+	if err := os.Lchown(filepath.Join(src, "update"), 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	requireUntrusted(t, c.checkTree("/opt/lens-src"), "/opt/lens-src/update", "symlink owned by uid 65534")
+}
+
+// A regular file passes the tree check when it passes the path check.
+func TestTreeCheckOfAFile(t *testing.T) {
+	c, _ := fakeCheckout(t)
+	if err := c.checkTree("/opt/lens-src/scripts/update.sh"); err != nil {
+		t.Fatal(err)
+	}
+}

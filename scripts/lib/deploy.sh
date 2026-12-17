@@ -36,6 +36,12 @@ LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
 #     local path; it never crosses sudo.
 # Diff and log calls also pass --no-ext-diff --no-textconv, which only those
 # subcommands accept.
+# These settings are defence in depth, not the boundary: a checkout's config
+# can still name programs no setting turns off as a class (filter drivers,
+# credential helpers, alternateRefsCommand, a gpg.program for signed logs).
+# Nobody but root may therefore write a checkout root runs git in: on the new
+# layout the root-only clone must pass `lens internal check-trusted --tree`
+# first. A box on the old layout keeps main's behaviour until it migrates.
 lens_git_harden() {
   local -a kv=(
     core.hooksPath /dev/null core.fsmonitor false

@@ -375,9 +375,11 @@ func (d *diagnosis) service() {
 
 func (d *diagnosis) release() {
 	src := d.opts.Src
-	// Root runs git in the checkout: never its hooks or fsmonitor, the
-	// programs a checkout's own config names (scripts/lib/deploy.sh sets the
-	// same for the deploy scripts).
+	// Root runs git in the checkout with its hooks and fsmonitor off
+	// (scripts/lib/deploy.sh sets the same for the deploy scripts). That
+	// does not stop every program a checkout's config can name (a filter
+	// driver still runs on `git status`), so on a checkout the service can
+	// write this is no boundary; the fix is a doctor that runs no git.
 	git := []string{"-c", "safe.directory=" + src, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", src}
 	code, head := d.run("git", append(git, "rev-parse", "HEAD")...)
 	deployed := d.deployedRevision()

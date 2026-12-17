@@ -174,7 +174,7 @@ The web service (`lens serve`) runs each job as a `lens run` subprocess of its o
 | `internal/submit` | `lens submit`: root half writes the spool entry, service-user half validates and waits for the job id |
 | `internal/opscli` | Operator commands (`start`, `stop`, `restart`, `status`, `logs`, `update`, `rebuild`, `host`, `env`, `tls`), sudo/runuser re-exec, `lens --help` text |
 | `internal/doctor` | `lens doctor`: read-only, bounded deployment diagnostics |
-| `internal/trust` | The root-trusted path check ("T"): every component from `/` owned by root, not group- or other-writable, without an ACL, and not on FUSE; root symlinks followed and their targets checked; any error means untrusted. Scripts call it as `lens internal check-trusted PATH...` |
+| `internal/trust` | The root-trusted path check ("T"): every component from `/` owned by root, not group- or other-writable, without an ACL, and not on FUSE; root symlinks followed and their targets checked; any error means untrusted. Each component is opened once (`O_PATH|O_NOFOLLOW` from its verified parent) and every question is asked of that descriptor, so nothing is resolved twice. `CheckTree` also checks everything below (root's, closed, no ACL, no device or FIFO, no symlink in `.git`): the check a checkout must pass before root runs git in it, since git settings cannot turn off every program a checkout's config names. Scripts call it as `lens internal check-trusted [--tree] PATH...` |
 | `internal/version` | Build identity stamped by the Makefile; `lens --version` |
 | `internal/deploytest` | Hermetic tests for the bash deploy scripts (stub tools on `PATH`); no non-test code |
 | `content_taxonomy.tsv` | IAB content taxonomy, the classifier's permitted vocabulary; embedded in the binary |
@@ -366,7 +366,8 @@ Deliberately still dependencies (`go.mod`):
 |---|---|
 | `golang.org/x/net` | `publicsuffix` for the direct scraper's cookie jar — the stdlib jar without a public-suffix list would scope cookies wrongly across registrable domains. Maintained by the Go team. |
 | `golang.org/x/text` | `encoding/htmlindex` decodes non-UTF-8 pages (Shift_JIS, GBK, KOI8-R, …) by their WHATWG label before classification. Maintained by the Go team. |
-| `modernc.org/sqlite` | SQLite for `access.db` and `api_tokens.db`, in pure Go: the binary stays `CGO_ENABLED=0` and static, so a distro libc upgrade can't break it, and the schemas stay identical to the Python release's. Its indirect modules (`modernc.org/libc`, `mathutil`, `memory`, `x/sys`, …) come with it. |
+| `golang.org/x/sys` | `unix` for `internal/trust`'s descriptor walk (`O_PATH`, `Openat`, `Readlinkat`, `Fstatfs`), which the stdlib `syscall` package lacks in part. Already in the build through `modernc.org/sqlite`; maintained by the Go team. |
+| `modernc.org/sqlite` | SQLite for `access.db` and `api_tokens.db`, in pure Go: the binary stays `CGO_ENABLED=0` and static, so a distro libc upgrade can't break it, and the schemas stay identical to the Python release's. Its indirect modules (`modernc.org/libc`, `mathutil`, `memory`, …) come with it. |
 
 What a PyPI dependency did in the Python release and now lives in the tree:
 
