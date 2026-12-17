@@ -52,6 +52,10 @@ import (
 // reports for fuse and fuseblk mounts.
 const fuseSuperMagic = 0x65735546
 
+// gitNotDir is why a .git that is a symlink or a "gitdir:" file is refused:
+// either sends git to a repository the check never saw.
+const gitNotDir = "is a .git that is not a directory, so git would read a repository outside the tree"
+
 // maxLinks bounds symlink resolution, as the kernel's MAXSYMLINKS does.
 const maxLinks = 40
 
@@ -149,14 +153,26 @@ func (s *dirStack) close() {
 	s.fds, s.names = nil, nil
 }
 
+// inGit reports whether the walk is at or below a .git directory.
+func (s *dirStack) inGit() bool {
+	for _, name := range s.names {
+		if name == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *dirStack) path(name string) string {
 	return "/" + strings.Join(append(append([]string(nil), s.names[1:]...), name), "/")
 }
 
 // resolve walks path from / and verifies every component, returning a
 // descriptor (O_PATH) for the final one, which the caller closes, and its
-// path as resolved.
-func (c checker) resolve(path string) (int, string, error) {
+// path as resolved. With gitRules (the tree check), the path itself must
+// also keep the .git rules: no component named .git that is not a real
+// directory, and no symlink at or below one.
+func (c checker) resolve(path string, gitRules bool) (int, string, error) {
 	fail := func(component, reason string, err error) (int, string, error) {
 		return -1, "", &UntrustedError{Path: path, Component: component, Reason: reason, Err: err}
 	}
@@ -200,7 +216,17 @@ func (c checker) resolve(path string) (int, string, error) {
 			stack.close()
 			return fail(component, "cannot be checked", err)
 		}
+		if gitRules && name == ".git" && st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			_ = unix.Close(fd)
+			stack.close()
+			return fail(component, gitNotDir, nil)
+		}
 		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			if gitRules && stack.inGit() {
+				_ = unix.Close(fd)
+				stack.close()
+				return fail(component, "is a symlink inside .git", nil)
+			}
 			target, cerr := c.readLink(fd, &st)
 			_ = unix.Close(fd)
 			if cerr != nil {
@@ -235,7 +261,7 @@ func (c checker) resolve(path string) (int, string, error) {
 }
 
 func (c checker) check(path string) error {
-	fd, _, err := c.resolve(path)
+	fd, _, err := c.resolve(path, false)
 	if err != nil {
 		return err
 	}
@@ -326,7 +352,7 @@ func hasXattr(path, attr string) (bool, error) {
 }
 
 func (c checker) checkTree(path string) error {
-	fd, resolved, err := c.resolve(path)
+	fd, resolved, err := c.resolve(path, true)
 	if err != nil {
 		return err
 	}
@@ -395,7 +421,7 @@ func (w tree) entry(fd int, entry, name string, inGit bool) error {
 	// repository elsewhere: either would send root's git to config the walk
 	// never saw.
 	if name == ".git" && kind != unix.S_IFDIR {
-		return w.fail(entry, "is a .git that is not a directory, so git would read a repository outside the tree", nil)
+		return w.fail(entry, gitNotDir, nil)
 	}
 	switch kind {
 	case unix.S_IFLNK:
@@ -434,7 +460,7 @@ func (w tree) symlink(fd int, st *unix.Stat_t, entry string, inGit bool) error {
 	if !filepath.IsAbs(target) {
 		dest = filepath.Dir(entry) + "/" + target
 	}
-	destFD, resolved, err := w.c.resolve(dest)
+	destFD, resolved, err := w.c.resolve(dest, true)
 	if err != nil {
 		return w.fail(entry, fmt.Sprintf("is a symlink (to %q) whose target is not root-trusted", target), err)
 	}

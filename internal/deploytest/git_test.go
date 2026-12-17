@@ -100,8 +100,8 @@ func (c plantedCheckout) ran(t *testing.T) []string {
 // gitSteps is every git call update.sh and bootstrap.sh make in the source
 // checkout, in the form they make it. $1 is the checkout; $2 and $3 the old
 // and new commits; $4 a release tag. GIT is the lens_git to use, DIFF the
-// flags update.sh's diff and log calls carry, and VERSION how version.sh is
-// asked.
+// flags update.sh's diff and log calls carry, MERGE its merge's, and
+// VERSION how version.sh is asked.
 const gitSteps = `
 R="$1" A="$2" B="$3" T="$4"
 git() { $GIT "$R" "$@"; }
@@ -112,6 +112,10 @@ git fetch --quiet --tags --force local 2>/dev/null || true
 git diff $DIFF --quiet "$A" "$B" -- scripts/update.sh || true
 git --no-pager log $DIFF --oneline --no-decorate "$A..$B" >/dev/null || true
 git rev-list --count "$A..$B" >/dev/null || true
+git merge-base --is-ancestor "$A" "$B" || true
+git show-ref --quiet --verify refs/heads/main || true
+git checkout --quiet -B lens-update "$A" || true
+git merge $MERGE --ff-only "$B" >/dev/null || true
 git checkout --quiet --detach "refs/tags/$T" || true
 $VERSION describe >/dev/null 2>&1 || true
 $VERSION released-at HEAD >/dev/null 2>&1 || true
@@ -131,7 +135,7 @@ func TestDeployGitRunsNoProgramTheCheckoutNames(t *testing.T) {
 	// main's deploy: lens_git without the hardening, the diff without
 	// --no-textconv, version.sh found from the working directory. Every
 	// planted program runs, which shows each one is live.
-	mainGit := `mainGit() { command git -c "safe.directory=$1" -C "$1" "${@:2}"; }; GIT=mainGit DIFF= VERSION="eval cd $1 && bash $1/scripts/version.sh"` + gitSteps
+	mainGit := `mainGit() { command git -c "safe.directory=$1" -C "$1" "${@:2}"; }; GIT=mainGit DIFF= MERGE= VERSION="eval cd $1 && bash $1/scripts/version.sh"` + gitSteps
 	if r := bash(t, mainGit, args, isolated); r.code != 0 {
 		t.Fatalf("unhardened run: %+v", r)
 	}
@@ -146,7 +150,7 @@ func TestDeployGitRunsNoProgramTheCheckoutNames(t *testing.T) {
 	}
 	_ = c.ran(t)
 
-	hardened := `. "$5"; cd /; GIT=lens_git DIFF="--no-ext-diff --no-textconv" VERSION="bash $1/scripts/version.sh --repo $1"` + gitSteps
+	hardened := `. "$5"; cd /; GIT=lens_git DIFF="--no-ext-diff --no-textconv" MERGE=--no-stat VERSION="bash $1/scripts/version.sh --repo $1"` + gitSteps
 	if r := bash(t, hardened, append(args, lib(t)), isolated); r.code != 0 {
 		t.Fatalf("hardened run: %+v", r)
 	}
@@ -172,6 +176,14 @@ func TestUpdateDiffAndLogCallsRunNoDriver(t *testing.T) {
 				if strings.Contains(code, sub) && !strings.Contains(code, "--no-ext-diff --no-textconv") {
 					t.Errorf("%s:%d runs %q without --no-ext-diff --no-textconv: %s", script, i+1, sub, code)
 				}
+			}
+			// A merge prints a diffstat unless told not to; pull would
+			// merge too, so root never pulls.
+			if strings.Contains(code, "git merge ") && !strings.Contains(code, "git merge --no-stat ") {
+				t.Errorf("%s:%d merges without --no-stat: %s", script, i+1, code)
+			}
+			if strings.Contains(code, "git pull") {
+				t.Errorf("%s:%d pulls: %s", script, i+1, code)
 			}
 		}
 	}

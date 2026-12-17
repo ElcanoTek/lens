@@ -232,7 +232,7 @@ else
   # exists, fast-forward it; otherwise create it from the fetched ref.
   if git show-ref --quiet --verify "refs/heads/$target_branch"; then
     git checkout --quiet "$target_branch"
-    git merge --ff-only "$target_ref" || die "$target_branch has diverged from $target_ref — resolve manually"
+    git merge --no-stat --ff-only "$target_ref" || die "$target_branch has diverged from $target_ref — resolve manually"
   else
     git checkout --quiet -b "$target_branch" "$target_ref"
   fi

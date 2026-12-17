@@ -445,6 +445,43 @@ func TestTreeCheckBelowGitRefusesSymlinks(t *testing.T) {
 	requireUntrusted(t, c.checkTree("/opt/lens-src/.git/info"), "/opt/lens-src/.git/info/exclude", "symlink inside .git")
 }
 
+// The .git rules hold on the path the tree check starts from, not only
+// below it: a .git gitfile, a .git symlink, or a symlink inside .git on the
+// way down is refused, even when what it leads to would pass.
+func TestTreeCheckAppliesGitRulesToItsOwnPath(t *testing.T) {
+	cases := []struct {
+		name, start string
+		plant       func(t *testing.T, root, src string)
+		component   string
+		reason      string
+	}{
+		{".git as a gitfile, checked itself", "/opt/lens-src/.git", func(t *testing.T, _, src string) {
+			_ = os.RemoveAll(filepath.Join(src, ".git"))
+			writeFile(t, filepath.Join(src, ".git"), 0o644)
+		}, "/opt/lens-src/.git", "not a directory"},
+		{".git as a symlink to a trusted directory, checked below", "/opt/lens-src/.git/info", func(t *testing.T, root, src string) {
+			if err := os.Rename(filepath.Join(src, ".git"), filepath.Join(root, "opt/other")); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, "../other", filepath.Join(src, ".git"))
+		}, "/opt/lens-src/.git", "not a directory"},
+		{".git/info as a symlink, checked through it", "/opt/lens-src/.git/info", func(t *testing.T, root, src string) {
+			if err := os.Rename(filepath.Join(src, ".git/info"), filepath.Join(root, "opt/other")); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, "/opt/other", filepath.Join(src, ".git/info"))
+		}, "/opt/lens-src/.git/info", "symlink inside .git"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, src := fakeCheckout(t)
+			root := c.root
+			tc.plant(t, root, src)
+			requireUntrusted(t, c.checkTree(tc.start), tc.component, tc.reason)
+		})
+	}
+}
+
 // A regular file passes the tree check when it passes the path check.
 func TestTreeCheckOfAFile(t *testing.T) {
 	c, _ := fakeCheckout(t)

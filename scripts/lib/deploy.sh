@@ -28,6 +28,8 @@ LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
 #   - core.hooksPath=/dev/null, core.fsmonitor=false: never run the
 #     checkout's hooks or its file-system monitor;
 #   - gc.auto=0, maintenance.auto=false: no background gc or maintenance;
+#   - merge.stat=false: no diffstat after a merge (a diff root does not
+#     need, and one more place a checkout's diff drivers could be asked);
 #   - https only: protocol.allow=never with protocol.https.allow=always, and
 #     GIT_ALLOW_PROTOCOL=https, which also overrides a protocol.<name>.allow
 #     in the checkout's config (protocol.allow alone loses to a
@@ -35,7 +37,7 @@ LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
 #     LENS_GIT_TEST_FILE_PROTOCOL=1 adds file, for tests whose origin is a
 #     local path; it never crosses sudo.
 # Diff and log calls also pass --no-ext-diff --no-textconv, which only those
-# subcommands accept.
+# subcommands accept, and the merge passes --no-stat.
 # These settings are defence in depth, not the boundary: a checkout's config
 # can still name programs no setting turns off as a class (filter drivers,
 # credential helpers, alternateRefsCommand, a gpg.program for signed logs).
@@ -45,7 +47,7 @@ LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
 lens_git_harden() {
   local -a kv=(
     core.hooksPath /dev/null core.fsmonitor false
-    gc.auto 0 maintenance.auto false
+    gc.auto 0 maintenance.auto false merge.stat false
     protocol.allow never protocol.https.allow always
   )
   local allow=https i
