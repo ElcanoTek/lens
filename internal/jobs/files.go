@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/ElcanoTek/lens/internal/progress"
 )
 
 // Upload limits shared by the dashboard, the API and `lens submit`.
@@ -114,6 +116,19 @@ func SafeFilenameOrEmpty(name string) string {
 // IsProtectedOutput reports whether a file op targets the job-state file.
 func IsProtectedOutput(destination, filename string) bool {
 	return destination == "outputs" && filename == JobsStateFilename
+}
+
+// IsPrivateOutput reports whether a managed file is never downloaded: the
+// job-state file, and each run's progress file, which records the run's
+// OpenRouter spend, along with the temp file each is saved through
+// (progress.TempSuffix), which holds the same content mid-save or after a
+// crash. Progress files are still deleted with their run.
+func IsPrivateOutput(destination, filename string) bool {
+	if destination != "outputs" {
+		return false
+	}
+	name := strings.TrimSuffix(filename, progress.TempSuffix)
+	return name == JobsStateFilename || strings.HasSuffix(name, "_progress.json")
 }
 
 // ValidateInputFilename sanitizes name and requires .csv or .xlsx.

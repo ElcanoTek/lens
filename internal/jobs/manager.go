@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ElcanoTek/lens/internal/logx"
+	"github.com/ElcanoTek/lens/internal/progress"
 )
 
 var logger = logx.New("lens.web")
@@ -181,6 +182,11 @@ type Manager struct {
 	// subprocess reads (and users download); nil means indented JSON. The
 	// web server sets it to the Python release's json.dumps(indent=2) form.
 	FormatCategories func(json.RawMessage) ([]byte, error)
+	// Admit, when set, is asked about each job just before it starts; an
+	// error fails the job with that reason and nothing runs. The server
+	// sets it so a job queued before config.json changed is held to the
+	// rules in force when it runs.
+	Admit func(Job) error
 	// Now is the clock (tests).
 	Now func() time.Time
 
@@ -251,7 +257,7 @@ func (m *Manager) save() error {
 		logger.Error("could not create outputs dir: " + err.Error())
 		return err
 	}
-	tmp := m.Dirs.StatePath() + ".tmp"
+	tmp := m.Dirs.StatePath() + progress.TempSuffix
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil { //nolint:gosec // operators read _jobs.json to drain before updates
 		logger.Error("could not save job state: " + err.Error())
 		_ = os.Remove(tmp)
@@ -830,9 +836,10 @@ func (m *Manager) Command(job *Job) []string {
 	if !job.ResearchFallback {
 		args = append(args, "--research-fallback", "off")
 	}
-	if job.DeepRetry {
-		args = append(args, "--deep-retry", "on")
-	} else {
+	// A job can only turn a pass off; otherwise the run follows the
+	// config.json it starts with, so a switch turned off after the job was
+	// queued still holds.
+	if !job.DeepRetry {
 		args = append(args, "--deep-retry", "off")
 	}
 	if job.ResearchModel != "" {
@@ -855,6 +862,16 @@ func (m *Manager) runJob(id string) {
 	if job == nil || job.Status != StatusQueued {
 		m.mu.Unlock()
 		return
+	}
+	if m.Admit != nil {
+		if err := m.Admit(*job); err != nil {
+			job.Status = StatusFailed
+			job.FinishedAt = m.now()
+			job.Error = err.Error()
+			_ = m.save() // best effort; logged
+			m.mu.Unlock()
+			return
+		}
 	}
 	startedBefore := job.StartedAt
 	pausedAtBefore := job.PausedAt

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="elcano-translations" content="{{catalog}}">
+  <meta name="csrf-token" content="{{ .CSRFToken }}">
   <script nonce="{{.Nonce}}" src="{{static_url "language.js"}}"></script>
   <title>{{tr "Lens — Elcano"}}</title>
   <script nonce="{{ .Nonce }}">
@@ -55,7 +56,7 @@
             </span>
           </button>
           <form method="post" action="/logout?lang={{language}}" class="header-action-form js-confirm-sign-out">
-            {{ if .CSRFToken }}<input type="hidden" name="csrf_token" value="{{ .CSRFToken }}">{{ end }}
+            {{ template "csrf-field" $.CSRFToken }}
             <button class="icon-action" type="submit" aria-label="{{tr "Sign out"}}" title="{{tr "Sign out"}}">
               <svg aria-hidden="true"><use href="{{ static_url "design-system/icons/core-icons.svg" }}#logout"></use></svg>
             </button>
@@ -83,6 +84,7 @@
         <h2>{{tr "Your files"}}</h2>
 
         <form method="post" action="/files/upload" enctype="multipart/form-data" id="input-upload-form">
+          {{ template "csrf-field" $.CSRFToken }}
           <input type="hidden" name="destination" value="inputs">
           <div class="file-upload-dropzone" id="fileDropzone" tabindex="0" role="button" aria-labelledby="dropzone-label dropzone-status">
             <div class="dropzone-content">
@@ -180,6 +182,7 @@
             <span class="ls-types" id="ready-file-types"></span>
           </div>
           <form method="post" action="/jobs" id="queue-job-form" class="run-form">
+            {{ template "csrf-field" $.CSRFToken }}
             <div class="run-controls">
               <input id="job-name" name="name" type="text" maxlength="120" placeholder="{{tr "Job name (optional)"}}" autocomplete="off">
               <button type="submit" id="queue-job-btn" class="btn btn-primary" disabled>{{tr "Analyze"}}</button>
@@ -205,7 +208,7 @@
                 </label>
                 <input type="hidden" name="deep_retry" value="off">
                 <label class="field run-advanced-field run-advanced-check">
-                  <input type="checkbox" id="deep-retry-check" name="deep_retry" value="on">
+                  <input type="checkbox" id="deep-retry-check" name="deep_retry" value="on" {{ if .DeepRetryEnabled }}checked{{ else }}disabled{{ end }}>
                   <span>
                     <span class="run-advanced-label">{{tr "Retry with headless Chrome"}}</span>
                     <span class="caption">{{tr "Sites the fast fetch can't read get one more try in a real browser (one at a time, ~15 s each). Off by default so failed sites go straight to research."}}</span>
@@ -213,7 +216,7 @@
                 </label>
                 <input type="hidden" name="research_fallback" value="off">
                 <label class="field run-advanced-field run-advanced-check">
-                  <input type="checkbox" id="research-fallback-check" name="research_fallback" value="on" checked>
+                  <input type="checkbox" id="research-fallback-check" name="research_fallback" value="on" {{ if .ResearchFallbackEnabled }}checked{{ else }}disabled{{ end }}>
                   <span>
                     <span class="run-advanced-label">{{tr "Research unscrapeable sites"}}</span>
                     <span class="caption">{{tr "Sites that block every crawler (e.g. wsj.com, reuters.com) are classified from a web-search research summary instead of failing. Never contacts the blocked site."}}</span>
@@ -351,6 +354,7 @@
                     {{ end }}
                     {{ if .CanPrioritize }}
                     <form method="post" action="/jobs/{{ .ID }}/prioritize">
+                      {{ template "csrf-field" $.CSRFToken }}
                       <button class="icon-action" type="submit" aria-label="{{tr "Move {0} to front of queue" .Title}}" title="{{tr "Run next (move to front of queue)"}}">
                         <svg aria-hidden="true"><use href="{{ static_url "design-system/icons/core-icons.svg" }}#arrow-up"></use></svg>
                       </button>
@@ -358,6 +362,7 @@
                     {{ end }}
                     {{ if .CanPause }}
                     <form method="post" action="/jobs/{{ .ID }}/pause">
+                      {{ template "csrf-field" $.CSRFToken }}
                       <button class="icon-action" type="submit" aria-label="{{tr "Pause {0}" .Title}}" title="{{tr "Pause (keeps progress)"}}">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <rect x="6" y="4" width="4" height="16" rx="1"></rect>
@@ -368,6 +373,7 @@
                     {{ end }}
                     {{ if .CanResume }}
                     <form method="post" action="/jobs/{{ .ID }}/resume">
+                      {{ template "csrf-field" $.CSRFToken }}
                       <button class="icon-action" type="submit" aria-label="{{tr "Resume {0}" .Title}}" title="{{tr "Resume"}}">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <polygon points="6 4 20 12 6 20 6 4"></polygon>
@@ -377,12 +383,14 @@
                     {{ end }}
                     {{ if .IsActive }}
                     <form method="post" action="/jobs/{{ .ID }}/cancel" class="js-confirm-cancel" data-job-id="{{ .Title }}">
+                      {{ template "csrf-field" $.CSRFToken }}
                       <button class="icon-action danger" type="submit" aria-label="{{tr "Cancel {0}" .Title}}" title="{{tr "Cancel"}}">
                         <svg aria-hidden="true"><use href="{{ static_url "design-system/icons/core-icons.svg" }}#stop"></use></svg>
                       </button>
                     </form>
                     {{ else if .IsArchived }}
                     <form method="post" action="/files/batch-delete" class="js-confirm-job-delete" data-job-id="{{ .Title }}">
+                      {{ template "csrf-field" $.CSRFToken }}
                       <input type="hidden" name="destination" value="outputs">
                       {{ if .OutputFile }}<input type="hidden" name="filenames" value="{{ .OutputFile }}">{{ end }}
                       {{ if .ProgressFile }}<input type="hidden" name="filenames" value="{{ .ProgressFile }}">{{ end }}
@@ -394,6 +402,7 @@
                     </form>
                     {{ else }}
                     <form method="post" action="/jobs/{{ .ID }}/delete" class="js-confirm-job-delete" data-job-id="{{ .Title }}">
+                      {{ template "csrf-field" $.CSRFToken }}
                       <button class="icon-action danger" type="submit" aria-label="{{tr "Delete {0}" .Title}}" title="{{tr "Delete run and results"}}">
                         <svg aria-hidden="true"><use href="{{ static_url "design-system/icons/core-icons.svg" }}#trash"></use></svg>
                       </button>
@@ -453,12 +462,14 @@
     </dialog>
 
     <form method="post" action="/files/delete" id="delete-input-form" hidden>
+      {{ template "csrf-field" $.CSRFToken }}
       <input type="hidden" name="destination" value="inputs">
       <input type="hidden" name="filename" id="delete-input-filename" value="">
     </form>
 
     <dialog class="modal modal--sm" id="rename-modal" aria-labelledby="rename-modal-title">
       <form method="post" action="/files/rename" id="rename-form">
+        {{ template "csrf-field" $.CSRFToken }}
         <div class="modal__header">
           <h3 class="modal__title" id="rename-modal-title">{{tr "Rename file"}}</h3>
         </div>
@@ -479,3 +490,6 @@
   <script src="{{ static_url "custom-categories.js" }}"></script>
 </body>
 </html>
+{{/* Every dashboard POST form starts with this session's CSRF token: first,
+   so the upload form's streaming reader meets it before any file. */}}
+{{define "csrf-field"}}<input type="hidden" name="csrf_token" value="{{ . }}">{{end}}

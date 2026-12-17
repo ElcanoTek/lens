@@ -228,11 +228,18 @@ func tokenHash(token string) (string, bool) {
 // CSRFTokenForSession derives the CSRF token for a session token
 // (HMAC-SHA256 keyed by the session token, hex). "" for a non-ASCII token.
 func CSRFTokenForSession(token string) string {
-	if _, ok := tokenHash(token); !ok || token == "" {
+	return csrfToken(token, "lens-central-csrf-v1")
+}
+
+// csrfToken is HMAC-SHA256(key=session credential, label), hex: a form token
+// only the holder of that session's cookie can know, which changes when the
+// session does. "" for an empty or non-ASCII credential.
+func csrfToken(credential, label string) string {
+	if _, ok := tokenHash(credential); !ok || credential == "" {
 		return ""
 	}
-	mac := hmac.New(sha256.New, []byte(token))
-	mac.Write([]byte("lens-central-csrf-v1"))
+	mac := hmac.New(sha256.New, []byte(credential))
+	mac.Write([]byte(label))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 

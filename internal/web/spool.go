@@ -120,6 +120,9 @@ func (s *Server) spoolJob(entry string) (*jobs.Job, string, error) {
 	if !jobs.ValidMode(mode) {
 		return nil, "", fmt.Errorf("Invalid mode: %s", mode) //nolint:staticcheck // user-facing message, kept from the Python release
 	}
+	if s.deepModeOff(mode) {
+		return nil, "", errDeepModeOff
+	}
 	var cats json.RawMessage
 	if v, ok := request["custom_categories"]; ok && v != nil {
 		spec, err := categories.Validate(v)
@@ -156,8 +159,8 @@ func (s *Server) spoolJob(entry string) (*jobs.Job, string, error) {
 	s.dirs.Breakdown(filepath.Join(s.dirs.Inputs, stored))
 	job, err := s.manager.Create(jobs.NewJob{
 		InputFile: stored, Mode: mode, Name: jobName, LLMModel: llm, ResearchModel: research,
-		DecisionModel: decision, ResearchFallback: spoolBool(request, "research_fallback", true),
-		DeepRetry: spoolBool(request, "deep_retry", false), CustomCategories: cats,
+		DecisionModel: decision, ResearchFallback: s.cfg.ResearchFallbackEnabled && spoolBool(request, "research_fallback", true),
+		DeepRetry: s.cfg.DeepRetryEnabled && spoolBool(request, "deep_retry", s.cfg.DeepRetryEnabled), CustomCategories: cats,
 	})
 	if err != nil {
 		return nil, "", err
@@ -223,4 +226,26 @@ func (s *Server) runSpool(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// errDeepModeOff refuses a deep-scrape job on a Lens whose config.json turns
+// the headless-Chrome pass off.
+var errDeepModeOff = errors.New("Deep scraping (headless Chrome) is turned off on this Lens") //nolint:staticcheck // user-facing message
+
+// deepModeOff reports whether mode runs headless Chrome for every site
+// ("deep") where config.json's deep_retry_enabled keeps Chrome off. The
+// dashboard and lens submit share it; the API offers no deep mode.
+func (s *Server) deepModeOff(mode string) bool {
+	return mode == "deep" && !s.cfg.DeepRetryEnabled
+}
+
+// admitJob holds a queued job to the config.json this lens serve loaded at
+// startup, so a job queued before deep_retry_enabled was turned off cannot
+// start Chrome once the service has been restarted. Editing config.json
+// alone changes nothing until that restart: s.cfg is read once.
+func (s *Server) admitJob(job jobs.Job) error {
+	if s.deepModeOff(job.Mode) {
+		return errDeepModeOff
+	}
+	return nil
 }

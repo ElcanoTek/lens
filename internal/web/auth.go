@@ -26,9 +26,11 @@ type AuthProvider interface {
 	// Unauthenticated answers a signed-out browser on a page route
 	// (a 303 into the sign-in flow).
 	Unauthenticated(w http.ResponseWriter, r *http.Request)
-	// CSRFToken is the token the page's logout form posts; "" when the mode
-	// needs none (the elcano logout is a plain redirect to the auth host).
+	// CSRFToken is the session-bound token every dashboard POST form
+	// carries; "" when signed out.
 	CSRFToken(r *http.Request) string
+	// ValidCSRF reports whether a submitted token is this session's.
+	ValidCSRF(r *http.Request, submitted string) bool
 	// AccountURL is where /signed-out sends people to manage the session
 	// that outlives a local logout.
 	AccountURL() string
@@ -79,10 +81,15 @@ func (a *authAdapter) Unauthenticated(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *authAdapter) CSRFToken(r *http.Request) string {
-	if c, ok := a.p.(*auth.CentralProvider); ok {
+	if c, ok := a.p.(auth.CSRFProvider); ok {
 		return c.CSRFToken(r)
 	}
 	return ""
+}
+
+func (a *authAdapter) ValidCSRF(r *http.Request, submitted string) bool {
+	c, ok := a.p.(auth.CSRFProvider)
+	return ok && c.ValidCSRF(r, submitted)
 }
 
 func (a *authAdapter) AccountURL() string                              { return auth.AccountURL(a.p) }

@@ -4,7 +4,8 @@
 // Package resultcsv prepares result CSVs for download. The pipeline records
 // each row's OpenRouter spend in a Cost_USD column; the file on disk keeps it
 // (operators and resumed runs read it), but customers download results
-// without it.
+// without it. Downloads also neutralise cells a spreadsheet would run as a
+// formula: result cells carry scraped page text and model output.
 package resultcsv
 
 import (
@@ -12,23 +13,32 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"regexp"
+	"slices"
 	"strings"
 )
 
 // CostColumn is the per-row spend column every download drops.
 const CostColumn = "Cost_USD"
 
-// Copy writes src to dst with the Cost_USD column removed from the header
-// and every row, and returns the bytes written. Everything else is kept byte
-// for byte (quoting, line endings, line breaks inside quoted fields), so the
-// rest of the file is exactly what the pipeline wrote; a file without that
-// header column is copied unchanged. It works one record at a time, so
-// memory stays bounded by the longest row, not the file.
+// Columns returns a results header as customers see it: without CostColumn
+// (a new slice; names is not changed).
+func Columns(names []string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool { return name == CostColumn })
+}
+
+// Copy writes src to dst as customers download it, and returns the bytes
+// written: the Cost_USD column removed from the header and every row, and
+// every cell that starts like a spreadsheet formula prefixed with "'"
+// (neutralise). Everything else is kept byte for byte (quoting, line
+// endings, line breaks inside quoted fields), so the rest of the file is
+// exactly what the pipeline wrote. It works one record at a time, so memory
+// stays bounded by the longest row, not the file.
 func Copy(dst io.Writer, src io.Reader) (int64, error) {
 	return copyWithout(dst, src, CostColumn)
 }
 
-// Size is the length of src once Copy has removed the cost column.
+// Size is the length of src once Copy has prepared it for download.
 func Size(src io.Reader) (int64, error) {
 	return Copy(io.Discard, src)
 }
@@ -43,37 +53,59 @@ func WithoutCost(data []byte) []byte {
 func copyWithout(dst io.Writer, src io.Reader, name string) (int64, error) {
 	in := bufio.NewReaderSize(src, 64<<10)
 	out := &countingWriter{w: bufio.NewWriterSize(dst, 64<<10)}
-	header, err := readRecord(in)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return 0, err
-	}
 	col := -1
-	for i, f := range split(header) {
-		if unquote(header[f.start:f.end]) == name {
-			col = i
-			break
-		}
-	}
-	if col < 0 {
-		_, _ = out.Write(header)
-		if _, err := io.Copy(out, in); err != nil {
-			return out.n, err
-		}
-		return out.n, out.w.Flush()
-	}
-	rec := header
-	for len(rec) > 0 {
-		_, _ = out.Write(cut(rec, col))
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		rec, err = readRecord(in)
+	for header := true; ; header = false {
+		rec, err := readRecord(in)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return out.n, err
 		}
+		if header {
+			for i, f := range split(rec) {
+				if unquote(rec[f.start:f.end]) == name {
+					col = i
+					break
+				}
+			}
+		}
+		if col >= 0 {
+			rec = cut(rec, col)
+		}
+		_, _ = out.Write(neutralise(rec))
+		if errors.Is(err, io.EOF) {
+			return out.n, out.w.Flush()
+		}
 	}
-	return out.n, out.w.Flush()
 }
+
+// neutralise prefixes "'" to every field of one raw record that a
+// spreadsheet would evaluate: one starting with '=', '+', '-', '@', a tab or
+// a carriage return (OWASP's CSV-injection list), unless it is a plain
+// number such as -1.5. In a quoted field the "'" goes inside the quotes.
+// The apostrophe is what Excel and Sheets themselves use to mark text.
+func neutralise(rec []byte) []byte {
+	var out []byte
+	prev := 0
+	for _, f := range split(rec) {
+		at := f.start
+		if at < f.end && rec[at] == '"' {
+			at++
+		}
+		if at >= f.end || strings.IndexByte("=+-@\t\r", rec[at]) < 0 || plainNumber.MatchString(unquote(rec[f.start:f.end])) {
+			continue
+		}
+		out = append(out, rec[prev:at]...)
+		out = append(out, '\'')
+		prev = at
+	}
+	if out == nil {
+		return rec
+	}
+	return append(out, rec[prev:]...)
+}
+
+// plainNumber is a signed decimal number, which a spreadsheet reads as a
+// number, not a formula.
+var plainNumber = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$`)
 
 type countingWriter struct {
 	w *bufio.Writer

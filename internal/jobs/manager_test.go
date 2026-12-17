@@ -454,3 +454,49 @@ exit 0
 	waitFor(t, m, first.ID, StatusCompleted)
 	waitFor(t, m, second.ID, StatusCompleted)
 }
+
+// A job can only turn the deep retry pass off: "on" leaves it to the run's
+// config.json, so a job queued while it was allowed cannot force Chrome
+// after the operator turns it off.
+func TestCommandOnlyTurnsDeepRetryOff(t *testing.T) {
+	m := NewManager(t.TempDir())
+	on := strings.Join(m.Command(&Job{ID: "a", InputFile: "x.csv", Mode: "auto", DeepRetry: true, ResearchFallback: true}), " ")
+	if strings.Contains(on, "--deep-retry") || strings.Contains(on, "--research-fallback") {
+		t.Fatalf("passes on as a flag: %s", on)
+	}
+	off := strings.Join(m.Command(&Job{ID: "b", InputFile: "x.csv", Mode: "auto"}), " ")
+	if !strings.Contains(off, "--deep-retry off") || !strings.Contains(off, "--research-fallback off") {
+		t.Fatalf("off not passed: %s", off)
+	}
+}
+
+// Admit can refuse a queued job when it is about to start (config.json may
+// have changed since it was queued): the job fails with the reason and
+// nothing runs.
+func TestAdmitRefusesAJobAtStart(t *testing.T) {
+	home, exe := fakeRunner(t, `touch "$(dirname "$0")/ran"; exit 0`)
+	m := NewManager(home)
+	m.Executable = exe
+	m.Admit = func(j Job) error {
+		if j.Mode == "deep" {
+			return errors.New("deep scraping is off")
+		}
+		return nil
+	}
+	if err := m.Dirs.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+	job, err := m.Create(NewJob{InputFile: "sites.csv", Mode: "deep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := waitFor(t, m, job.ID, StatusFailed)
+	if failed.Error != "deep scraping is off" || exists(filepath.Join(home, "ran")) {
+		t.Fatalf("job = %+v, ran = %v", failed, exists(filepath.Join(home, "ran")))
+	}
+	ok, _ := m.Create(NewJob{InputFile: "sites.csv", Mode: "auto"})
+	waitFor(t, m, ok.ID, StatusCompleted)
+}

@@ -270,7 +270,7 @@ func (t *Tracker) save() error {
 		return err
 	}
 
-	tmp := t.path + ".tmp"
+	tmp := t.path + TempSuffix
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil { //nolint:gosec // progress files are read by the dashboard process
 		logger.Error(fmt.Sprintf("Could not save progress file %s: %v", t.path, err))
 		return err
@@ -281,6 +281,11 @@ func (t *Tracker) save() error {
 	}
 	return nil
 }
+
+// TempSuffix names the file Save writes beside the progress file and then
+// renames over it. A crash between the two leaves it behind, so whatever
+// guards the progress file (it records the run's spend) guards this name too.
+const TempSuffix = ".tmp"
 
 func nullable(s string) any {
 	if s == "" {

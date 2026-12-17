@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/ElcanoTek/lens/internal/catalog"
+	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/jobs"
 )
 
@@ -281,7 +282,7 @@ func TestBatchDeleteAndDownload(t *testing.T) {
 	h := newHarness(t, false)
 	h.writeInput("a.csv", "a")
 	h.writeInput("b.csv", "b")
-	resp, data := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(url.Values{"destination": {"inputs"}, "filenames": {"a.csv", "b.csv", "../x", "missing.csv"}}.Encode()), "application/x-www-form-urlencoded")
+	resp, data := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(withToken(url.Values{"destination": {"inputs"}, "filenames": {"a.csv", "b.csv", "../x", "missing.csv"}}, h.csrf()).Encode()), "application/x-www-form-urlencoded")
 	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/zip") ||
 		!regexp.MustCompile(`^attachment; filename="lens_inputs_\d{14}\.zip"$`).MatchString(resp.Header.Get("Content-Disposition")) {
 		t.Fatalf("%d %v", resp.StatusCode, resp.Header)
@@ -299,7 +300,7 @@ func TestBatchDeleteAndDownload(t *testing.T) {
 		{url.Values{"destination": {"inputs"}}, 400, `{"detail":"No files selected"}`},
 		{url.Values{"destination": {"inputs"}, "filenames": {"nope.csv"}}, 404, `{"detail":"No valid files found"}`},
 	} {
-		resp, body := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(tc.form.Encode()), "application/x-www-form-urlencoded")
+		resp, body := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(withToken(tc.form, h.csrf()).Encode()), "application/x-www-form-urlencoded")
 		if resp.StatusCode != tc.code || body != tc.body {
 			t.Errorf("%v: %d %s", tc.form, resp.StatusCode, body)
 		}
@@ -325,6 +326,7 @@ func (h *harness) upload(destination string, files ...upload) reply {
 	h.t.Helper()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("csrf_token", h.csrf())
 	if destination != "" {
 		_ = mw.WriteField("destination", destination)
 	}
@@ -410,6 +412,7 @@ func TestUploadCapsFilesHeldBeforeDestination(t *testing.T) {
 	h.srv.maxUpload = 1024 * 1024
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("csrf_token", h.csrf())
 	part := bytes.Repeat([]byte("x"), 700*1024)
 	for _, name := range []string{"a.csv", "b.csv"} {
 		pw, _ := mw.CreateFormFile("file", name)
@@ -506,7 +509,9 @@ func TestEnqueueErrorRedirectIsURLEncoded(t *testing.T) {
 }
 
 func TestEnqueueModelAndResearchOptions(t *testing.T) {
-	h := newHarness(t, false)
+	cfg := config.Default()
+	cfg.DeepRetryEnabled = true // a job can only turn a pass on where config.json allows it
+	h := newHarness(t, false, func(o *Options) { o.Config = cfg })
 	h.catalog.cat = catalog.Catalog{
 		Classify: []catalog.Option{{ID: "cheap/model", Label: "Cheap Model"}},
 		Research: []catalog.Option{{ID: "perplexity/sonar-pro", Label: "Sonar Pro"}},
@@ -705,13 +710,13 @@ func TestFilenameRules(t *testing.T) {
 	}
 }
 
-// Run spend is tracked in the progress file but the dashboard's page and
-// progress JSON never carry it. (The run log keeps its spend line.)
+// Run spend is tracked in the progress file and the run log, but the
+// dashboard's page, progress JSON and live log view never carry it.
 func TestDashboardNeverShowsRunCost(t *testing.T) {
 	h := newHarness(t, true, func(o *Options) {
 		m := jobs.NewManager(o.Home)
 		m.Executable = fakeExecutable(t, o.Home, `for a in "$@"; do case "$prev" in --progress-file) p="$a";; --log-file) l="$a";; esac; prev="$a"; done
-printf '{"summary": {"processed": 3, "total_domains": 10}, "cost": {"usd": 1.2345, "calls": 7, "unpriced_calls": 0}}' > "$p"; printf 'line1\nline2\n' > "$l"; trap 'exit 0' INT; sleep 30 & wait`)
+printf '{"summary": {"processed": 3, "total_domains": 10}, "cost": {"usd": 1.2345, "calls": 7, "unpriced_calls": 0}}' > "$p"; printf 'line1\n2026-12-15 10:00:09,000 - orchestration - INFO - OpenRouter spend for this run: $1.2345 over 7 calls\nline2\n' > "$l"; trap 'exit 0' INT; sleep 30 & wait`)
 		m.BaseArgs = nil
 		o.Manager = m
 	})
@@ -737,6 +742,9 @@ printf '{"summary": {"processed": 3, "total_domains": 10}, "cost": {"usd": 1.234
 	progressJSON, _ := json.Marshal(payload.Progress)
 	_, queue := h.get("/api/jobs/queue")
 	_, page := h.get("/")
+	if strings.Contains(live, "spend for this run") || !strings.Contains(live, "line1") {
+		t.Errorf("live log lines: %s", live)
+	}
 	for name, body := range map[string]string{"live progress": string(progressJSON), "queue": queue, "page": page} {
 		for _, leak := range []string{"cost_", "1.2345", "$1.23", "queue-progress-cost"} {
 			if strings.Contains(body, leak) {
@@ -754,12 +762,45 @@ printf '{"summary": {"processed": 3, "total_domains": 10}, "cost": {"usd": 1.234
 
 // Results CSVs download without Cost_USD, singly and in a zip; the file on
 // disk keeps it, and other files are served untouched.
+// A save writes <name>.tmp beside the file and renames it, so a download
+// that lands mid-save (or after a save that died before the rename) must not
+// get the progress file's spend, or the job state, under the temp name.
+func TestInFlightSaveFilesAreNotDownloadable(t *testing.T) {
+	h := newHarness(t, false)
+	h.writeOutput("run_output.csv", "Domain,Quality\r\nexample.com,High\r\n")
+	h.writeOutput("run_progress.json.tmp", `{"cost": {"usd": "0.0012", "calls": 2}}`)
+	h.writeOutput("_jobs.json.tmp", `{"jobs": []}`)
+	for _, name := range []string{"run_progress.json.tmp", "_jobs.json.tmp"} {
+		if resp, body := h.get("/files/download/outputs/" + name); resp.StatusCode != 404 {
+			t.Errorf("download %s: %d %q", name, resp.StatusCode, body)
+		}
+	}
+	_, data := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(withToken(url.Values{"destination": {"outputs"}, "filenames": {"run_output.csv", "run_progress.json.tmp", "run!progress.json.tmp", "_jobs.json.tmp"}}, h.csrf()).Encode()), "application/x-www-form-urlencoded")
+	zr, err := zip.NewReader(strings.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("zip: %v", err)
+	}
+	names := make([]string, 0, len(zr.File))
+	for _, f := range zr.File {
+		names = append(names, f.Name)
+	}
+	if len(names) != 1 || names[0] != "run_output.csv" {
+		t.Fatalf("zip held %v, want only run_output.csv", names)
+	}
+}
+
 func TestResultDownloadsDropCostColumn(t *testing.T) {
 	h := newHarness(t, false)
 	onDisk := "Domain,Cost_USD,Quality\r\nexample.com,0.0012,High\r\n"
 	want := "Domain,Quality\r\nexample.com,High\r\n"
 	h.writeOutput("run_output.csv", onDisk)
-	h.writeOutput("run.log", "spend: $0.0012\n")
+	runLog := "2026-12-15 10:00:00,000 - orchestration - INFO - Processing 1 items\n" +
+		"2026-12-15 10:00:09,000 - orchestration - INFO - OpenRouter spend for this run: $0.0012 over 2 calls\n" +
+		"2026-12-15 10:00:09,001 - orchestration - INFO - Done"
+	logWant := "2026-12-15 10:00:00,000 - orchestration - INFO - Processing 1 items\n" +
+		"2026-12-15 10:00:09,001 - orchestration - INFO - Done"
+	h.writeOutput("run.log", runLog)
+	h.writeOutput("run_progress.json", `{"cost": {"usd": "0.0012", "calls": 2}}`)
 	h.writeInput("list.csv", "Domain,Cost_USD\na.com,1\n")
 	resp, body := h.get("/files/download/outputs/run_output.csv")
 	if body != want || resp.Header.Get("Last-Modified") != "" || resp.Header.Get("Cache-Control") != "no-store" {
@@ -774,7 +815,16 @@ func TestResultDownloadsDropCostColumn(t *testing.T) {
 	if _, body := h.get("/files/download/inputs/list.csv"); body != "Domain,Cost_USD\na.com,1\n" {
 		t.Fatalf("an input file is the customer's own and is served as is: %q", body)
 	}
-	_, data := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(url.Values{"destination": {"outputs"}, "filenames": {"run_output.csv", "run.log"}}.Encode()), "application/x-www-form-urlencoded")
+	// The run log downloads without the spend line; the progress file
+	// (which records the run's spend) is not handed out at all.
+	resp, body = h.get("/files/download/outputs/run.log")
+	if body != logWant || resp.Header.Get("Last-Modified") != "" || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("log download: %q %v", body, resp.Header)
+	}
+	if resp, _ := h.get("/files/download/outputs/run_progress.json"); resp.StatusCode != 404 {
+		t.Fatalf("progress download: %d", resp.StatusCode)
+	}
+	_, data := h.send(http.MethodPost, "/files/batch-download", strings.NewReader(withToken(url.Values{"destination": {"outputs"}, "filenames": {"run_output.csv", "run.log", "run_progress.json", "run!progress.json", "run_progress.json ", "_jobs.json"}}, h.csrf()).Encode()), "application/x-www-form-urlencoded")
 	zr, err := zip.NewReader(strings.NewReader(data), int64(len(data)))
 	if err != nil || len(zr.File) != 2 {
 		t.Fatalf("zip: %v", err)
@@ -789,7 +839,7 @@ func TestResultDownloadsDropCostColumn(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", f.Name, err)
 		}
-		expected := map[string]string{"run_output.csv": want, "run.log": "spend: $0.0012\n"}[f.Name]
+		expected := map[string]string{"run_output.csv": want, "run.log": logWant}[f.Name]
 		if string(got) != expected {
 			t.Errorf("zip %s: %q", f.Name, got)
 		}

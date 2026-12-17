@@ -291,7 +291,7 @@ the same list grouped by concern.
 | `reject_redirects` | `true` | Direct pass fails off-host redirects (a domain ↔ its own subdomains is not off-host) |
 | `user_agent` | current-Chrome string | An ancient UA is itself a bot signal |
 | `skip_deep_retry_on_block` | `true` | Deep pass skips sites the direct pass proved are blocked (401/403/429 or a block page) rather than retrying from the same IP |
-| `deep_retry_enabled` | `false` | Run the deep retry pass by default. Per run: dashboard "Retry with headless Chrome", `lens submit --deep` / `--no-deep`, `lens run --deep-retry on\|off` |
+| `deep_retry_enabled` | `false` | Allow the deep retry pass, and run it by default. Off turns the pass off for every dashboard, `lens submit` and API job: the dashboard checkbox is disabled, jobs can only turn it off (dashboard "Retry with headless Chrome", `lens submit --deep` / `--no-deep`; `lens submit` with neither follows this setting) and deep-scrape-mode jobs are refused. `lens run --deep-retry on\|off` still overrides it for a CLI run |
 | `retry_follow_redirects` | `true` | Deep retry pass follows cross-host brand→parent redirects (e.g. `foxnewsdigital.com` → `foxnews.com`) that the direct pass rejects. A legacy `firecrawl_follow_redirects` is honoured when this is unset. |
 | `deep_scrape_podman_binary` | `podman` | Container runtime |
 | `deep_scrape_image` | `docker.io/selenium/standalone-chrome:latest` | Fully qualified on purpose — Podman refuses short names without a TTY |
@@ -303,7 +303,7 @@ the same list grouped by concern.
 | `deep_scrape_wait_after_load` | `1.0` | Settle time after page load |
 | `deep_scrape_keep_container` | `false` | Leave the container up after a run and reuse it by its fixed name and port (one job at a time) |
 | `deep_scrape_pull_policy` | `always` | Refresh Chrome every run |
-| `research_fallback_enabled` | `true` | Classify blocked sites from public research instead of failing them |
+| `research_fallback_enabled` | `true` | Classify blocked sites from public research instead of failing them. Off turns the pass off for every job: the dashboard checkbox is disabled and jobs can only turn it off |
 | `research_model` | `perplexity/sonar` | Needs built-in web search. `perplexity/sonar-pro` is also supported. |
 | `research_temperature` | `0.2` | — |
 | `research_max_tokens` | `1500` | — |

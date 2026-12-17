@@ -8,12 +8,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ElcanoTek/lens/internal/forwarded"
 	"github.com/ElcanoTek/lens/internal/i18n"
 )
 
@@ -154,13 +154,8 @@ func RequestURL(r *http.Request) string {
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
-	} else if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			proto := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]))
-			if proto == "http" || proto == "https" {
-				scheme = proto
-			}
-		}
+	} else if proto := forwarded.Proto(r); proto != "" {
+		scheme = proto
 	}
 	return scheme + "://" + r.Host + r.URL.RequestURI()
 }

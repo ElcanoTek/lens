@@ -231,7 +231,7 @@ func (o *Orchestrator) Run(ctx context.Context) (err error) {
 		if n := meter.UnpricedCalls(); n > 0 {
 			unpriced = fmt.Sprintf(" (%d without a reported cost)", n)
 		}
-		logger.Info(fmt.Sprintf("OpenRouter spend for this run: $%.4f over %d calls%s", meter.USD(), meter.Calls(), unpriced))
+		logger.Info(fmt.Sprintf(cost.RunSpendMessage+"$%.4f over %d calls%s", meter.USD(), meter.Calls(), unpriced))
 	}()
 
 	if err := o.run(ctx); err != nil {

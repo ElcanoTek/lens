@@ -87,7 +87,10 @@ func ParseCSV(raw []byte, name string, log *slog.Logger) (*Frame, error) {
 	if problem != "" {
 		log.Warn(fmt.Sprintf("Failed to decode %s as UTF-8 (%s). Retrying with replacement characters.", name, problem))
 	}
-	f, delim := parseCSV(text)
+	f, delim, err := parseCSV(text)
+	if err != nil {
+		return nil, err
+	}
 	if f.NumColumns() == 0 {
 		return nil, errors.New("no columns to parse from file")
 	}

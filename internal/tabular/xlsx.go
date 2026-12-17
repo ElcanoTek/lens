@@ -27,6 +27,9 @@ var (
 	maxXLSXRows               = 1 << 20
 	maxXLSXColumns            = 1 << 14
 	maxXLSXCells              = 50_000_000 // cells materialised, gap fill included
+	// maxCSVCells is the same budget for a CSV: a file of nothing but
+	// delimiters is a cell per byte, each a string header in memory.
+	maxCSVCells = maxXLSXCells
 )
 
 // ErrTooLarge reports a workbook over one of the safety limits.

@@ -21,6 +21,7 @@ import (
 
 	"github.com/ElcanoTek/lens/internal/api"
 	"github.com/ElcanoTek/lens/internal/catalog"
+	"github.com/ElcanoTek/lens/internal/cost"
 )
 
 func TestRESTRejectsMissingAndBadCredentials(t *testing.T) {
@@ -451,9 +452,15 @@ func TestSettingsReportWhatTheRunUsesOnThisInstance(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.LLMModel = "vendor/configured-classifier"
 	h.cfg.DeepRetryEnabled = false
+	h.cfg.ResearchFallbackEnabled = false
 	raw := h.token()
 	created := h.postJob(raw, map[string]any{"items": []string{"a.com"}}).json(t)
 	settings := created["settings"].(map[string]any)
+	// A pass config.json turns off is recorded off, as the dashboard records
+	// it, so the run is held to it even if config.json changes before it starts.
+	if job, _ := h.manager.Get(created["id"].(string)); job.ResearchFallback || job.DeepRetry {
+		t.Fatalf("job recorded a pass config.json turns off: %+v", job)
+	}
 	if settings["llm_model"] != "vendor/configured-classifier" || settings["deep_retry"] != false ||
 		settings["research_model"] != h.cfg.ResearchModel || settings["content"] != "websites/apps" || settings["decision_model"] != nil {
 		t.Fatalf("settings = %v", settings)
@@ -676,11 +683,35 @@ func TestPublicBaseURL(t *testing.T) {
 			t.Errorf("%s: got %s, want %s", host, got, want)
 		}
 	}
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Forwarded-Host", "lens.example.com, proxy")
-	req.Header.Set("X-Forwarded-Proto", "http")
-	if got := api.PublicBaseURL(req); got != "http://lens.example.com" {
-		t.Errorf("forwarded: %s", got)
+	// Forwarded headers count only from the local reverse proxy; anyone
+	// else could point the links this Lens hands out at their own host.
+	for remote, want := range map[string]string{
+		"127.0.0.1:5000":    "http://lens.example.com",
+		"[::1]:5000":        "http://lens.example.com",
+		"203.0.113.9:5000":  "https://lens.internal",
+		"10.0.0.2:5000":     "https://lens.internal",
+		"lens.example.test": "https://lens.internal",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = "lens.internal"
+		req.RemoteAddr = remote
+		// The proxy's own value is the last one; the client's comes first.
+		req.Header.Set("X-Forwarded-Host", "evil.example, lens.example.com")
+		req.Header.Set("X-Forwarded-Proto", "http")
+		if got := api.PublicBaseURL(req); got != want {
+			t.Errorf("forwarded from %s: %s, want %s", remote, got, want)
+		}
+	}
+	// A forwarded host that is not a host is ignored, even from the proxy:
+	// it would put a path or userinfo into every link.
+	for _, bad := range []string{"evil.example/x", "lens.example.com@evil.example", "evil.example?x", "evil.example#x"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = "lens.internal"
+		req.RemoteAddr = "127.0.0.1:5000"
+		req.Header.Set("X-Forwarded-Host", bad)
+		if got := api.PublicBaseURL(req); got != "https://lens.internal" {
+			t.Errorf("forwarded host %q: %s", bad, got)
+		}
 	}
 	t.Setenv("LENS_PUBLIC_URL", " https://lens.example.org/ ")
 	if got := api.PublicBaseURL(nil); got != "https://lens.example.org" {
@@ -698,6 +729,24 @@ func TestOptionsReportTheConfiguredDecisionModel(t *testing.T) {
 	limits := options["limits"].(map[string]any)
 	if limits["inline_items"] != float64(api.MaxInlineItems) || limits["custom_categories"] != 12.0 {
 		t.Fatalf("limits = %v", limits)
+	}
+}
+
+// get_options lists the output columns a caller can ask get_job_results
+// for: the internal Cost_USD column is never one of them.
+func TestOptionsDoNotListTheCostColumn(t *testing.T) {
+	h := newHarness(t)
+	columns := h.do(http.MethodGet, "/api/v1/options", h.token(), nil).json(t)["output_columns"].(map[string]any)
+	for _, kind := range []string{"standard", "ctv"} {
+		list, _ := columns[kind].([]any)
+		if len(list) == 0 {
+			t.Fatalf("%s columns missing: %v", kind, columns)
+		}
+		for _, c := range list {
+			if c == "Cost_USD" {
+				t.Errorf("%s columns list Cost_USD: %v", kind, list)
+			}
+		}
 	}
 }
 
@@ -733,6 +782,49 @@ func TestOutputDownloadDropsCostColumn(t *testing.T) {
 		t.Fatalf("bearer download: %d %q", got.Code, got.Body)
 	}
 	link := h.do(http.MethodPost, "/api/v1/jobs/"+job.ID+"/files/output/link", raw, nil).json(t)
+	if link["size_bytes"] != float64(len(want)) {
+		t.Fatalf("size_bytes %v, want the downloaded size %d", link["size_bytes"], len(want))
+	}
+	signed := strings.SplitN(link["url"].(string), lensHost, 2)[1]
+	if got := h.do(http.MethodGet, signed, "", nil); got.Code != 200 || got.Body.String() != want {
+		t.Fatalf("signed download: %d %q", got.Code, got.Body)
+	}
+	// The results preview (REST and MCP get_job_results) is the same file:
+	// no Cost_USD column listed, returned or selectable.
+	results := h.do(http.MethodGet, "/api/v1/jobs/"+job.ID+"/results", raw, nil).json(t)
+	if !reflect.DeepEqual(results["columns"], []any{"Domain", "Quality"}) ||
+		!reflect.DeepEqual(results["rows"], []any{map[string]any{"Domain": "example.com", "Quality": "Premium"}}) {
+		t.Fatalf("results = %v", results)
+	}
+	if asked := h.do(http.MethodGet, "/api/v1/jobs/"+job.ID+"/results?columns=Domain,Cost_USD", raw, nil); asked.Code != 400 || strings.Contains(asked.Body.String(), "0.0012") {
+		t.Fatalf("explicit Cost_USD column: %d %s", asked.Code, asked.Body)
+	}
+	if kept, _ := os.ReadFile(path); string(kept) != onDisk {
+		t.Fatalf("file on disk changed: %q", kept)
+	}
+}
+
+// The run log downloads without its spend line, by bearer token and by
+// signed link (which anyone holding it can open); the file on disk keeps it.
+func TestLogDownloadDropsSpendLine(t *testing.T) {
+	h := newHarness(t)
+	raw := h.token()
+	job := h.queued()
+	h.finish(job.ID, rows)
+	onDisk := "2026-12-15 10:00:00,000 - orchestration - INFO - Processing 3 items\n" +
+		"2026-12-15 10:00:09,000 - orchestration - INFO - " + cost.RunSpendMessage + "$0.0123 over 4 calls\n" +
+		"2026-12-15 10:00:09,001 - orchestration - INFO - Done\n"
+	want := "2026-12-15 10:00:00,000 - orchestration - INFO - Processing 3 items\n" +
+		"2026-12-15 10:00:09,001 - orchestration - INFO - Done\n"
+	path := filepath.Join(h.manager.Dirs.Outputs, job.ID+".log")
+	if err := os.WriteFile(path, []byte(onDisk), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := h.do(http.MethodGet, "/api/v1/jobs/"+job.ID+"/files/log", raw, nil)
+	if got.Code != 200 || got.Body.String() != want || got.Header().Get("Last-Modified") != "" || got.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("bearer download: %d %q %v", got.Code, got.Body, got.Header())
+	}
+	link := h.do(http.MethodPost, "/api/v1/jobs/"+job.ID+"/files/log/link", raw, nil).json(t)
 	if link["size_bytes"] != float64(len(want)) {
 		t.Fatalf("size_bytes %v, want the downloaded size %d", link["size_bytes"], len(want))
 	}

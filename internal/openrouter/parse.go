@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ElcanoTek/lens/internal/categories/pyjson"
+	"github.com/ElcanoTek/lens/internal/cost"
 )
 
 // Valid values the model must choose from; anything else is replaced by the
@@ -203,7 +204,7 @@ func applyTiers(c *Classification) {
 }
 
 func missingMessage(resp pyjson.Object, what string) error {
-	log.Error(fmt.Sprintf("%s response missing message; raw response: %s", what, truncatedDump(resp)))
+	log.Error(fmt.Sprintf("%s response missing message"+cost.RawResponseMessage+"%s", what, truncatedDump(resp)))
 	return &parseError{msg: "Response missing choices[0].message"}
 }
 
@@ -218,7 +219,7 @@ func parseClassification(resp pyjson.Object, expectedName string) (Classificatio
 	}
 	args := extractFunctionArguments(msg, expectedName)
 	if args == nil {
-		log.Error(fmt.Sprintf("No tool_calls or parseable content in classification response; raw response: %s", truncatedDump(resp)))
+		log.Error(fmt.Sprintf("No tool_calls or parseable content in classification response"+cost.RawResponseMessage+"%s", truncatedDump(resp)))
 		log.Error("Failed to parse classification response: Response does not contain function call or parseable content")
 		return Classification{}, &parseError{msg: "Unparseable classification response: Response does not contain function call or parseable content"}
 	}
@@ -259,7 +260,7 @@ func parseCTVClassification(resp pyjson.Object) (Classification, error) {
 	}
 	args := extractFunctionArguments(msg, "classify_ctv_app")
 	if args == nil {
-		log.Error(fmt.Sprintf("No tool_calls or parseable content in CTV response; raw response: %s", truncatedDump(resp)))
+		log.Error(fmt.Sprintf("No tool_calls or parseable content in CTV response"+cost.RawResponseMessage+"%s", truncatedDump(resp)))
 		log.Error("Failed to parse CTV classification response: Response does not contain function call or parseable content")
 		return Classification{}, &parseError{msg: "Unparseable CTV classification response: Response does not contain function call or parseable content"}
 	}

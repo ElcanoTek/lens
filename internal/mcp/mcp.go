@@ -38,6 +38,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -340,21 +341,35 @@ func writeRPCError(w http.ResponseWriter, id json.RawMessage, code int, message 
 }
 
 // originAllowed is the spec's DNS-rebinding guard: a browser Origin must be
-// this host. Server-to-server callers (Fleet) send none.
+// the configured public origin (LENS_PUBLIC_URL), or, when none is
+// configured (local development), a page served from this machine.
+// Server-to-server callers (Fleet) send none. The request's own Host is no
+// evidence: a rebinding page names its own host in both Host and Origin.
 func originAllowed(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
 	}
-	netloc := func(raw string) string {
-		u, err := url.Parse(raw)
-		if err != nil {
-			return ""
-		}
-		return u.Host
+	got, err := url.Parse(origin)
+	if err != nil || got.Host == "" {
+		return false
 	}
-	got := netloc(origin)
-	return got == netloc(api.PublicBaseURL(r)) || (r.Host != "" && got == r.Host)
+	if configured := api.ConfiguredPublicURL(); configured != "" {
+		want, err := url.Parse(configured)
+		return err == nil && strings.EqualFold(got.Scheme, want.Scheme) && strings.EqualFold(got.Host, want.Host)
+	}
+	return isLoopbackOrigin(got)
+}
+
+// isLoopbackOrigin reports whether an Origin names this machine, whatever
+// its port.
+func isLoopbackOrigin(u *url.URL) bool {
+	name := strings.ToLower(u.Hostname())
+	if name == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(name)
+	return ip != nil && ip.IsLoopback()
 }
 
 func isJSONObject(raw json.RawMessage) bool {

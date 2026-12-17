@@ -33,6 +33,7 @@ import (
 	"github.com/ElcanoTek/lens/internal/apitoken"
 	"github.com/ElcanoTek/lens/internal/catalog"
 	"github.com/ElcanoTek/lens/internal/config"
+	"github.com/ElcanoTek/lens/internal/forwarded"
 	"github.com/ElcanoTek/lens/internal/jobs"
 	"github.com/ElcanoTek/lens/internal/logx"
 )
@@ -262,44 +263,60 @@ func ReadBodyCapped(r *http.Request, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+// ConfiguredPublicURL is LENS_PUBLIC_URL without a trailing slash ("" when
+// unset).
+func ConfiguredPublicURL() string {
+	return strings.TrimRight(strings.TrimSpace(os.Getenv("LENS_PUBLIC_URL")), "/")
+}
+
 // PublicBaseURL is the URL people and Fleet reach this Lens at, for links in
-// responses: LENS_PUBLIC_URL when set, otherwise the request's (forwarded)
-// host. r may be nil.
+// responses: LENS_PUBLIC_URL when set, otherwise the request's host. The
+// X-Forwarded-Host and X-Forwarded-Proto headers count only as package
+// forwarded reads them (the local reverse proxy's own value, a plain host);
+// otherwise a caller could point the links this Lens hands out at a host of
+// their choosing.
+// r may be nil.
 func PublicBaseURL(r *http.Request) string {
-	if configured := strings.TrimRight(strings.TrimSpace(os.Getenv("LENS_PUBLIC_URL")), "/"); configured != "" {
+	if configured := ConfiguredPublicURL(); configured != "" {
 		return configured
 	}
 	if r == nil {
 		return ""
 	}
-	host := r.Header.Get("X-Forwarded-Host")
+	host := forwarded.Host(r)
 	if host == "" {
-		host = r.Host
+		host = strings.TrimSpace(r.Host)
 	}
-	host, _, _ = strings.Cut(host, ",")
-	host = strings.TrimSpace(host)
 	if host == "" {
 		return ""
 	}
-	// "[::1]:8808" keeps its brackets; "127.0.0.1:8808" drops its port.
-	var hostname string
-	if strings.HasPrefix(host, "[") {
-		before, _, _ := strings.Cut(host, "]")
-		hostname = before + "]"
-	} else if i := strings.LastIndex(host, ":"); i >= 0 {
-		hostname = host[:i]
-	} else {
-		hostname = host
-	}
-	scheme := r.Header.Get("X-Forwarded-Proto")
+	scheme := forwarded.Proto(r)
 	if scheme == "" {
 		scheme = "https"
-		if hostname == "127.0.0.1" || hostname == "localhost" || hostname == "[::1]" {
+		if isLoopbackName(hostname(host)) {
 			scheme = "http"
 		}
 	}
-	scheme, _, _ = strings.Cut(scheme, ",")
-	return strings.TrimSpace(scheme) + "://" + host
+	return scheme + "://" + host
+}
+
+// hostname drops the port: "[::1]:8808" keeps its brackets, "127.0.0.1:8808"
+// becomes "127.0.0.1".
+func hostname(host string) string {
+	if strings.HasPrefix(host, "[") {
+		before, _, _ := strings.Cut(host, "]")
+		return before + "]"
+	}
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		return host[:i]
+	}
+	return host
+}
+
+// isLoopbackName reports whether a hostname (as hostname returns it) names
+// this machine.
+func isLoopbackName(name string) bool {
+	return name == "127.0.0.1" || name == "localhost" || name == "[::1]"
 }
 
 func ctxOf(r *http.Request) context.Context {

@@ -111,8 +111,8 @@ func parseFlags(args []string, stderr io.Writer, client bool) (*options, []strin
 	modelFlag(fs, &o.llmModel, "llm-model", "classification model override")
 	modelFlag(fs, &o.researchModel, "research-model", "research model override")
 	fs.BoolVar(&o.noResearchFallback, "no-research-fallback", false, "turn the research rung off")
-	fs.BoolVar(&o.deep, "deep", false, "enable the headless-Chrome retry pass")
-	fs.BoolVar(&o.noDeep, "no-deep", false, "skip the headless-Chrome retry; research failures directly (default)")
+	fs.BoolVar(&o.deep, "deep", false, "enable the headless-Chrome retry pass (only where config.json allows it)")
+	fs.BoolVar(&o.noDeep, "no-deep", false, "skip the headless-Chrome retry; research failures directly (without either flag, config.json decides)")
 	fs.BoolVar(&o.ctv, "ctv", false, "force the CTV workflow")
 	fs.Float64Var(&o.timeout, "timeout", 30, "seconds to wait for the service")
 	if client {
@@ -330,7 +330,7 @@ type request struct {
 	ResearchModel    *string         `json:"research_model"`
 	DecisionModel    *string         `json:"decision_model"`
 	ResearchFallback bool            `json:"research_fallback"`
-	DeepRetry        bool            `json:"deep_retry"`
+	DeepRetry        *bool           `json:"deep_retry,omitempty"` // nil: this Lens's config.json default
 	CustomCategories json.RawMessage `json:"custom_categories,omitempty"`
 }
 
@@ -366,7 +366,11 @@ func (r *Runner) client(args []string) int {
 	req := request{
 		InputFile: clean, Mode: mode, Name: optional(opts.name), LLMModel: optional(opts.llmModel),
 		ResearchModel: optional(opts.researchModel), DecisionModel: optional(opts.decisionModel),
-		ResearchFallback: !opts.noResearchFallback, DeepRetry: opts.deep && !opts.noDeep,
+		ResearchFallback: !opts.noResearchFallback,
+	}
+	if opts.deep || opts.noDeep {
+		deep := opts.deep && !opts.noDeep
+		req.DeepRetry = &deep
 	}
 	if opts.categories != "" {
 		spec, err := categories.Load(opts.categories)

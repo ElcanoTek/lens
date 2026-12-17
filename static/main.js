@@ -26,6 +26,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const confirmModalCancel = document.getElementById("confirm-modal-cancel");
   const toastRoot = document.getElementById("toast-root");
   const flashData = document.getElementById("flash-data");
+  // Every POST form carries the session's CSRF token, first (the server
+  // refuses a dashboard POST without it); rows rebuilt here get it too.
+  const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+  const csrfField = `<input type="hidden" name="csrf_token" value="${escapeHtml(csrfMeta ? csrfMeta.content : "")}">`;
 
 // Progress-bar segments carry their width as data-pct and get it applied
 // here through the CSSOM. Inline style attributes would need CSP
@@ -603,20 +607,20 @@ applySegmentWidths(document);
     if (canPrioritize) {
       const upIcon = spriteHref ? `<svg aria-hidden="true"><use href="${escapeHtml(spriteHref)}#arrow-up"></use></svg>` : "↑";
       parts.push(
-        `<form method="post" action="/jobs/${encId}/prioritize">` +
+        `<form method="post" action="/jobs/${encId}/prioritize">${csrfField}` +
         `<button class="icon-action" type="submit" aria-label="${H("Move {0} to front of queue", title)}" title="${H("Run next (move to front of queue)")}">${upIcon}</button></form>`,
       );
     }
     if (canPause) {
       parts.push(
-        `<form method="post" action="/jobs/${encId}/pause">` +
+        `<form method="post" action="/jobs/${encId}/pause">${csrfField}` +
         `<button class="icon-action" type="submit" aria-label="${H("Pause {0}", title)}" title="${H("Pause (keeps progress)")}">` +
         `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg></button></form>`,
       );
     }
     if (canResume) {
       parts.push(
-        `<form method="post" action="/jobs/${encId}/resume">` +
+        `<form method="post" action="/jobs/${encId}/resume">${csrfField}` +
         `<button class="icon-action" type="submit" aria-label="${H("Resume {0}", title)}" title="${H("Resume")}">` +
         `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg></button></form>`,
       );
@@ -624,13 +628,13 @@ applySegmentWidths(document);
     if (isActive) {
       const stopIcon = spriteHref ? `<svg aria-hidden="true"><use href="${escapeHtml(spriteHref)}#stop"></use></svg>` : "■";
       parts.push(
-        `<form method="post" action="/jobs/${encId}/cancel" class="js-confirm-cancel" data-job-id="${escapeHtml(title)}">` +
+        `<form method="post" action="/jobs/${encId}/cancel" class="js-confirm-cancel" data-job-id="${escapeHtml(title)}">${csrfField}` +
         `<button class="icon-action danger" type="submit" aria-label="${H("Cancel {0}", title)}" title="${H("Cancel")}">${stopIcon}</button></form>`,
       );
     } else {
       const trashIcon = spriteHref ? `<svg aria-hidden="true"><use href="${escapeHtml(spriteHref)}#trash"></use></svg>` : "×";
       parts.push(
-        `<form method="post" action="/jobs/${encId}/delete" class="js-confirm-job-delete" data-job-id="${escapeHtml(title)}">` +
+        `<form method="post" action="/jobs/${encId}/delete" class="js-confirm-job-delete" data-job-id="${escapeHtml(title)}">${csrfField}` +
         `<button class="icon-action danger" type="submit" aria-label="${H("Delete {0}", title)}" title="${H("Delete run and results")}">${trashIcon}</button></form>`,
       );
     }
@@ -1022,10 +1026,11 @@ applySegmentWidths(document);
     if (saved && typeof saved === "object") {
       restoreSelect(modelSelect, saved.model);
       restoreSelect(researchModelSelect, saved.researchModel);
-      if (typeof saved.research === "boolean") {
+      // A disabled box means config.json turned that pass off on this Lens.
+      if (typeof saved.research === "boolean" && !researchCheck.disabled) {
         researchCheck.checked = saved.research;
       }
-      if (deepCheck && typeof saved.deep === "boolean") {
+      if (deepCheck && typeof saved.deep === "boolean" && !deepCheck.disabled) {
         deepCheck.checked = saved.deep;
       }
       // Non-default choices restored: open the panel so they're visible,
@@ -1036,8 +1041,8 @@ applySegmentWidths(document);
       if (
         modelSelect.value !== modelSelect.options[0].value ||
         researchModelChanged ||
-        !researchCheck.checked ||
-        (deepCheck && deepCheck.checked)
+        (!researchCheck.checked && !researchCheck.disabled) ||
+        (deepCheck && !deepCheck.disabled && deepCheck.checked !== deepCheck.defaultChecked)
       ) {
         advanced.setAttribute("open", "");
       }
@@ -1045,14 +1050,21 @@ applySegmentWidths(document);
 
     // CTV always researches, even when website fallback is disabled. Keep the
     // model enabled so the browser submits the selected value for either path.
+    // A disabled box is config.json's setting, not the user's choice: keep
+    // whatever they chose before (if anything), never record the disabled
+    // state, so the box follows config.json again once the pass is turned on.
+    const choice = (box, previous) => {
+      if (!box) return undefined;
+      return box.disabled ? previous : box.checked;
+    };
     const save = () => {
       try {
         window.localStorage.setItem(
           storageKey,
           JSON.stringify({
             model: modelSelect.value,
-            research: researchCheck.checked,
-            deep: deepCheck ? deepCheck.checked : undefined,
+            research: choice(researchCheck, saved ? saved.research : undefined),
+            deep: choice(deepCheck, saved ? saved.deep : undefined),
             researchModel: researchModelSelect ? researchModelSelect.value : undefined,
             modelEpoch,
             researchEpoch,

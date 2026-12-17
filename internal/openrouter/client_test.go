@@ -772,3 +772,36 @@ func TestLiveOpenRouterConnection(t *testing.T) {
 		t.Fatal("mode")
 	}
 }
+
+// An unparseable reply is logged with the raw response, whose usage carries
+// the call's billed cost. Every customer view of a run log drops those dumps
+// along with the spend line, keeping the plain-language failure lines.
+func TestRawResponseDumpsLeaveCustomerLogs(t *testing.T) {
+	logs := captureLogs(t)
+	resp, err := pyjson.Decode([]byte(`{"model": "m", "choices": [{"finish_reason": "length", "message": {"content": ""}}], "usage": {"prompt_tokens": 9, "cost": 0.0123456, "cost_details": {"upstream_inference_cost": 0.0123456}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noChoices, _ := pyjson.Decode([]byte(`{"model": "m", "usage": {"cost": 0.0123456}}`))
+	_, err1 := parseClassification(resp.(pyjson.Object), "classify_website")
+	_, err2 := parseCTVClassification(resp.(pyjson.Object))
+	_, err3 := parseClassification(noChoices.(pyjson.Object), "classify_website")
+	if err1 == nil || err2 == nil || err3 == nil {
+		t.Fatalf("parsed an empty reply: %v %v %v", err1, err2, err3)
+	}
+	if !strings.Contains(logs.String(), "0.0123456") {
+		t.Fatalf("the run log on disk should keep the dump: %q", logs.String())
+	}
+	var shown strings.Builder
+	if _, err := cost.CopyWithoutSpend(&shown, strings.NewReader(logs.String())); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(logs.String(), "\n")
+	if got := shown.String(); strings.Contains(got, "0.0123456") || strings.Contains(got, `"cost"`) ||
+		!strings.Contains(got, "Failed to parse classification response") {
+		t.Fatalf("customer log: %q", got)
+	}
+	if got := strings.Join(cost.WithoutSpendLines(lines), "\n"); strings.Contains(got, "0.0123456") {
+		t.Fatalf("live log: %q", got)
+	}
+}

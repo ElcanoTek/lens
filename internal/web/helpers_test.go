@@ -88,6 +88,7 @@ type harness struct {
 	ts      *httptest.Server
 	client  *http.Client
 	auth    *testAuth
+	session string // the client's elcano_auth cookie
 	catalog *fakeCatalog
 	cancel  context.CancelFunc
 }
@@ -130,9 +131,10 @@ func newHarness(t *testing.T, start bool, opts ...harnessOpt) *harness {
 	ts := httptest.NewServer(srv.Handler())
 	jar, _ := cookiejar.New(nil)
 	u, _ := url.Parse(ts.URL)
-	jar.SetCookies(u, []*http.Cookie{{Name: "elcano_auth", Value: a.cookie("tester@elcanotek.com")}})
+	session := a.cookie("tester@elcanotek.com")
+	jar.SetCookies(u, []*http.Cookie{{Name: "elcano_auth", Value: session}})
 	client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	h := &harness{t: t, home: home, dirs: srv.Dirs(), srv: srv, ts: ts, client: client, auth: a, catalog: cat, cancel: cancel}
+	h := &harness{t: t, home: home, dirs: srv.Dirs(), srv: srv, ts: ts, client: client, auth: a, session: session, catalog: cat, cancel: cancel}
 	t.Cleanup(func() {
 		ts.Close()
 		cancel()
@@ -176,9 +178,16 @@ func (h *harness) get(path string) (reply, string) {
 	return h.send(http.MethodGet, path, nil, "")
 }
 
+// csrf is the signed-in client's dashboard form token.
+func (h *harness) csrf() string {
+	return auth.ElcanoCSRFToken(h.session)
+}
+
+// postForm posts a dashboard form with the page's CSRF token, as the
+// browser does.
 func (h *harness) postForm(path string, values url.Values) reply {
 	h.t.Helper()
-	r, _ := h.send(http.MethodPost, path, strings.NewReader(values.Encode()), "application/x-www-form-urlencoded")
+	r, _ := h.send(http.MethodPost, path, strings.NewReader(withToken(values, h.csrf()).Encode()), "application/x-www-form-urlencoded")
 	return r
 }
 
