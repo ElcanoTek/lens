@@ -1106,7 +1106,8 @@ func TestSecureAppDirMarksABinaryItTookFromAnotherAccount(t *testing.T) {
 
 	for name, spoil := range map[string]func(app string) error{
 		"world-writable binary":  func(app string) error { return os.Chmod(filepath.Join(app, "bin/lens"), 0o777) },
-		"group-writable app dir": func(app string) error { return os.Chmod(app, 0o775) },
+		"world-writable app dir": func(app string) error { return os.Chmod(app, 0o777) },
+		"world-writable bin dir": func(app string) error { return os.Chmod(filepath.Join(app, "bin"), 0o777) },
 		"linked binary": func(app string) error {
 			bin := filepath.Join(app, "bin/lens")
 			elsewhere := filepath.Join(t.TempDir(), "lens")
@@ -1261,5 +1262,126 @@ func TestSecureAppDirGivesHardLinkedVenvFilesTheirOwnCopy(t *testing.T) {
 	}
 	if leftovers, _ := filepath.Glob(venvFile + ".unshare.*"); len(leftovers) != 0 {
 		t.Fatalf("left %v", leftovers)
+	}
+}
+
+// A setuid file the service planted in a Python-era .venv, hard-linked so it
+// takes the copy path, must not become a setuid binary of root's: the copy
+// never carries a special bit or group/other write, and neither does any
+// other file the take gives to root.
+func TestSecureAppDirNeverLeavesASpecialBitOnATakenFile(t *testing.T) {
+	app := t.TempDir()
+	other := filepath.Join(app, ".cache/pwn")
+	write(t, other, "#!/bin/sh\nid\n", 0o755)
+	if err := os.Chmod(other, 0o777|os.ModeSetuid); err != nil {
+		t.Fatal(err)
+	}
+	pwn := filepath.Join(app, ".venv/bin/pwn")
+	if err := os.MkdirAll(filepath.Dir(pwn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(other, pwn); err != nil {
+		t.Fatalf("fixture: hard link: %v", err)
+	}
+	plain := filepath.Join(app, "static/tool")
+	write(t, plain, "#!/bin/sh\n", 0o755)
+	if err := os.Chmod(plain, 0o755|os.ModeSetuid|os.ModeSetgid|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{pwn, plain} {
+		if fi, err := os.Lstat(f); err != nil || fi.Mode()&os.ModeSetuid == 0 {
+			t.Fatalf("fixture: %s has no setuid bit (%v)", f, err)
+		}
+	}
+	r := bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app})
+	if r.code != 0 {
+		t.Fatalf("%d %s", r.code, r.stderr)
+	}
+	for _, f := range []string{pwn, plain} {
+		fi, err := os.Lstat(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || fi.Mode().Perm()&0o022 != 0 {
+			t.Fatalf("%s is %v after the take", f, fi.Mode())
+		}
+	}
+	if fi, err := os.Lstat(other); err != nil || fi.Mode()&os.ModeSetuid == 0 {
+		t.Fatalf("the service's own name was changed: %v %v", fi.Mode(), err)
+	}
+}
+
+// A release root unpacked or built under umask 0002 is group-writable by
+// root's own group: still root's alone, so lens_secure_app_dir after the
+// swap must not mark its bin/lens as the service's.
+func TestSecureAppDirTrustsABinWritableOnlyByTheOwnersGroup(t *testing.T) {
+	app := t.TempDir()
+	write(t, filepath.Join(app, "bin/lens"), "#!/bin/sh\n", 0o775)
+	for _, p := range []string{app, filepath.Join(app, "bin"), filepath.Join(app, "bin/lens")} {
+		if err := os.Chmod(p, 0o775); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app})
+	if r.code != 0 {
+		t.Fatalf("%d %s", r.code, r.stderr)
+	}
+	if exists(filepath.Join(app, "bin/.service-owned")) {
+		t.Fatal("marked a binary its own owner's group could write as the service's")
+	}
+}
+
+// LENS_APP_DIR=/opt/lens/ must not make the take walk into the service's
+// directories: find spells their entries /opt/lens/managed-files, so the
+// prune patterns must too.
+func TestSecureAppDirWithATrailingSlashLeavesTheServiceDirsAlone(t *testing.T) {
+	app := t.TempDir()
+	upload := filepath.Join(app, "managed-files/inputs/list.csv")
+	podman := filepath.Join(app, ".local/share/containers/x")
+	write(t, upload, "a", 0o666)
+	write(t, podman, "b", 0o666)
+	for _, f := range []string{upload, podman} {
+		if err := os.Chmod(f, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := bash(t, `source "$1"; lens_secure_app_dir "$2" "$(id -un)" "$(id -un):$(id -gn)"`, []string{lib(t), app + "//"})
+	if r.code != 0 {
+		t.Fatalf("%d %s", r.code, r.stderr)
+	}
+	for _, f := range []string{upload, podman} {
+		if got := modeOf(t, f); got != 0o666 {
+			t.Fatalf("%s changed to %v: the take walked into a service directory", f, got)
+		}
+	}
+}
+
+// The copy itself must never carry a special bit or group/other write: as
+// root, chown skips a file that is already root's, so a setuid bit copied by
+// cp --preserve=mode would survive the rest of the take.
+func TestUnshareFileCopiesNoSpecialBits(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "other")
+	write(t, other, "#!/bin/sh\nid\n", 0o755)
+	if err := os.Chmod(other, 0o777|os.ModeSetuid|os.ModeSetgid|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "file")
+	if err := os.Link(other, file); err != nil {
+		t.Fatalf("fixture: hard link: %v", err)
+	}
+	r := bash(t, `source "$1"; lens_unshare_file "$2"`, []string{lib(t), file})
+	if r.code != 0 {
+		t.Fatalf("%d %s", r.code, r.stderr)
+	}
+	fi, err := os.Lstat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode() != 0o755 || readFile(t, file) != "#!/bin/sh\nid\n" {
+		t.Fatalf("copy is %v", fi.Mode())
+	}
+	if oi, err := os.Lstat(other); err != nil || os.SameFile(fi, oi) || oi.Mode()&os.ModeSetuid == 0 {
+		t.Fatalf("the other name changed or is still shared: %v", err)
 	}
 }

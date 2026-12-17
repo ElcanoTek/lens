@@ -547,3 +547,49 @@ func TestExistingTargetRefusesAHardLinkedSideFile(t *testing.T) {
 		t.Fatalf("victim mode changed to %v", modeOf(t, victim))
 	}
 }
+
+// lens serve exits on SIGTERM without closing its store, so a stopped
+// central-auth box keeps access.db-wal (with committed rows not yet in
+// access.db) and access.db-shm on disk. The check of the existing database
+// must accept that, and the rows in the WAL must survive.
+func TestExistingTargetWithAWALLeftOnDiskIsAccepted(t *testing.T) {
+	_, target := migratePaths(t)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(t.TempDir(), "access.db")
+	db, err := sql.Open("sqlite", live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{"PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0",
+		"CREATE TABLE state (marker TEXT NOT NULL)", "INSERT INTO state(marker) VALUES ('in-the-wal')"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The files as a process killed without Close leaves them.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		raw, err := os.ReadFile(live + suffix)
+		if err != nil {
+			t.Fatalf("fixture: %s: %v", suffix, err)
+		}
+		if err := os.WriteFile(target+suffix, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+	if fi, err := os.Stat(target + "-wal"); err != nil || fi.Size() == 0 {
+		t.Fatalf("fixture: no WAL left on disk (%v)", err)
+	}
+	if migrated, err := MigrateAccessDatabase(context.Background(), filepath.Join(t.TempDir(), "absent.db"), target, os.Getuid(), os.Getgid()); err != nil || migrated {
+		t.Fatalf("migrate %v %v", migrated, err)
+	}
+	if fi, err := os.Stat(target + "-wal"); err != nil || fi.Size() == 0 {
+		t.Fatalf("the WAL on disk was changed or removed (%v)", err)
+	}
+	if got := readMarker(t, target); got != "in-the-wal" {
+		t.Fatalf("marker = %q", got)
+	}
+}

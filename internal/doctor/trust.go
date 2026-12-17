@@ -99,6 +99,7 @@ func fileInfo(fi os.FileInfo) FileInfo {
 	out := FileInfo{Mode: fi.Mode(), IsDir: fi.IsDir(), UID: -1, GID: -1}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 		out.UID, out.GID = int(st.Uid), int(st.Gid)
+		out.Nlink = uint64(st.Nlink) //nolint:unconvert // uint32 on some platforms
 	}
 	return out
 }

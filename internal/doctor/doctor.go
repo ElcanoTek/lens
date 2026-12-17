@@ -422,16 +422,29 @@ func (d *diagnosis) dbPerms(name, path string, fi FileInfo, acct Account) {
 			"remove it and restore the database from a backup (do not chown or chmod it)", false)
 		return
 	}
-	// A link above it (LENS_ACCESS_DB=/var/lib/lens/sub/x with sub -> /etc)
-	// would carry a chown remedy into another directory just the same.
-	dir := filepath.Clean(filepath.Dir(path))
-	if resolved, err := filepath.EvalSymlinks(dir); err != nil || resolved != dir {
-		d.add(name, false, "", path+" is reached through a symlink ("+dir+" is not a real directory); "+
-			"point it at a real path under /var/lib/lens (do not chown or chmod it)", false)
+	// chown changes the inode, whatever name reaches it: one with another
+	// name could be a host file the service linked in.
+	if fi.Nlink > 1 {
+		d.add(name, false, "", fmt.Sprintf("%s has %d hard links; restore the database from a backup into a fresh file "+
+			"(do not chown or chmod it)", path, fi.Nlink), false)
 		return
 	}
 	if fi.UID != acct.UID || fi.Mode&0o600 != 0o600 {
-		d.add(name, false, "", fmt.Sprintf("chown %[1]s:%[1]s %[2]s && chmod 600 %[2]s; the service must read and write it", d.opts.User, path), false)
+		// A step the service could repoint (LENS_ACCESS_DB=/var/lib/lens/sub/x
+		// with sub -> /etc) would carry this chown into another directory.
+		// Links root owns in directories only root writes (/var ->
+		// /private/var) are fine.
+		dir := filepath.Clean(filepath.Dir(path))
+		if _, found, err := serviceReplaceablePath(dir, acct); err != nil || found != "" {
+			reason := found + " can be replaced by " + d.opts.User
+			if err != nil {
+				reason = "its directory cannot be checked: " + err.Error()
+			}
+			d.add(name, false, "", path+" is reached through a path the service can change ("+reason+"); "+
+				"point it at a file directly in /var/lib/lens (do not chown or chmod it)", false)
+			return
+		}
+		d.add(name, false, "", fmt.Sprintf("chown -h %[1]s:%[1]s %[2]s && chmod 600 %[2]s; the service must read and write it", d.opts.User, path), false)
 		return
 	}
 	d.add(name, fi.Mode&0o077 == 0, "owned by "+d.opts.User+", private",
@@ -712,20 +725,32 @@ func (d *diagnosis) managedFiles() {
 	if err != nil {
 		return
 	}
-	var missing, foreign []string
+	// These are the service's directories: Lstat, so a link it planted in
+	// place of one is reported rather than followed, and never a chown -R,
+	// which as root would follow whatever the service put inside.
+	var missing, foreign, replaced []string
 	for _, sub := range []string{"", "inputs", "outputs", "spool"} {
 		p := d.app("managed-files", sub)
-		fi, err := d.h.Stat(p)
+		fi, err := d.h.Lstat(p)
 		switch {
 		case err != nil:
 			missing = append(missing, p)
-		case !fi.IsDir || fi.UID != acct.UID:
+		case fi.Mode&fs.ModeSymlink != 0 || !fi.IsDir:
+			replaced = append(replaced, p)
+		case fi.UID != acct.UID:
 			foreign = append(foreign, p)
 		}
 	}
+	if len(replaced) > 0 {
+		d.add("managed-files", false, "",
+			"Not a directory (a symlink or file stands in its place): "+strings.Join(replaced, ", ")+
+				"; inspect and move it aside, then lens restart recreates it (do not chown it)", false)
+		return
+	}
 	if len(foreign) > 0 {
 		d.add("managed-files", false, "",
-			fmt.Sprintf("chown -R %[1]s:%[1]s %[2]s; not owned by %[1]s: %[3]s", d.opts.User, d.app("managed-files"), strings.Join(foreign, ", ")), false)
+			fmt.Sprintf("chown -h %[1]s:%[1]s %[2]s; not owned by %[1]s (these directories only; never change ownership recursively inside managed-files)",
+				d.opts.User, strings.Join(foreign, " ")), false)
 		return
 	}
 	d.add("managed-files", len(missing) == 0, "inputs, outputs and spool owned by "+d.opts.User,

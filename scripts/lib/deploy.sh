@@ -95,6 +95,14 @@ lens_claim_source_tree() {
 # belongs to root; see lens_secure_app_dir.
 LENS_SERVICE_DIRS=(managed-files .local .config .cache)
 
+# lens_strip_slashes PATH: PATH without trailing slashes (/ stays /), the
+# spelling find uses for the entries under it.
+lens_strip_slashes() {
+  local p="$1"
+  while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done
+  printf '%s\n' "$p"
+}
+
 # lens_secure_app_dir APP USER OWNER — make $APP_DIR root's: APP itself OWNER
 # (root:root in production), mode 0755, so the service user can no longer
 # add, rename or replace anything directly in it, and root can then open
@@ -108,7 +116,8 @@ LENS_SERVICE_DIRS=(managed-files .local .config .cache)
 # those names is a symlink or not a directory. Idempotent; bootstrap.sh and
 # update.sh run it before anything else touches $APP_DIR.
 lens_secure_app_dir() {
-  local app="$1" user="$2" owner="$3" gid name path bin_trusted=1
+  local app user="$2" owner="$3" gid name path bin_trusted=1
+  app="$(lens_strip_slashes "$1")"
   gid="$(id -g "$user")" || return
   if [[ -L "$app" || ! -d "$app" ]]; then
     echo "$app is not a directory" >&2
@@ -148,13 +157,17 @@ LENS_SERVICE_OWNED_MARKER=.service-owned
 # bin/ is a link or writable by group or world, and no marker says otherwise.
 # No bin/ at all is trusted: there is nothing to run.
 lens_release_bin_trusted() {
-  local app="$1" owner="$2" uid found
-  uid="$(id -u "${owner%%:*}")" || return
+  local app="$1" owner="$2" uid gid found
+  uid="$(id -u "${owner%%:*}")" && gid="$(id -g "${owner%%:*}")" || return
   [[ -e "$app/bin" || -L "$app/bin" ]] || return 0
   [[ ! -L "$app/bin" && -d "$app/bin" ]] || return 1
   [[ ! -e "$app/bin/$LENS_SERVICE_OWNED_MARKER" && ! -L "$app/bin/$LENS_SERVICE_OWNED_MARKER" ]] || return 1
-  [[ "$(stat -c %u -- "$app")" == "$uid" ]] && (( (8#$(stat -c %a -- "$app") & 8#022) == 0 )) || return 1
-  found="$(find -P "$app/bin" \( ! -uid "$uid" -o -type l -o -perm /022 \) -print -quit)" || return 1
+  # Group write counts only for a group other than OWNER's own (root's, in
+  # production), the same rule lens_take_release_files checks by: a release
+  # root built or unpacked under umask 0002 is 0775 and still root's alone.
+  found="$(find -P "$app" -maxdepth 0 \( ! -uid "$uid" -o -perm -0002 -o \( -perm -0020 ! -gid "$gid" \) \) -print -quit)" || return 1
+  [[ -z "$found" ]] || return 1
+  found="$(find -P "$app/bin" \( ! -uid "$uid" -o -type l -o -perm -0002 -o \( -perm -0020 ! -gid "$gid" \) \) -print -quit)" || return 1
   [[ -z "$found" ]]
 }
 
@@ -186,7 +199,10 @@ lens_mark_bin_service_owned() {
 # the service's cache: each of those gets a fresh copy of its own, and the
 # other name is never touched.
 lens_take_release_files() {
-  local app="$1" owner="$2" uid gid found name f
+  local app owner="$2" uid gid found name f
+  # find names children "$app/x" whatever slashes "$app" ends in, so the
+  # prune patterns below must be built from the same spelling.
+  app="$(lens_strip_slashes "$1")"
   uid="$(id -u "${owner%%:*}")" && gid="$(id -g "${owner%%:*}")" || return
   local release=(-mindepth 1 -maxdepth 1) state=()
   for name in "${LENS_SERVICE_DIRS[@]}" '.env*' config.json data input.csv output.csv progress.json '*.log'; do
@@ -221,11 +237,14 @@ lens_take_release_files() {
     echo "refusing to continue: $found has another hard link, which no release file has; inspect it and remove the other name" >&2
     return 1
   fi
-  # Links get only the chown (-h): chmod would follow one.
+  # Links get only the chown (-h): chmod would follow one. A file the
+  # service wrote never keeps a setuid, setgid or sticky bit once it is
+  # root's: the kernel clears setuid on chown only when the owner changes.
   find -P "$app" "${walk[@]}" ! -type d -exec chown -h -- "$owner" {} + || return
-  find -P "$app" "${walk[@]}" ! -type d ! -type l -exec chmod go-w -- {} + || return
+  find -P "$app" "${walk[@]}" ! -type d ! -type l -exec chmod go-w,ug-s,-t -- {} + || return
   found="$(find -P "$app" "${walk[@]}" \
-    \( ! -uid "$uid" -o \( ! -type l \( -perm -0002 -o \( -perm -0020 ! -gid "$gid" \) \) \) \) -print -quit)" \
+    \( ! -uid "$uid" -o \( ! -type l \( -perm -0002 -o \( -perm -0020 ! -gid "$gid" \) \) \) \
+       -o \( ! -type d ! -type l -perm /7000 \) \) -print -quit)" \
     || { echo "could not check the ownership of the release files in $app" >&2; return 1; }
   if [[ -n "$found" ]]; then
     echo "refusing to continue: $found in $app is still another account's or writable by one; inspect it" >&2
@@ -233,14 +252,21 @@ lens_take_release_files() {
   fi
 }
 
-# lens_unshare_file FILE: replace FILE with a copy of its own (same content,
-# mode and times; owner the caller), leaving the inode its other names share
-# untouched. Only in a directory the caller alone can write: the copy's name
-# is created exclusively and renamed over FILE there.
+# lens_unshare_file FILE: replace FILE with a copy of its own (same content
+# and times; owner the caller), leaving the inode its other names share
+# untouched. The content is another account's, so the copy never carries a
+# setuid, setgid or sticky bit or group/other write, not even for a moment:
+# it is created 0600 (mktemp), filled without copying the mode, and only then
+# given the original's permission bits masked to 0755. Only in a directory
+# the caller alone can write: the copy's name is created exclusively and
+# renamed over FILE there.
 lens_unshare_file() {
-  local file="$1" copy
+  local file="$1" copy mode
+  mode="$(stat -c %a -- "$file")" || return
   copy="$(mktemp -- "$file.unshare.XXXXXX")" || return
-  if cp --preserve=mode,timestamps -- "$file" "$copy" && mv -fT -- "$copy" "$file"; then
+  if cp --preserve=timestamps --no-preserve=mode -- "$file" "$copy" &&
+     chmod "$(printf '%o' $(( 8#$mode & 8#0755 )))" -- "$copy" &&
+     mv -fT -- "$copy" "$file"; then
     return 0
   fi
   rm -f -- "$copy"

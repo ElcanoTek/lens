@@ -473,7 +473,7 @@ func TestAuthDatabases(t *testing.T) {
 		t.Fatalf("private access-db = %+v", c)
 	}
 	f.acct = &Account{UID: os.Getuid() + 1}
-	if c := diag()["access-db"]; c.Status != StatusFail || !strings.Contains(c.Detail, "chown lens:lens "+db) {
+	if c := diag()["access-db"]; c.Status != StatusFail || !strings.Contains(c.Detail, "chown -h lens:lens "+db) {
 		t.Fatalf("foreign access-db = %+v", c)
 	}
 }
@@ -507,8 +507,37 @@ func TestManagedFilesAndJobs(t *testing.T) {
 		t.Fatalf("corrupt jobs = %+v", j)
 	}
 	f.acct = &Account{UID: os.Getuid() + 1}
-	if m := diag()["managed-files"]; m.Status != StatusFail || !strings.Contains(m.Detail, "chown -R lens:lens") {
+	if m := diag()["managed-files"]; m.Status != StatusFail || !strings.Contains(m.Detail, "chown -h lens:lens "+filepath.Join(app, "managed-files")) ||
+		strings.Contains(m.Detail, "chown -R") {
 		t.Fatalf("foreign managed-files = %+v", m)
+	}
+}
+
+// managed-files is the service's: a link it planted in place of spool (to
+// /etc, or to a directory of its own) is reported, not followed, and never
+// earns a chown, let alone chown -R.
+func TestManagedFilesFlagsALinkInsteadOfFollowingIt(t *testing.T) {
+	for _, target := range []string{"own", "foreign"} {
+		app := t.TempDir()
+		for _, sub := range []string{"inputs", "outputs"} {
+			if err := os.MkdirAll(filepath.Join(app, "managed-files", sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		elsewhere := t.TempDir()
+		if err := os.Symlink(elsewhere, filepath.Join(app, "managed-files/spool")); err != nil {
+			t.Fatal(err)
+		}
+		f := &fakeHost{acct: selfAccount()}
+		if target == "foreign" {
+			// What the link points at is someone else's, as /etc would be.
+			f.acct = &Account{UID: os.Getuid() + 1}
+		}
+		m := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))["managed-files"]
+		if m.Status != StatusFail || !strings.Contains(m.Detail, filepath.Join(app, "managed-files/spool")) ||
+			!strings.Contains(m.Detail, "symlink") || strings.Contains(m.Detail, "chown -") {
+			t.Fatalf("%s: managed-files = %+v", target, m)
+		}
 	}
 }
 
@@ -1048,7 +1077,12 @@ func TestDoctorGivesNoChownRemedyThroughALinkedDirectory(t *testing.T) {
 	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("k"), 32))
 	etc := t.TempDir()
 	writeFile(t, filepath.Join(etc, "shadow"), "root:x\n", 0o640)
+	// The state directory is the service's to write (world-writable here,
+	// as the service account is not this test's), so it could repoint sub.
 	state := t.TempDir()
+	if err := os.Chmod(state, 0o777); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(etc, filepath.Join(state, "sub")); err != nil {
 		t.Fatal(err)
 	}
@@ -1059,7 +1093,37 @@ func TestDoctorGivesNoChownRemedyThroughALinkedDirectory(t *testing.T) {
 	// Another account, so the real file's owner would earn a chown remedy.
 	f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
 	c := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))["access-db"]
-	if c.Status != StatusFail || strings.Contains(c.Detail, "chown lens") || !strings.Contains(c.Detail, "through a symlink") {
+	if c.Status != StatusFail || strings.Contains(c.Detail, "chown") && !strings.Contains(c.Detail, "do not chown") ||
+		!strings.Contains(c.Detail, "can be replaced by lens") {
 		t.Fatalf("access-db = %+v", c)
+	}
+	// A link in a directory the service cannot write (root's /var ->
+	// /private/var) is not the service's to repoint: the remedy stands.
+	if err := os.Chmod(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c = byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))["access-db"]
+	if c.Status != StatusFail || !strings.Contains(c.Detail, "chown -h lens:lens "+db) {
+		t.Fatalf("access-db through a link only root controls = %+v", c)
+	}
+}
+
+// chown acts on the inode: a database with another hard link (a host file
+// the service linked in where fs.protected_hardlinks is off) never earns one.
+func TestDoctorGivesNoChownRemedyForAHardLinkedDatabase(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("k"), 32))
+	victim := filepath.Join(t.TempDir(), "shadow")
+	writeFile(t, victim, "root:x\n", 0o640)
+	db := filepath.Join(t.TempDir(), "api_tokens.db")
+	if err := os.Link(victim, db); err != nil {
+		t.Fatalf("fixture: hard link: %v", err)
+	}
+	app := t.TempDir()
+	writeFile(t, filepath.Join(app, ".env"), "LENS_AUTH_MODE=central\nOPENROUTER_API_KEY=a\nAUTH_SIGNING_PUBKEY="+key+
+		"\nLENS_API_TOKEN_DB="+db+"\n", 0o600)
+	f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
+	c := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))["token-db"]
+	if c.Status != StatusFail || !strings.Contains(c.Detail, "hard links") || strings.Contains(c.Detail, "chown -h") {
+		t.Fatalf("token-db = %+v", c)
 	}
 }

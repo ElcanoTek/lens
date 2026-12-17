@@ -582,7 +582,12 @@ directory is not sticky. So:
   job queue and `config.json` without following a link or blocking on a
   FIFO, and flags a link in place of `.env` or a database, or in a database's
   directory, instead of printing a `chown` that would act on the link's
-  target. `migrate-access-db` refuses to re-own a database, `-wal` or `-shm`
+  target. A database with another hard link, or reached through a step the
+  service could repoint, gets no `chown` remedy either, and the one it does
+  print uses `chown -h`. A link or file in place of `managed-files` or its
+  `inputs`, `outputs` or `spool` is reported, and the remedy for a directory
+  root owns is a `chown -h` of that directory only, never `chown -R`.
+  `migrate-access-db` refuses to re-own a database, `-wal` or `-shm`
   file with another hard link.
 - `/var/lib/lens` is the service's (`lens:lens 0750`). `migrate-access-db`
   (root, during bootstrap and update) reads the legacy database, checks an
@@ -617,6 +622,18 @@ binary, and the update's swap (or bootstrap) replaces `bin/` and the marker.
 No release ships a symlink directly in `/opt/lens`, so the update refuses one
 there (a planted `bin` or `.venv` link) before changing anything, and
 rollback never installs a `bin/lens` reached through a link as the CLI.
+The service keeps running while the update takes the release files, so it
+takes every directory first, each parent before its children, and only then
+looks at the files. A release file with another hard link is refused, since
+`chown` and `chmod` would change the file behind its other name too. The
+exception is a Python-era `.venv`, which uv built by hard-linking files from
+the service's cache: each of those gets a copy of its own, and the cache is
+left as it was. No file root takes keeps a setuid, setgid or sticky bit,
+and the copy never has one even for a moment, so content the service wrote
+can never become a setuid-root program. Group write counts as another
+account's only for a group other than root's, so a release built or
+unpacked under umask 0002 is not marked as the service's. A trailing slash
+on `LENS_APP_DIR` is dropped before anything uses it.
 `managed-files`, `data/`, `.env`, `config.json` and run files keep their
 owner, path and contents. The
 update refuses to continue, with the live install untouched, when `.env`, or

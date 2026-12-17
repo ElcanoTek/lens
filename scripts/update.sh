@@ -17,6 +17,9 @@ set -euo pipefail
 
 SRC_DIR="${SRC_DIR:-${LENS_SRC_DIR:-/opt/lens-src}}"
 APP_DIR="${APP_DIR:-${LENS_APP_DIR:-/opt/lens}}"
+# No trailing slash: ${APP_DIR}.staging.* and .rollback.* must sit beside
+# APP_DIR, not inside it, and find's prune patterns use this spelling.
+while [[ "$APP_DIR" == */ && "$APP_DIR" != / ]]; do APP_DIR="${APP_DIR%/}"; done
 APP_USER="${APP_USER:-lens}"
 CLI_TARGET="${LENS_CLI_TARGET:-/usr/local/bin/lens}"
 # Host locations. The overrides exist for internal/deploytest, which runs

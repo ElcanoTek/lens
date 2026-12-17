@@ -32,6 +32,8 @@ set -euo pipefail
 if [[ ! -t 0 && -t 1 ]]; then exec </dev/tty; fi
 
 APP_DIR="${APP_DIR:-/opt/lens}"
+# No trailing slash (see update.sh).
+while [[ "$APP_DIR" == */ && "$APP_DIR" != / ]]; do APP_DIR="${APP_DIR%/}"; done
 APP_USER="${APP_USER:-lens}"
 SRC_DIR="${SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 INSTALL_SRC_DIR="${LENS_SRC_DIR:-/opt/lens-src}"

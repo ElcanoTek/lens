@@ -41,6 +41,8 @@ type FileInfo struct {
 	UID   int
 	GID   int
 	IsDir bool
+	// Nlink is the hard-link count; 0 when unknown (fake hosts).
+	Nlink uint64
 }
 
 // Host is every side effect-free dependency on the machine. Zero fields fall
