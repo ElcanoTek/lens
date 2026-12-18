@@ -120,6 +120,77 @@ func TestBootstrapSharesUpdatesRootPathRules(t *testing.T) {
 	}
 }
 
+// A bootstrap re-run takes back from .env only the keys it writes there
+// (LENS_ENV_KEYS). .env is the service's file, and root's own settings share
+// its LENS_ prefix: a .env naming LENS_DEPLOY_TMP once made root chmod 0700
+// whatever directory it named, and LENS_HOSTS_FILE or LENS_RELEASE_IDENTITY
+// would steer the hosts file root edits or the signer it trusts.
+func TestBootstrapReadsBackOnlyTheKeysItWrites(t *testing.T) {
+	requireTools(t, "mkdir", "chmod", "mktemp", "stat")
+	src := read(t, "scripts/bootstrap.sh")
+	if !strings.Contains(src, `"$LENS_BIN" env set "$ENV_FILE" "${LENS_ENV_KEYS[@]}"`) {
+		t.Fatal("bootstrap.sh writes back a key list other than LENS_ENV_KEYS")
+	}
+	block := between(t, src, `if [[ -f "$ENV_FILE" ]]; then`, "\n# Unified auth")
+
+	dir := t.TempDir()
+	ownTmp := filepath.Join(dir, "deploy-tmp")
+	standIn := filepath.Join(dir, "etc") // what .env's LENS_DEPLOY_TMP names
+	if err := os.Mkdir(standIn, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pairs := [][2]string{
+		{"AUTH_SIGNING_PUBKEY", "pk"},
+		{"OPENROUTER_API_KEY", "sk-test"},
+		{"LENS_AUTH_MODE", "central"},
+		{"AUTH_LOGIN_URL", "https://login.example"},
+		{"LENS_DEPLOY_TMP", standIn},
+		{"LENS_HOSTS_FILE", filepath.Join(dir, "hosts")},
+		{"LENS_RELEASE_IDENTITY", "https://github.com/attacker/x"},
+		{"LENS_ENV_KEYS", "LENS_HOSTS_FILE"},
+	}
+	var dump strings.Builder
+	for _, kv := range pairs {
+		dump.WriteString("printf '%s\\000%s\\000' '" + kv[0] + "' '" + kv[1] + "'\n")
+	}
+	stub(t, dir, "lens", `[ "$1 $2" = "env dump0" ] || exit 2`+"\n"+dump.String())
+	write(t, filepath.Join(dir, ".env"), "# read through the stub\n", 0o600)
+
+	script := `. "$1"
+info() { :; }
+ENV_FILE="$2/.env" LENS_BIN="$2/lens"
+` + block + `
+f="$(lens_mktemp)"
+printf 'tmp=%s\n' "$f"
+printf 'standin=%s\n' "$(stat -c %a "$3")"
+for k in AUTH_SIGNING_PUBKEY OPENROUTER_API_KEY LENS_AUTH_MODE AUTH_LOGIN_URL LENS_DEPLOY_TMP LENS_HOSTS_FILE LENS_RELEASE_IDENTITY; do
+  printf '%s=%s\n' "$k" "$(printenv "$k" || true)"
+done
+printf 'signin=%s\n' "${SIGNIN_LOGIN_URL-}"
+`
+	r := bash(t, script, []string{lib(t), dir, standIn},
+		env("PATH="+os.Getenv("PATH"), "HOME="+dir, "LENS_DEPLOY_TMP="+ownTmp))
+	if r.code != 0 {
+		t.Fatalf("import failed (%d): %s", r.code, r.stderr)
+	}
+	for _, want := range []string{
+		"tmp=" + ownTmp + "/",
+		"standin=755",
+		"AUTH_SIGNING_PUBKEY=pk",
+		"OPENROUTER_API_KEY=sk-test",
+		"LENS_AUTH_MODE=central",
+		"AUTH_LOGIN_URL=\n",
+		"LENS_DEPLOY_TMP=" + ownTmp + "\n",
+		"LENS_HOSTS_FILE=\n",
+		"LENS_RELEASE_IDENTITY=\n",
+		"signin=https://login.example",
+	} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("after the import, want %q in:\n%s", want, r.stdout)
+		}
+	}
+}
+
 // No root script makes a temp file in the shared temp dir: every bare mktemp
 // goes through lens_mktemp, and the rest name a directory beside $APP_DIR.
 func TestRootScriptsMakeNoSharedTempFiles(t *testing.T) {

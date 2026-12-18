@@ -132,7 +132,7 @@ signin_target() {
   if [[ "${LENS_AUTH_MODE:-}" == central ]]; then
     printf 'central Auth at %s' "${AUTH_ISSUER_URL:-(AUTH_ISSUER_URL unset)}"
   else
-    printf 'the auth service at %s' "${AUTH_LOGIN_URL:-https://auth.elcanotek.com}"
+    printf 'the auth service at %s' "${AUTH_LOGIN_URL:-${SIGNIN_LOGIN_URL:-https://auth.elcanotek.com}}"
   fi
 }
 
@@ -310,11 +310,10 @@ ok "built: $("$LENS_BIN" --version 2>/dev/null || echo "$LENS_BIN")"
 step "4/7  Configuring the instance"
 if [[ -f "$ENV_FILE" ]]; then
   info "found existing $ENV_FILE — re-using values"
-  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    # Load known configuration only, never execute .env as a root shell script.
-    case "$key" in AUTH_*|LENS_*|OPENROUTER_API_KEY|TYPESAFE_API_KEY) export "$key=$value" ;; esac
-  done < <("$LENS_BIN" env dump0 "$ENV_FILE")
+  # Only the keys this script writes back below (LENS_ENV_KEYS): .env is the
+  # service's file, and root's own LENS_* settings must not come from it.
+  lens_env_import "$LENS_BIN" "$ENV_FILE"
+  SIGNIN_LOGIN_URL="$(lens_env_value "$LENS_BIN" "$ENV_FILE" AUTH_LOGIN_URL)"
 fi
 
 # Unified auth: Lens verifies the elcano_auth cookie minted by the auth
@@ -370,10 +369,7 @@ export AUTH_ISSUER_URL="${AUTH_ISSUER_URL:-}" LENS_PUBLIC_URL="${LENS_PUBLIC_URL
 export AUTH_CLIENT_ID="${AUTH_CLIENT_ID:-}" AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET:-}"
 # Merge only the configured keys; retain custom settings and comments on rerun.
 # Values travel through the environment, never argv (ps would show them).
-"$LENS_BIN" env set "$ENV_FILE" AUTH_SIGNING_PUBKEY LENS_AUTH_MODE LENS_SESSION_SECRET \
-  LENS_ACCESS_DB OPENROUTER_API_KEY TYPESAFE_API_KEY AUTH_ISSUER_URL \
-  LENS_PUBLIC_URL AUTH_CLIENT_ID AUTH_CLIENT_SECRET \
-  || die "could not write $ENV_FILE"
+"$LENS_BIN" env set "$ENV_FILE" "${LENS_ENV_KEYS[@]}" || die "could not write $ENV_FILE"
 chown "$APP_USER:$APP_USER" "$ENV_FILE"
 # Owner-only: the file carries the session secret, the central-auth client
 # secret, and the OpenRouter key.

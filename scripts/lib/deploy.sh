@@ -122,6 +122,38 @@ lens_mktemp() {
   mktemp -p "$dir" "$@"
 }
 
+# The .env keys bootstrap writes, and the only ones a re-run reads back
+# (F-127 redesign R7). .env is the service's file, and root's own settings
+# share its LENS_ prefix (LENS_DEPLOY_TMP, LENS_HOSTS_FILE, LENS_CADDY_TARGET,
+# LENS_RELEASE_*, ...), so root never imports that namespace: a key this
+# list does not name is never taken from .env, however it is spelled.
+LENS_ENV_KEYS=(AUTH_SIGNING_PUBKEY LENS_AUTH_MODE LENS_SESSION_SECRET LENS_ACCESS_DB
+  OPENROUTER_API_KEY TYPESAFE_API_KEY AUTH_ISSUER_URL LENS_PUBLIC_URL
+  AUTH_CLIENT_ID AUTH_CLIENT_SECRET)
+
+# lens_env_import LENS_BIN FILE: export FILE's values for LENS_ENV_KEYS, read
+# with `lens env dump0` (KEY\0VALUE\0, so .env is never run as a root shell
+# script). Every other key is ignored.
+lens_env_import() {
+  local bin="$1" file="$2" key value known
+  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    for known in "${LENS_ENV_KEYS[@]}"; do
+      if [[ "$key" == "$known" ]]; then export "$known=$value"; break; fi
+    done
+  done < <("$bin" env dump0 "$file")
+  return 0
+}
+
+# lens_env_value LENS_BIN FILE KEY: print FILE's value for KEY without
+# putting it in the environment (bootstrap's summary names the sign-in URL).
+lens_env_value() {
+  local bin="$1" file="$2" want="$3" key value
+  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    if [[ "$key" == "$want" ]]; then printf '%s' "$value"; return 0; fi
+  done < <("$bin" env dump0 "$file")
+  return 0
+}
+
 lens_lock() {
   # flock's parent owns the lock across update.sh's self-exec; no inheritable
   # descriptor leaks into systemd or long-lived child processes.
