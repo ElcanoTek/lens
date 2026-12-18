@@ -30,6 +30,7 @@ CLI_TARGET="${LENS_CLI_TARGET:-/usr/local/bin/lens}"
 UNIT_DIR="${LENS_UNIT_DIR:-/etc/systemd/system}"
 STATE_DIR="${LENS_STATE_DIR:-/var/lib/lens}"
 MOTD_FILE="${LENS_MOTD_FILE:-/etc/motd}"
+CADDYFILE="${LENS_CADDYFILE:-/etc/caddy/Caddyfile}"
 # Owner of bin/ and of the CLI copy: root, never the service user. Root runs
 # /usr/local/bin/lens for every operator command (lens update, doctor, env
 # edit, ...), so a binary the service account can rewrite would hand a
@@ -328,6 +329,93 @@ ensure_rootless_podman() {
   fi
 }
 ensure_rootless_podman
+
+# ── 1d. Caddy's global options ───────────────────────────────────────────
+# Bootstrap writes `admin off` and `servers { protocols h1 h2 }` into the
+# Caddyfile's global block (lens_caddy_ensure_global). A box bootstrapped
+# before either existed kept Caddy's unauthenticated admin API on
+# localhost:2019 (and HTTP/3) through every update, so each update applies
+# the same idempotent helper: an existing `admin` option is kept, and the
+# file is rewritten only when something is missing. Caddy has no admin API
+# to `caddy reload` through, so a changed file takes effect by restart: only
+# then, and only for a Caddy that is running (one someone stopped stays
+# stopped and reads the file when it next starts). Nothing has been stopped
+# yet and this fails closed: a Caddyfile the edit leaves invalid, or a Caddy
+# that will not restart on it, is put back as it was and the update stops
+# with the live install untouched. Skippable with LENS_UPDATE_SKIP_CADDY=1.
+#
+# caddy_restart restarts Caddy and checks it is still running a few seconds
+# later: Caddy tells systemd it is ready before its config has finished
+# loading (2.11.9 logs "Started Caddy." after a bind error and then exits),
+# so the exit status of `systemctl restart` alone does not show it serves.
+# LENS_CADDY_SETTLE_SECONDS (3 by default) is how long it must stay up;
+# internal/deploytest sets 0.
+caddy_restart() {
+  local _i
+  systemctl restart caddy.service || return
+  for (( _i = 0; _i < ${LENS_CADDY_SETTLE_SECONDS:-3}; _i++ )); do
+    sleep 1
+    systemctl is-active --quiet caddy.service || return
+  done
+  systemctl is-active --quiet caddy.service
+}
+ensure_caddy_global() {
+  [[ "${LENS_UPDATE_SKIP_CADDY:-0}" == "1" ]] && return 0
+  if [[ ! -e "$CADDYFILE" && ! -L "$CADDYFILE" ]] || ! command -v caddy >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -L "$CADDYFILE" || ! -f "$CADDYFILE" ]]; then
+    warn "$CADDYFILE is not a regular file — left alone; lens doctor shows what its global block needs"
+    return 0
+  fi
+  # The checked-out release's helper: sourced here, after the checkout.
+  # shellcheck source=lib/caddy-site.sh
+  . "$SRC_DIR/scripts/lib/caddy-site.sh"
+  local saved rc=0 out
+  # Beside the Caddyfile (same filesystem, so the restore is one rename),
+  # a dot-name no Caddyfile import glob matches.
+  saved="$(mktemp "$(dirname -- "$CADDYFILE")/.Caddyfile.lens-update.XXXXXX")" ||
+    die "could not save a copy of $CADDYFILE — live install untouched"
+  cp -p -- "$CADDYFILE" "$saved" || { rm -f -- "$saved"; die "could not save a copy of $CADDYFILE — live install untouched"; }
+  restore_caddyfile() {
+    mv -f -- "$saved" "$CADDYFILE" || die "could not put $CADDYFILE back; its previous version is $saved — live install untouched"
+    if command -v restorecon >/dev/null 2>&1; then restorecon -- "$CADDYFILE" >/dev/null 2>&1 || true; fi
+  }
+  lens_caddy_ensure_global "$CADDYFILE" || rc=$?
+  if [[ $rc != 0 && $rc != 3 ]]; then
+    restore_caddyfile
+    die "could not update the global options block in $CADDYFILE — live install untouched (LENS_UPDATE_SKIP_CADDY=1 skips this step)"
+  fi
+  if [[ $rc == 3 ]]; then
+    warn "$CADDYFILE has a hand-written global 'servers' option without 'protocols'; add 'protocols h1 h2' to it so Caddy stops advertising HTTP/3"
+  fi
+  # sha256sum (coreutils), not cmp: a box without diffutils would read every
+  # run as a change and restart Caddy on each update.
+  if [[ "$(sha256sum < "$saved")" == "$(sha256sum < "$CADDYFILE")" ]]; then
+    rm -f -- "$saved"
+    return 0
+  fi
+  if ! out="$(caddy validate --config "$CADDYFILE" --adapter caddyfile 2>&1)"; then
+    restore_caddyfile
+    # Caddy's reason: an "Error:" line, or (2.11) a JSON log line at level error.
+    grep -m 3 -E '^Error|"level":"error"' <<<"$out" | sed -E 's/^.*"msg":"([^"]*)".*$/\1/; s/^/    /' >&2 || true
+    die "$CADDYFILE does not validate with Caddy's global options added; the previous file is back and Caddy was not restarted — live install untouched. Fix it (caddy validate --adapter caddyfile --config $CADDYFILE), or skip this step with LENS_UPDATE_SKIP_CADDY=1"
+  fi
+  # A Caddy that is not running picks the file up when it is next started.
+  if ! systemctl is-active --quiet caddy.service; then
+    rm -f -- "$saved"
+    ok "Caddy: admin API off and HTTP/1.1 + HTTP/2 only in $CADDYFILE's global block (Caddy is not running; applied when it starts)"
+    return 0
+  fi
+  if ! caddy_restart; then
+    restore_caddyfile
+    caddy_restart || warn "Caddy did not come back on the previous $CADDYFILE either — journalctl -u caddy"
+    die "Caddy did not restart on the updated $CADDYFILE; the previous file is back (journalctl -u caddy) — live install untouched. Skip this step with LENS_UPDATE_SKIP_CADDY=1"
+  fi
+  rm -f -- "$saved"
+  ok "Caddy: admin API off and HTTP/1.1 + HTTP/2 only in $CADDYFILE's global block; Caddy restarted"
+}
+ensure_caddy_global
 
 step "2/4  Building staging release"
 # Stage beside $APP_DIR, not in /tmp: a tree built under /tmp keeps its
