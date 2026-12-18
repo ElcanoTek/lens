@@ -19,7 +19,10 @@ import (
 // and machine IDs arrive as data and deliberately are not catalog keys.
 func TestAuthoredBrowserMessagesHaveTranslations(t *testing.T) {
 	call := regexp.MustCompile(`(?:\b[TH]\(|\{\{tr\s+)("(?:\\.|[^"\\])*")`)
-	for _, language := range []string{"es", "pt"} {
+	for _, language := range i18n.Languages() {
+		if language == "en" {
+			continue
+		}
 		var catalog map[string]string
 		if err := json.Unmarshal([]byte(i18n.CatalogJSON(language)), &catalog); err != nil {
 			t.Fatal(err)
@@ -73,6 +76,9 @@ func TestBrowserLanguagePreferenceAndEscaping(t *testing.T) {
  assert.equal(a.runtime.number(12345),'12.345');
  a=boot('en','https://lens.example/?filter=customer#files','pt-BR');assert.equal(new URL(a.state.replaced).searchParams.get('lang'),'pt');assert.equal(new URL(a.state.replaced).searchParams.get('filter'),'customer');assert.equal(new URL(a.state.replaced).hash,'#files');
  a=boot('pt','https://lens.example/?lang=pt',null,true);assert.equal(a.runtime.language,'pt');
+ a=boot('de','https://lens.example/?lang=de-AT',null,true);assert.equal(a.runtime.language,'de');assert.equal(a.runtime.locale,'de-DE');
+ a=boot('fr','https://lens.example/?lang=fr-CA',null,true);assert.equal(a.runtime.language,'fr');assert.equal(a.runtime.locale,'fr-FR');
+ a=boot('uk','https://lens.example/?lang=uk-UA',null,true);assert.equal(a.runtime.language,'uk');assert.equal(a.runtime.locale,'uk-UA');
  a=boot('en','https://lens.example/?lang=unsupported','invalid');assert.equal(a.state.replaced,null);
  `
 	encoded, _ := json.Marshal(string(raw))

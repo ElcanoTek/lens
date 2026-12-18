@@ -16,10 +16,16 @@ import (
 func TestRequestPreferenceAndSafeCookie(t *testing.T) {
 	for _, tc := range []struct{ query, cookie, browser, want string }{
 		{"lang=es-MX&ui_locales=pt", "pt", "en", "es"},
-		{"ui_locales=fr+pt-BR+es", "es", "en", "pt"},
+		{"ui_locales=ja+pt-BR+es", "es", "en", "pt"},
 		{"lang=unsupported", "pt-PT", "es", "pt"},
 		{"", "", "en;q=0.2,es-AR;q=0.9,pt;q=0.5", "es"},
-		{"", "", "pt;q=0,es;q=invalid,fr", "en"},
+		{"", "", "pt;q=0,es;q=invalid,ja", "en"},
+		{"lang=de-AT", "", "en", "de"},
+		{"ui_locales=fr-CA+en", "", "en", "fr"},
+		{"", "it-CH", "en", "it"},
+		{"", "", "en;q=0.5,hi-IN;q=0.9", "hi"},
+		{"", "", "bn-BD,en;q=0.8", "bn"},
+		{"", "", "uk-UA;q=0.9,en;q=0.5", "uk"},
 	} {
 		r := httptest.NewRequest(http.MethodGet, "https://lens.example/?"+tc.query, nil)
 		r.Header.Set("Accept-Language", tc.browser)
@@ -63,7 +69,7 @@ func TestDisplayLanguageLeavesAuthenticationRequestUnchanged(t *testing.T) {
 }
 
 func TestLanguageURLPreservesOpaqueQueryFields(t *testing.T) {
-	for _, language := range []string{"es", "pt"} {
+	for _, language := range []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk"} {
 		source := "/jobs/a%2Fb?q=alpha;beta&opaque=100%done&%zz=opaque&filter=a%26b&filter=c&empty=&flag&&l%61ng=en&%6cang=pt#saved"
 		want := "/jobs/a%2Fb?q=alpha;beta&opaque=100%done&%zz=opaque&filter=a%26b&filter=c&empty=&flag&&lang=" + language + "#saved"
 		if got := URL(source, language+"-XX", "lang"); got != want {
@@ -97,11 +103,13 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 			if !reflect.DeepEqual(a, b) {
 				t.Errorf("%s slots %q -> %q", language, source, target)
 			}
-			if _, ok := languageCatalogs["es"][source]; !ok {
-				t.Errorf("es missing %q", source)
-			}
-			if _, ok := languageCatalogs["pt"][source]; !ok {
-				t.Errorf("pt missing %q", source)
+			for _, other := range supportedLanguages {
+				if other == "en" {
+					continue
+				}
+				if _, ok := languageCatalogs[other][source]; !ok {
+					t.Errorf("%s missing %q", other, source)
+				}
 			}
 		}
 	}
@@ -111,19 +119,46 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 	if got := Message("pt", "Invalid model id: customer/model"); got != "ID de modelo inválido: customer/model" {
 		t.Fatal(got)
 	}
+	if got := Message("de", "Invalid model id: customer/model"); got != "Ungültige Modell-ID: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("fr", "Invalid model id: customer/model"); got != "ID de modèle non valide : customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("it", "Invalid model id: customer/model"); got != "ID modello non valido: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("hi", "Invalid model id: customer/model"); got != "अमान्य मॉडल आईडी: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("bn", "Invalid model id: customer/model"); got != "অবৈধ মডেল আইডি: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("uk", "Invalid model id: customer/model"); got != "Некоректний ID моделі: customer/model" {
+		t.Fatal(got)
+	}
 	if got := Message("es", "customer text should stay unchanged"); got != "customer text should stay unchanged" {
 		t.Fatal(got)
 	}
-	for _, tc := range []struct{ lang, want4, want5 string }{
-		{"en", "1,234", "12,345"},
-		{"es", "1234", "12.345"},
-		{"pt", "1.234", "12.345"},
+	for _, tc := range []struct{ lang, want4, want5, want6 string }{
+		{"en", "1,234", "12,345", "123,456"},
+		{"es", "1234", "12.345", "123.456"},
+		{"pt", "1.234", "12.345", "123.456"},
+		{"de", "1.234", "12.345", "123.456"},
+		{"fr", "1\u202f234", "12\u202f345", "123\u202f456"},
+		{"it", "1234", "12.345", "123.456"},
+		{"hi", "1,234", "12,345", "1,23,456"},
+		{"bn", "1,234", "12,345", "1,23,456"},
+		{"uk", "1\u00a0234", "12\u00a0345", "123\u00a0456"},
 	} {
-		if got := Number(12345, tc.lang); got != tc.want5 {
-			t.Errorf("%s: %q", tc.lang, got)
-		}
 		if got := Number(1234, tc.lang); got != tc.want4 {
-			t.Fatalf("%s four-digit count = %q, want %q (must match Intl grouping)", tc.lang, got, tc.want4)
+			t.Errorf("%s 4-digit: %q, want %q", tc.lang, got, tc.want4)
+		}
+		if got := Number(12345, tc.lang); got != tc.want5 {
+			t.Errorf("%s 5-digit: %q, want %q", tc.lang, got, tc.want5)
+		}
+		if got := Number(123456, tc.lang); got != tc.want6 {
+			t.Errorf("%s 6-digit: %q, want %q", tc.lang, got, tc.want6)
 		}
 		if got := Number("12345", tc.lang); got != "12345" {
 			t.Fatalf("identifier changed: %q", got)

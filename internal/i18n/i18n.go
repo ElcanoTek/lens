@@ -23,9 +23,21 @@ var localeFS embed.FS
 var languageCatalogs = loadLanguageCatalogs()
 var messageSlot = regexp.MustCompile(`\{([0-9]+)\}`)
 
+var supportedLanguages = []string{"en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk"}
+
+// Languages returns a copy of all supported presentation language codes.
+func Languages() []string {
+	out := make([]string, len(supportedLanguages))
+	copy(out, supportedLanguages)
+	return out
+}
+
 func loadLanguageCatalogs() map[string]map[string]string {
 	catalogs := map[string]map[string]string{"en": {}}
-	for _, lang := range []string{"es", "pt"} {
+	for _, lang := range supportedLanguages {
+		if lang == "en" {
+			continue
+		}
 		raw, err := localeFS.ReadFile("locales/" + lang + ".json")
 		if err != nil {
 			panic(err)
@@ -41,12 +53,8 @@ func loadLanguageCatalogs() map[string]map[string]string {
 
 func Normalize(raw string) string {
 	switch lang := strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0]; lang {
-	case "en":
-		return "en"
-	case "es":
-		return "es"
-	case "pt":
-		return "pt"
+	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk":
+		return lang
 	default:
 		return ""
 	}
@@ -126,12 +134,26 @@ func Number(value any, language string) string {
 	if strings.HasPrefix(digits, "-") {
 		sign, digits = "-", digits[1:]
 	}
-	if len(digits) <= 3 || (language == "es" && len(digits) == 4) {
+	if len(digits) <= 3 || ((language == "es" || language == "it") && len(digits) == 4) {
 		return sign + digits
 	}
 	separator := ","
-	if language == "es" || language == "pt" {
+	switch language {
+	case "es", "pt", "de", "it":
 		separator = "."
+	case "uk":
+		separator = "\u00a0"
+	case "fr":
+		separator = "\u202f"
+	}
+	if language == "hi" || language == "bn" {
+		groups := []string{digits[len(digits)-3:]}
+		digits = digits[:len(digits)-3]
+		for len(digits) > 2 {
+			groups = append([]string{digits[len(digits)-2:]}, groups...)
+			digits = digits[:len(digits)-2]
+		}
+		return sign + strings.Join(append([]string{digits}, groups...), separator)
 	}
 	var groups []string
 	for len(digits) > 3 {

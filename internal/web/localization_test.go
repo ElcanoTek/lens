@@ -78,7 +78,17 @@ func TestLocalizedDashboardPreservesJobsFilesAndPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ lang, title, queued, field string }{{"en", "Your files", "queued", "Field required"}, {"es", "Tus archivos", "en cola", "Campo obligatorio"}, {"pt", "Seus arquivos", "na fila", "Campo obrigatório"}} {
+	for _, tc := range []struct{ lang, title, queued, field string }{
+		{"en", "Your files", "queued", "Field required"},
+		{"es", "Tus archivos", "en cola", "Campo obligatorio"},
+		{"pt", "Seus arquivos", "na fila", "Campo obrigatório"},
+		{"de", "Ihre Dateien", "in Warteschlange", "Pflichtfeld"},
+		{"fr", "Vos fichiers", "en file d’attente", "Champ obligatoire"},
+		{"it", "I tuoi file", "in coda", "Campo obbligatorio"},
+		{"hi", "आपकी फ़ाइलें", "कतार में", "यह फ़ील्ड आवश्यक है"},
+		{"bn", "আপনার ফাইলসমূহ", "সারিবদ্ধ", "এই ক্ষেত্রটি আবশ্যক"},
+		{"uk", "Ваші файли", "у черзі", "Обов’язкове поле"},
+	} {
 		response, body := h.get("/?lang=" + tc.lang)
 		for _, want := range []string{`<html lang="` + tc.lang + `">`, tc.title, tc.queued, "customer.csv", "Customer label", "Educational"} {
 			if !strings.Contains(body, want) {

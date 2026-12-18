@@ -1,11 +1,13 @@
 # Dashboard languages
 
-Lens supports English, Spanish and Portuguese in its dashboard, file actions,
-run monitor, custom-category editor, sign-out page and browser error messages.
-Choose **English**, **Español** or **Português** in the header and apply the
-selection. Portuguese uses European terminology.
+Lens supports English, Spanish, Portuguese, German, French, Italian, Hindi,
+Bengali and Ukrainian in its dashboard, file actions, run monitor,
+custom-category editor, sign-out page and browser error messages. Choose
+**English**, **Español**, **Português**, **Deutsch**, **Français**,
+**Italiano**, **हिन्दी**, **বাংলা** or **Українська** in the header and apply
+the selection. Portuguese uses European terminology.
 
-An explicit `?lang=en|es|pt` takes precedence over the browser's saved choice,
+An explicit `?lang=en|es|pt|de|fr|it|hi|bn|uk` takes precedence over the browser's saved choice,
 then its preferred languages, then English. Regional tags such as `es-MX` and
 `pt-BR` select the corresponding base language. Browser preferences use the
 shared `elcano.language` localStorage key. A host-only, HttpOnly, SameSite=Lax `elcano_language` cookie (Secure on HTTPS) lets the server render subsequent pages
@@ -26,7 +28,7 @@ Auth's authorization request. Locale selection never changes the callback URL,
 login state, nonce, PKCE verifier, session cookies or CSRF validation. The
 preference cookie is not shared across domains.
 
-Owned UI messages live in `internal/i18n/locales/{es,pt}.json`, keyed by the
+Owned UI messages live in `internal/i18n/locales/{es,pt,de,fr,it,hi,bn,uk}.json`, keyed by the
 English source. Go templates use `tr`; owned browser scripts use `LensI18n.text`
 and the HTML-escaping `LensI18n.html`. Use complete messages and explicit
 singular/plural forms, preserve every `{0}` argument, and format presentation
