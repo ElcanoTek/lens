@@ -239,7 +239,7 @@ func New(opts Options) (*Server, error) {
 		manager.Admit = s.admitJob
 	}
 	s.templates = map[string]*template.Template{}
-	for _, language := range []string{"en", "es", "pt"} {
+	for _, language := range i18n.Languages() {
 		tmpl, err := loadTemplates(templatesFS, staticURLFunc(s.staticVersion), language)
 		if err != nil {
 			return nil, fmt.Errorf("templates: %w", err)
