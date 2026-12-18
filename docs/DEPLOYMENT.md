@@ -575,11 +575,16 @@ build cannot take down a working install:
    fixes hosts bootstrapped before deep-scrape support existed. Then, when
    `/etc/caddy/Caddyfile` exists and Caddy is installed, apply bootstrap's
    Caddy global options (`admin off`, HTTP/1.1 + HTTP/2 only; see
-   [Caddy](#caddy-recommended-and-what-bootstrap-installs)): only a file that
-   changed is validated and only then is a running Caddy restarted. A file
-   that does not validate, or a Caddy that will not restart on it, gets the
-   previous Caddyfile back and stops the update with the live install
-   untouched (`LENS_UPDATE_SKIP_CADDY=1` skips this step).
+   [Caddy](#caddy-recommended-and-what-bootstrap-installs)). The options are
+   added to a copy beside the Caddyfile; only when that changes anything is
+   the copy validated, renamed over the Caddyfile and a running Caddy
+   restarted (a stopped one stays stopped). An edit that does not validate,
+   a checksum or Caddy state `systemctl` cannot give, or a Caddy that does
+   not stay up on the new file stops the update with the previous Caddyfile
+   in place and the live install untouched, and an update interrupted
+   between the rename and a Caddy seen running puts the previous file back,
+   so the retry applies it again (`LENS_UPDATE_SKIP_CADDY=1` skips this
+   step).
 3. **Stage.** By default, verify the release's keyless Sigstore OIDC bundle
    (`release.json` and `SHA256SUMS`) with the `cosign` binary pinned in
    `scripts/cosign.lock`, download and verify `lens-linux-${arch}`, and stage

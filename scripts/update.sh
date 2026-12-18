@@ -336,14 +336,29 @@ ensure_rootless_podman
 # before either existed kept Caddy's unauthenticated admin API on
 # localhost:2019 (and HTTP/3) through every update, so each update applies
 # the same idempotent helper: an existing `admin` option is kept, and the
-# file is rewritten only when something is missing. Caddy has no admin API
-# to `caddy reload` through, so a changed file takes effect by restart: only
+# file changes only when something is missing. Caddy has no admin API to
+# `caddy reload` through, so a changed file takes effect by restart: only
 # then, and only for a Caddy that is running (one someone stopped stays
 # stopped and reads the file when it next starts). Nothing has been stopped
-# yet and this fails closed: a Caddyfile the edit leaves invalid, or a Caddy
-# that will not restart on it, is put back as it was and the update stops
-# with the live install untouched. Skippable with LENS_UPDATE_SKIP_CADDY=1.
+# yet and this fails closed, with the live install untouched:
+#   - the helper edits a copy beside the Caddyfile, and only a copy Caddy
+#     validates is renamed over it, so the live file is never unvalidated;
+#   - from that rename until Caddy is seen running on the new file, an exit
+#     trap puts the previous file back, so an update killed in between
+#     (Ctrl-C, SIGTERM, a dropped SSH session) leaves a change the retry
+#     sees, validates and restarts for, not identical bytes it skips;
+#   - a checksum or a Caddy state systemctl cannot give is an error, never
+#     "unchanged" or "stopped".
+# SIGKILL or power loss in that window still needs a manual look, as for
+# the rest of the update. Skippable with LENS_UPDATE_SKIP_CADDY=1.
 #
+# caddy_active_state prints Caddy's ActiveState (active, inactive, failed,
+# ...) and fails when systemctl cannot say.
+caddy_active_state() {
+  local state
+  state="$(systemctl show -p ActiveState --value caddy.service)" && [[ -n "$state" ]] || return 1
+  printf '%s\n' "$state"
+}
 # caddy_restart restarts Caddy and checks it is still running a few seconds
 # later: Caddy tells systemd it is ready before its config has finished
 # loading (2.11.9 logs "Started Caddy." after a bind error and then exits),
@@ -355,9 +370,38 @@ caddy_restart() {
   systemctl restart caddy.service || return
   for (( _i = 0; _i < ${LENS_CADDY_SETTLE_SECONDS:-3}; _i++ )); do
     sleep 1
-    systemctl is-active --quiet caddy.service || return
+    [[ "$(caddy_active_state)" == active ]] || return 1
   done
-  systemctl is-active --quiet caddy.service
+  [[ "$(caddy_active_state)" == active ]]
+}
+# State for the restore below and its exit trap: the saved previous file,
+# the edited copy not yet renamed in, and whether the live file was replaced.
+CADDY_SAVED="" CADDY_CANDIDATE="" CADDY_SWAPPED=0
+# caddy_restore puts the saved previous Caddyfile back if the live one was
+# replaced; a no-op otherwise, so the trap and an explicit call never both
+# move it.
+caddy_restore() {
+  [[ "$CADDY_SWAPPED" == 1 ]] || return 0
+  CADDY_SWAPPED=0
+  if ! mv -f -- "$CADDY_SAVED" "$CADDYFILE"; then
+    warn "could not put $CADDYFILE back; its previous version is $CADDY_SAVED"
+    CADDY_SAVED=""
+    return 1
+  fi
+  CADDY_SAVED=""
+  if command -v restorecon >/dev/null 2>&1; then restorecon -- "$CADDYFILE" >/dev/null 2>&1 || true; fi
+}
+caddy_on_exit() {
+  if [[ "$CADDY_SWAPPED" == 1 ]]; then
+    caddy_restore && warn "update stopped before Caddy was seen running on the new $CADDYFILE — put the previous file back"
+  fi
+  rm -f -- ${CADDY_CANDIDATE:+"$CADDY_CANDIDATE"} ${CADDY_SAVED:+"$CADDY_SAVED"}
+}
+# caddy_done ends the step: removes the copies and drops the traps.
+caddy_done() {
+  rm -f -- ${CADDY_CANDIDATE:+"$CADDY_CANDIDATE"} ${CADDY_SAVED:+"$CADDY_SAVED"}
+  CADDY_SAVED="" CADDY_CANDIDATE="" CADDY_SWAPPED=0
+  trap - EXIT HUP INT TERM
 }
 ensure_caddy_global() {
   [[ "${LENS_UPDATE_SKIP_CADDY:-0}" == "1" ]] && return 0
@@ -371,48 +415,71 @@ ensure_caddy_global() {
   # The checked-out release's helper: sourced here, after the checkout.
   # shellcheck source=lib/caddy-site.sh
   . "$SRC_DIR/scripts/lib/caddy-site.sh"
-  local saved rc=0 out
-  # Beside the Caddyfile (same filesystem, so the restore is one rename),
-  # a dot-name no Caddyfile import glob matches.
-  saved="$(mktemp "$(dirname -- "$CADDYFILE")/.Caddyfile.lens-update.XXXXXX")" ||
-    die "could not save a copy of $CADDYFILE — live install untouched"
-  cp -p -- "$CADDYFILE" "$saved" || { rm -f -- "$saved"; die "could not save a copy of $CADDYFILE — live install untouched"; }
-  restore_caddyfile() {
-    mv -f -- "$saved" "$CADDYFILE" || die "could not put $CADDYFILE back; its previous version is $saved — live install untouched"
-    if command -v restorecon >/dev/null 2>&1; then restorecon -- "$CADDYFILE" >/dev/null 2>&1 || true; fi
-  }
-  lens_caddy_ensure_global "$CADDYFILE" || rc=$?
+  local dir rc=0 out line before after state running
+  local skip="(LENS_UPDATE_SKIP_CADDY=1 skips this step)"
+  # The exit trap from here on; a signal exits through it too.
+  trap caddy_on_exit EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # Beside the Caddyfile: the same directory resolves its relative imports
+  # when Caddy validates the copy, the same filesystem makes each swap one
+  # rename, and no Caddyfile import glob matches the dot-names.
+  dir="$(dirname -- "$CADDYFILE")"
+  CADDY_SAVED="$(mktemp "$dir/.Caddyfile.lens-update.XXXXXX")" &&
+    CADDY_CANDIDATE="$(mktemp "$dir/.Caddyfile.lens-update.XXXXXX")" &&
+    cp -p -- "$CADDYFILE" "$CADDY_SAVED" && cp -p -- "$CADDYFILE" "$CADDY_CANDIDATE" ||
+    die "could not copy $CADDYFILE to edit it — live install untouched $skip"
+  lens_caddy_ensure_global "$CADDY_CANDIDATE" || rc=$?
   if [[ $rc != 0 && $rc != 3 ]]; then
-    restore_caddyfile
-    die "could not update the global options block in $CADDYFILE — live install untouched (LENS_UPDATE_SKIP_CADDY=1 skips this step)"
+    die "could not update the global options block of $CADDYFILE; it is unchanged — live install untouched $skip"
   fi
   if [[ $rc == 3 ]]; then
     warn "$CADDYFILE has a hand-written global 'servers' option without 'protocols'; add 'protocols h1 h2' to it so Caddy stops advertising HTTP/3"
   fi
   # sha256sum (coreutils), not cmp: a box without diffutils would read every
   # run as a change and restart Caddy on each update.
-  if [[ "$(sha256sum < "$saved")" == "$(sha256sum < "$CADDYFILE")" ]]; then
-    rm -f -- "$saved"
+  before="$(sha256sum < "$CADDY_SAVED")" && after="$(sha256sum < "$CADDY_CANDIDATE")" &&
+    [[ -n "$before" && -n "$after" ]] ||
+    die "could not compare $CADDYFILE with its edited copy (sha256sum); it is unchanged — live install untouched $skip"
+  if [[ "$before" == "$after" ]]; then
+    caddy_done
     return 0
   fi
-  if ! out="$(caddy validate --config "$CADDYFILE" --adapter caddyfile 2>&1)"; then
-    restore_caddyfile
-    # Caddy's reason: an "Error:" line, or (2.11) a JSON log line at level error.
-    grep -m 3 -E '^Error|"level":"error"' <<<"$out" | sed -E 's/^.*"msg":"([^"]*)".*$/\1/; s/^/    /' >&2 || true
-    die "$CADDYFILE does not validate with Caddy's global options added; the previous file is back and Caddy was not restarted — live install untouched. Fix it (caddy validate --adapter caddyfile --config $CADDYFILE), or skip this step with LENS_UPDATE_SKIP_CADDY=1"
+  if ! out="$(caddy validate --config "$CADDY_CANDIDATE" --adapter caddyfile 2>&1)"; then
+    # Caddy's reason: an "Error:" line, or (2.11) a JSON log line at level
+    # error; it names the copy, so name the Caddyfile instead.
+    while IFS= read -r line; do
+      line="${line//"$CADDY_CANDIDATE"/"$CADDYFILE"}"
+      printf '    %s\n' "$(sed -E 's/^.*"msg":"([^"]*)".*$/\1/' <<<"$line")" >&2
+    done < <(grep -m 3 -E '^Error|"level":"error"' <<<"$out" || true)
+    die "$CADDYFILE does not validate with Caddy's global options added; it is unchanged and Caddy was not restarted — live install untouched. Fix it (caddy validate --adapter caddyfile --config $CADDYFILE), or skip this step with LENS_UPDATE_SKIP_CADDY=1"
   fi
-  # A Caddy that is not running picks the file up when it is next started.
-  if ! systemctl is-active --quiet caddy.service; then
-    rm -f -- "$saved"
-    ok "Caddy: admin API off and HTTP/1.1 + HTTP/2 only in $CADDYFILE's global block (Caddy is not running; applied when it starts)"
+  # Whether to restart, asked before the file changes: "could not ask" (no
+  # answer from systemd, whose bus can drop during a dnf upgrade) is not
+  # "stopped", which would skip the restart now and on every later update.
+  state="$(caddy_active_state)" ||
+    die "could not tell whether Caddy is running (systemctl show caddy.service failed); $CADDYFILE is unchanged — live install untouched $skip"
+  case "$state" in
+    active|activating|reloading) running=1 ;;
+    inactive|failed) running=0 ;;
+    *) die "could not tell whether Caddy is running (it is $state); $CADDYFILE is unchanged — live install untouched $skip" ;;
+  esac
+  CADDY_SWAPPED=1
+  mv -f -- "$CADDY_CANDIDATE" "$CADDYFILE" || die "could not replace $CADDYFILE — live install untouched $skip"
+  CADDY_CANDIDATE=""
+  if command -v restorecon >/dev/null 2>&1; then restorecon -- "$CADDYFILE" >/dev/null 2>&1 || true; fi
+  if [[ $running == 0 ]]; then
+    caddy_done
+    ok "Caddy: admin API off and HTTP/1.1 + HTTP/2 only in $CADDYFILE's global block (Caddy is $state; applied when it starts)"
     return 0
   fi
   if ! caddy_restart; then
-    restore_caddyfile
+    caddy_restore
     caddy_restart || warn "Caddy did not come back on the previous $CADDYFILE either — journalctl -u caddy"
-    die "Caddy did not restart on the updated $CADDYFILE; the previous file is back (journalctl -u caddy) — live install untouched. Skip this step with LENS_UPDATE_SKIP_CADDY=1"
+    die "Caddy did not restart on the updated $CADDYFILE; the previous file is back (journalctl -u caddy) — live install untouched $skip"
   fi
-  rm -f -- "$saved"
+  caddy_done
   ok "Caddy: admin API off and HTTP/1.1 + HTTP/2 only in $CADDYFILE's global block; Caddy restarted"
 }
 ensure_caddy_global

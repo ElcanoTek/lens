@@ -81,16 +81,36 @@ func newUpdateBox(t *testing.T) updateBox {
 	// Caddy is running unless STUB_CADDY_INACTIVE, restarts unless
 	// STUB_CADDY_RESTART_FAIL, and stays up after a restart unless
 	// STUB_CADDY_DIES (Caddy reports ready, then fails to load its config).
+	// STUB_SYSTEMD_BUS_DOWN: systemctl cannot reach systemd to ask about
+	// Caddy. STUB_KILL_ON_CADDY_RESTART: the update is killed (SIGTERM, as
+	// from a dropped SSH session) while Caddy restarts.
 	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"
 case "$*" in
-  "is-active --quiet caddy.service")
-    [ -z "$STUB_CADDY_INACTIVE" ] || exit 3
-    if [ -n "$STUB_CADDY_DIES" ] && grep -qx "restart caddy.service" "`+b.systemctlLog+`"; then exit 3; fi ;;
-  "restart caddy.service") [ -z "$STUB_CADDY_RESTART_FAIL" ] || exit 1 ;;
+  *caddy.service*) if [ -n "$STUB_SYSTEMD_BUS_DOWN" ]; then echo "Failed to connect to bus: No such file or directory" >&2; exit 1; fi ;;
+esac
+restarted() { grep -qx "restart caddy.service" "`+b.systemctlLog+`"; }
+case "$*" in
+  "show -p ActiveState --value caddy.service"|"is-active --quiet caddy.service")
+    state=active
+    [ -z "$STUB_CADDY_INACTIVE" ] || state=inactive
+    if [ -n "$STUB_CADDY_DIES" ] && restarted; then state=failed; fi
+    [ "$1" = show ] && echo "$state"
+    [ "$1" = show ] || [ "$state" = active ] || exit 3 ;;
+  "restart caddy.service")
+    if [ -n "$STUB_KILL_ON_CADDY_RESTART" ]; then kill -TERM "$PPID"; exit 0; fi
+    [ -z "$STUB_CADDY_RESTART_FAIL" ] || exit 1 ;;
 esac`)
+	// sha256sum fails without output when STUB_SHA256_FAIL is set.
+	realSHA, err := exec.LookPath("sha256sum")
+	if err != nil {
+		t.Skip("needs sha256sum")
+	}
+	stub(t, b.stubs, "sha256sum", `[ -z "$STUB_SHA256_FAIL" ] || exit 1
+exec "`+realSHA+`" "$@"`)
 	// caddy validate passes unless STUB_CADDY_INVALID. Installed, but the
 	// update only reaches it on a box with a Caddyfile (b.withCaddyfile).
 	stub(t, b.stubs, "caddy", `echo "$*" >> "`+b.caddyLog+`"
+if [ "$1" = validate ] && grep -q "admin off" "$3"; then echo "(validated: admin off)" >> "`+b.caddyLog+`"; fi
 if [ -n "$STUB_CADDY_INVALID" ]; then
   echo '{"level":"info","ts":1,"msg":"using config from file"}'
   echo '{"level":"error","ts":1,"msg":"adapting config using caddyfile: Caddyfile:3: unrecognized global option: bogus"}'
@@ -478,7 +498,11 @@ func TestUpdateTurnsCaddysAdminAPIOffOnce(t *testing.T) {
 	if c := strings.Count(readFile(t, b.caddyfile()), "admin off"); c != 1 {
 		t.Fatalf("admin off written %d times", c)
 	}
-	if got := logOf(t, b.caddyLog); got != "validate --config "+b.caddyfile()+" --adapter caddyfile\n" {
+	// Caddy validated the edited copy beside the Caddyfile, before it was
+	// renamed in.
+	got := logOf(t, b.caddyLog)
+	if !strings.HasPrefix(got, "validate --config "+filepath.Join(filepath.Dir(b.caddyfile()), ".Caddyfile.lens-update.")) ||
+		!strings.HasSuffix(got, " --adapter caddyfile\n(validated: admin off)\n") || strings.Count(got, "validate") != 2 {
 		t.Fatalf("caddy calls: %q", got)
 	}
 	calls := logOf(t, b.systemctlLog)
@@ -541,7 +565,7 @@ func TestUpdateRestoresACaddyfileThatDoesNotValidate(t *testing.T) {
 	if r.code == 0 {
 		t.Fatal("an invalid Caddyfile must stop the update")
 	}
-	for _, want := range []string{"does not validate", "previous file is back", "live install untouched",
+	for _, want := range []string{"does not validate", "it is unchanged", "live install untouched",
 		"    adapting config using caddyfile: Caddyfile:3: unrecognized global option: bogus\n", "LENS_UPDATE_SKIP_CADDY=1"} {
 		if !strings.Contains(r.stderr, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, r.stderr)
@@ -619,4 +643,62 @@ func TestUpdateWithoutACaddyfileOrSkippedLeavesCaddyAlone(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An update killed while Caddy restarts (Ctrl-C, SIGTERM, a dropped SSH
+// session) puts the previous Caddyfile back, so the retry sees the change
+// again, validates it and restarts Caddy instead of finding identical bytes
+// and leaving an unvalidated file for Caddy's next start.
+func TestUpdateInterruptedInTheCaddyStepPutsTheCaddyfileBack(t *testing.T) {
+	b := newUpdateBox(t)
+	b.withCaddyfile(t, preAdminCaddyfile)
+	if r := b.run(t, "STUB_KILL_ON_CADDY_RESTART=1"); r.code == 0 {
+		t.Fatal("a killed update reported success")
+	}
+	b.assertCaddyfile(t, preAdminCaddyfile)
+	b.assertPythonRelease(t)
+
+	for _, log := range []string{b.caddyLog, b.systemctlLog} {
+		if err := os.Remove(log); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := b.run(t); r.code != 0 {
+		t.Fatalf("retry failed (%d):\n%s", r.code, r.stderr)
+	}
+	b.assertCaddyfile(t, adminOffCaddyfile)
+	if !strings.Contains(logOf(t, b.caddyLog), "validate") || !strings.Contains(logOf(t, b.systemctlLog), "restart caddy.service") {
+		t.Fatalf("the retry did not validate and restart:\n%s\n%s", logOf(t, b.caddyLog), logOf(t, b.systemctlLog))
+	}
+}
+
+// When systemctl cannot say whether Caddy runs (systemd's bus drops during
+// a dnf upgrade), that is not "Caddy is stopped": the update stops with the
+// Caddyfile unchanged, rather than editing it, skipping the restart and
+// leaving every later update to find nothing to do.
+func TestUpdateStopsWhenItCannotAskWhetherCaddyRuns(t *testing.T) {
+	b := newUpdateBox(t)
+	b.withCaddyfile(t, preAdminCaddyfile)
+	r := b.run(t, "STUB_SYSTEMD_BUS_DOWN=1")
+	if r.code == 0 || !strings.Contains(r.stderr, "could not tell whether Caddy is running") || !strings.Contains(r.stderr, "live install untouched") {
+		t.Fatalf("code=%d stderr=%s", r.code, r.stderr)
+	}
+	b.assertCaddyfile(t, preAdminCaddyfile)
+	if strings.Contains(logOf(t, b.systemctlLog), "restart caddy") {
+		t.Fatal("Caddy restarted")
+	}
+	b.assertPythonRelease(t)
+}
+
+// A checksum that cannot be taken is not "the file did not change": the
+// update stops with the Caddyfile unchanged instead of skipping validation.
+func TestUpdateStopsWhenItCannotChecksumTheCaddyfile(t *testing.T) {
+	b := newUpdateBox(t)
+	b.withCaddyfile(t, preAdminCaddyfile)
+	r := b.run(t, "STUB_SHA256_FAIL=1")
+	if r.code == 0 || !strings.Contains(r.stderr, "could not compare") {
+		t.Fatalf("code=%d stderr=%s", r.code, r.stderr)
+	}
+	b.assertCaddyfile(t, preAdminCaddyfile)
+	b.assertPythonRelease(t)
 }
