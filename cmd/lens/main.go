@@ -67,17 +67,19 @@ func run(args []string) int {
 		return pipeline.ManageMain(rest)
 
 	case "token", "access":
-		// Both databases stay owned by the service user, so these run as it
-		// (re-exec via runuser/sudo), from the app directory, where .env
-		// supplies LENS_API_TOKEN_DB / LENS_ACCESS_DB / LENS_PUBLIC_URL.
+		// Both databases stay owned by the service user, so these run as it,
+		// from the app directory, where .env supplies LENS_API_TOKEN_DB /
+		// LENS_ACCESS_DB / LENS_PUBLIC_URL. On the new layout root starts
+		// them through the runner (`lens internal token|access`); elsewhere
+		// they re-exec via runuser/sudo as before.
+		inProcess := func() int { return serviceCommand(cmd, rest) }
+		if done, code := opscli.ServiceCommand(cmd, rest, inProcess); done {
+			return code
+		}
 		if done, code := opscli.AsServiceUser(args); done {
 			return code
 		}
-		loadInstanceEnv()
-		if cmd == "token" {
-			return apitoken.Main(rest)
-		}
-		return auth.AccessMain(rest)
+		return inProcess()
 	case "submit":
 		// submit does its own root phase (spool entry) and hand-off.
 		return submit.Main(rest)
@@ -114,9 +116,30 @@ func loadInstanceEnv() {
 	config.LoadDotenv()
 }
 
-// internalMain runs `lens internal <verb>`: helpers the deploy scripts call,
-// not operator commands, so they are not in the help text. They never
-// elevate.
+// serviceCommand runs lens token or lens access in this process, which is
+// the service account's.
+func serviceCommand(cmd string, args []string) int {
+	loadInstanceEnv()
+	if cmd == "token" {
+		return apitoken.Main(args)
+	}
+	return auth.AccessMain(args)
+}
+
+// internalMain runs `lens internal <verb>`: helpers the deploy scripts and
+// the runner call, not operator commands, so they are not in the help text.
+// They never elevate.
+//
+//	lens internal token|access ARGS...
+//	    the service half of lens token / lens access on the new layout,
+//	    started as the service by the runner; refused as root.
+//	lens internal submit-open --home APP [--categories PATH] [--] FILE
+//	    lens submit's opener, started as the caller (internal/submit).
+//	lens internal submit-service --input NAME [options]
+//	    lens submit's service half, started as the service by the runner.
+//	lens internal migrate-access-db --app-dir DIR --state-dir DIR
+//	    root's side of the access database migration on the new layout
+//	    (internalmigrate.go).
 //
 //	lens internal check-trusted [--] PATH...
 //	lens internal check-trusted-tree [--] PATH...
@@ -130,6 +153,27 @@ func loadInstanceEnv() {
 // "--" is a path: one that looks like an option is a relative path, and
 // untrusted, and can never change how the others are checked.
 func internalMain(args []string) int {
+	if len(args) > 0 {
+		switch verb, rest := args[0], args[1:]; verb {
+		case "token", "access":
+			if os.Geteuid() == 0 {
+				fmt.Fprintf(os.Stderr, "lens internal %s runs as the service account, not root\n", verb)
+				return 2
+			}
+			return serviceCommand(verb, rest)
+		case "submit-open":
+			return submit.OpenMain(rest, os.Stdout, os.Stderr)
+		case "submit-service":
+			if os.Geteuid() == 0 {
+				fmt.Fprintln(os.Stderr, "lens internal submit-service runs as the service account, not root")
+				return 2
+			}
+			loadInstanceEnv()
+			return submit.NewRunner().ServiceMain(rest, os.Stdin)
+		case "migrate-access-db":
+			return migrateAccessDBAsService(rest)
+		}
+	}
 	const usage = "usage: lens internal check-trusted|check-trusted-tree [--] PATH..."
 	checks := map[string]func(string) error{"check-trusted": trust.Check, "check-trusted-tree": trust.CheckTree}
 	var check func(string) error

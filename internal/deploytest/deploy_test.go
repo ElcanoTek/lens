@@ -116,7 +116,7 @@ func TestBootstrapBuildsOutsideTheServiceTree(t *testing.T) {
 		strings.Contains(src, `"$APP_DIR/deploy/`) {
 		t.Error("bootstrap.sh builds in, or copies root's binary from, the service-owned tree")
 	}
-	if build, chown := strings.Index(src, `lens_build "$PRIV_DIR/tree"`), strings.Index(src, `chown -R "$APP_USER:$APP_USER" "$APP_DIR"`+"\n# bin/"); build < 0 || chown < build {
+	if build, chown := strings.Index(src, `lens_build "$PRIV_DIR/tree"`), strings.Index(src, `chown -R "$APP_USER:$APP_USER" "$APP_DIR"`+"\nfi\n# bin/"); build < 0 || chown < build {
 		t.Error("bootstrap.sh hands $APP_DIR to the service user before building root's binary")
 	}
 }

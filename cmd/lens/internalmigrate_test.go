@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ElcanoTek/lens/internal/runner"
+)
+
+type migrateHarness struct {
+	migrateDeps
+	app, state string
+	runs       []runner.Spec
+	envWrites  [][2]string
+	staged     bool
+	cleaned    bool
+	out, err   bytes.Buffer
+}
+
+func newMigrateHarness(t *testing.T, env string) *migrateHarness {
+	t.Helper()
+	h := &migrateHarness{app: t.TempDir()}
+	h.state = filepath.Join(t.TempDir(), "lens")
+	if err := os.WriteFile(filepath.Join(h.app, ".env"), []byte(env), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	me := serviceAccount()
+	h.migrateDeps = migrateDeps{
+		geteuid: func() int { return 0 },
+		trusted: func(string) error { return nil },
+		lookup:  func(string) (runner.Account, error) { return me, nil },
+		stage: func() (string, func(), error) {
+			h.staged = true
+			return "/run/lens-runner/lens-test", func() { h.cleaned = true }, nil
+		},
+		run: func(_ context.Context, user, home string, spec runner.Spec) (int, error) {
+			if user != "lens" || home != h.app {
+				t.Fatalf("runner for %s in %s", user, home)
+			}
+			h.runs = append(h.runs, spec)
+			return 0, nil
+		},
+		setEnv: func(_ string, v [][2]string) error { h.envWrites = append(h.envWrites, v...); return nil },
+	}
+	h.stdout, h.stderr = &h.out, &h.err
+	return h
+}
+
+func (h *migrateHarness) migrate() int {
+	return h.migrateDeps.migrate([]string{"--app-dir", h.app, "--state-dir", h.state, "--user", "lens"})
+}
+
+// Root makes /var/lib/lens (the unit no longer has systemd do it), runs the
+// migration as the service from a staged copy of itself, and writes the
+// constant target into its own .env only when .env named the legacy default.
+func TestInternalMigrateRunsAsTheServiceAndRewritesEnvItself(t *testing.T) {
+	h := newMigrateHarness(t, "")
+	h.stdout = &h.out
+	legacy := filepath.Join(h.app, "data", "access.db")
+	if err := os.WriteFile(filepath.Join(h.app, ".env"), []byte(`LENS_ACCESS_DB="`+legacy+"\"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.migrate(); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	fi, err := os.Lstat(h.state)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o750 {
+		t.Fatalf("state dir: %v %v", fi, err)
+	}
+	if !h.staged || !h.cleaned || len(h.runs) != 1 {
+		t.Fatalf("staged %v cleaned %v runs %v", h.staged, h.cleaned, h.runs)
+	}
+	spec := h.runs[0]
+	want := []string{"migrate-access-db", "--legacy", legacy, "--target", filepath.Join(h.state, "access.db"),
+		"--env-file", filepath.Join(h.app, ".env"), "--owner", "lens", "--keep-env"}
+	if spec.Binary != "/run/lens-runner/lens-test" || !slices.Equal(spec.Args, want) {
+		t.Fatalf("service step %s %v", spec.Binary, spec.Args)
+	}
+	if len(h.envWrites) != 1 || h.envWrites[0] != [2]string{"LENS_ACCESS_DB", filepath.Join(h.state, "access.db")} {
+		t.Fatalf("env writes %v", h.envWrites)
+	}
+
+	// A custom path, or none, is left alone; an existing state dir is kept.
+	for _, env := range []string{"", "LENS_ACCESS_DB=/srv/custom.db\n"} {
+		h2 := newMigrateHarness(t, env)
+		if err := os.Mkdir(h2.state, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ownByService(t, h2.state)
+		if code := h2.migrate(); code != 0 || len(h2.envWrites) != 0 {
+			t.Fatalf("env %q: exit %d, writes %v: %s", env, code, h2.envWrites, h2.err.String())
+		}
+		if fi, _ := os.Stat(h2.state); fi.Mode().Perm() != 0o700 {
+			t.Fatal("root changed an existing state directory's mode")
+		}
+	}
+}
+
+func TestInternalMigrateRefusals(t *testing.T) {
+	for name, tweak := range map[string]func(h *migrateHarness){
+		"not root":   func(h *migrateHarness) { h.geteuid = func() int { return 1000 } },
+		"old layout": func(h *migrateHarness) { h.trusted = func(string) error { return errors.New("owned by uid 990") } },
+		"root as service": func(h *migrateHarness) {
+			h.lookup = func(string) (runner.Account, error) { return runner.Account{}, nil }
+		},
+		"state is a link":  func(h *migrateHarness) { _ = os.Symlink(h.app, h.state) },
+		"state is a file":  func(h *migrateHarness) { _ = os.WriteFile(h.state, nil, 0o600) },
+		"state is foreign": func(h *migrateHarness) { _ = os.Mkdir(h.state, 0o750); h.lookup = otherOwner },
+	} {
+		h := newMigrateHarness(t, "")
+		tweak(h)
+		if code := h.migrate(); code != 1 || len(h.runs) != 0 || len(h.envWrites) != 0 {
+			t.Errorf("%s: exit %d, runs %v, writes %v", name, code, h.runs, h.envWrites)
+		}
+		if name == "state is a link" {
+			if fi, _ := os.Lstat(h.state); fi.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("%s: the link was replaced", name)
+			}
+		}
+		if !strings.Contains(h.err.String(), "migrate-access-db") {
+			t.Errorf("%s: stderr %q", name, h.err.String())
+		}
+	}
+	// A failed service step is passed on, and .env is not touched.
+	h := newMigrateHarness(t, `LENS_ACCESS_DB="`+"x"+"\"\n")
+	h.run = func(context.Context, string, string, runner.Spec) (int, error) { return 3, nil }
+	if code := h.migrate(); code != 3 || len(h.envWrites) != 0 {
+		t.Fatalf("failed step: exit %d, writes %v", code, h.envWrites)
+	}
+}
+
+// serviceAccount is the account the harness's lookup returns: the test user,
+// or under root a non-root uid (every service step refuses uid 0).
+func serviceAccount() runner.Account {
+	if os.Getuid() == 0 {
+		return runner.Account{Name: "lens", UID: 65534, GID: 65534}
+	}
+	return runner.Account{Name: "lens", UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}
+}
+
+// ownByService gives path to serviceAccount under root.
+func ownByService(t *testing.T, path string) {
+	t.Helper()
+	if os.Getuid() == 0 {
+		if err := os.Chown(path, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func otherOwner(string) (runner.Account, error) {
+	return runner.Account{Name: "lens", UID: serviceAccount().UID + 1, GID: 1}, nil
+}

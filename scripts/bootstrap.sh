@@ -202,8 +202,15 @@ step "2/7  Preparing $APP_DIR + '$APP_USER' user"
 if ! id -u "$APP_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin "$APP_USER"
 fi
+# The new layout (F-127 redesign): an existing $APP_DIR that is root's
+# (root-trusted) stays root's. Nothing in it is handed to the service; root
+# reaches the service's files only by running a process as the service. The
+# verified binary confirms this first answer in step 3. Every other box keeps
+# the old path.
+NEW_LAYOUT=0
+if lens_prebinary_trusted "$APP_DIR"; then NEW_LAYOUT=1; fi
 mkdir -p "$APP_DIR"
-chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+if [[ "$NEW_LAYOUT" != 1 ]]; then chown -R "$APP_USER:$APP_USER" "$APP_DIR"; fi
 
 # ── rootless podman for the deep-scrape container ───────────────────────
 # System users get no subuid/subgid ranges, so rootless podman can't unpack
@@ -291,9 +298,22 @@ fi
 # (managed-files), the legacy auth DB during its one-time migration (data),
 # and rootless podman's storage/config under the service user's home
 # (.local/.config/.cache hold the pre-seeded Chrome image).
+# The verified binary confirms step 2's answer about the layout; a release
+# that predates the check reads as the old layout, so it is refused on a new
+# one.
+built_new=0
+if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then built_new=1; fi
+[[ "$built_new" == "$NEW_LAYOUT" ]] \
+  || die "the layout checks disagree about $APP_DIR (bash: $NEW_LAYOUT, binary: $built_new)"
+# The new layout's unit has no StateDirectory=.
+UNIT_SRC=lens.service
+if [[ "$NEW_LAYOUT" == 1 ]]; then UNIT_SRC=lens-layout2.service; fi
+[[ -f "$PRIV_DIR/tree/deploy/$UNIT_SRC" ]] || die "this release has no deploy/$UNIT_SRC for this layout"
 rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \
   "$INSTALL_SRC_DIR/" "$APP_DIR/"
-chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+if [[ "$NEW_LAYOUT" != 1 ]]; then
+  chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+fi
 # bin/ is root:root (the service only executes it). It is assembled in the
 # root-only directory and renamed into place: a rename onto anything the
 # service user planted at that name fails instead of writing through it.
@@ -370,27 +390,38 @@ export AUTH_CLIENT_ID="${AUTH_CLIENT_ID:-}" AUTH_CLIENT_SECRET="${AUTH_CLIENT_SE
 # Merge only the configured keys; retain custom settings and comments on rerun.
 # Values travel through the environment, never argv (ps would show them).
 "$LENS_BIN" env set "$ENV_FILE" "${LENS_ENV_KEYS[@]}" || die "could not write $ENV_FILE"
-chown "$APP_USER:$APP_USER" "$ENV_FILE"
-# Owner-only: the file carries the session secret, the central-auth client
-# secret, and the OpenRouter key.
-chmod 0600 "$ENV_FILE"
+if [[ "$NEW_LAYOUT" != 1 ]]; then
+  chown "$APP_USER:$APP_USER" "$ENV_FILE"
+  # Owner-only: the file carries the session secret, the central-auth client
+  # secret, and the OpenRouter key.
+  chmod 0600 "$ENV_FILE"
+fi
+# On the new layout env set already wrote it root:lens 0640 by rename: root's
+# file, which the service reads through its group.
 ok "env seeded"
 
 # Persistent auth state must not live beneath APP_DIR: release syncs replace
 # that tree. Stop an existing service so no session or allowlist write can land
 # between SQLite's online backup and the restart on the new database.
 systemctl stop lens.service 2>/dev/null || true
-"$LENS_BIN" migrate-access-db \
-  --legacy "$APP_DIR/data/access.db" \
-  --target /var/lib/lens/access.db \
-  --env-file "$ENV_FILE" \
-  --owner "$APP_USER" \
-  || die "could not prepare persistent Lens access database"
+if [[ "$NEW_LAYOUT" == 1 ]]; then
+  # Root makes /var/lib/lens when missing (the unit no longer has systemd
+  # make it) and runs the migration as the service, through the runner.
+  "$LENS_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir /var/lib/lens --user "$APP_USER" \
+    || die "could not prepare persistent Lens access database"
+else
+  "$LENS_BIN" migrate-access-db \
+    --legacy "$APP_DIR/data/access.db" \
+    --target /var/lib/lens/access.db \
+    --env-file "$ENV_FILE" \
+    --owner "$APP_USER" \
+    || die "could not prepare persistent Lens access database"
+fi
 
 step "5/7  Installing systemd units + CLI"
 # From the root-only build tree: $APP_DIR is service-owned, and a unit's
 # directives run as root.
-install -m 0644 "$PRIV_DIR/tree/deploy/lens.service" /etc/systemd/system/
+install -m 0644 "$PRIV_DIR/tree/deploy/$UNIT_SRC" /etc/systemd/system/lens.service
 # The operator CLI is the binary itself, as a root-owned copy outside the
 # service-owned tree (see lens_install_cli in scripts/lib/deploy.sh).
 lens_install_cli "$LENS_BIN" "$CLI_TARGET" root:root

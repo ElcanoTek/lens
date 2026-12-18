@@ -218,7 +218,7 @@ esac
 	lockBody := fmt.Sprintf("version v3.1.4\nlinux/amd64 %s\nlinux/arm64 %s\n", cosignDigest, cosignDigest)
 	write(t, filepath.Join(root, "scripts/cosign.lock"), lockBody, 0o644)
 
-	binBody := []byte(fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"lens %s (%s)\" ;;\n  migrate-access-db) shift; [ -n \"${MIGRATE_LOG:-}\" ] && echo \"$*\" >> \"$MIGRATE_LOG\" ;;\nesac\n", strings.TrimPrefix(tag, "v"), commit))
+	binBody := []byte(fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"lens %s (%s)\" ;;\n  migrate-access-db) shift; [ -n \"${MIGRATE_LOG:-}\" ] && echo \"$*\" >> \"$MIGRATE_LOG\" ;;\n  internal) exit 1 ;;\nesac\n", strings.TrimPrefix(tag, "v"), commit))
 
 	f := &releaseFixture{
 		root:       root,
@@ -443,7 +443,7 @@ exec %q "$@"
 	gitIn(b.src, "tag", "-f", "-a", tag, releaseSha, "-m", "lens 2026.11.07.1")
 	f.update(func(f *releaseFixture) {
 		f.commit = releaseSha
-		f.binaryBody = []byte(fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"lens %s (%s)\" ;;\n  migrate-access-db) shift; [ -n \"${MIGRATE_LOG:-}\" ] && echo \"$*\" >> \"$MIGRATE_LOG\" ;;\nesac\n", strings.TrimPrefix(tag, "v"), releaseSha))
+		f.binaryBody = []byte(fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  --version) echo \"lens %s (%s)\" ;;\n  migrate-access-db) shift; [ -n \"${MIGRATE_LOG:-}\" ] && echo \"$*\" >> \"$MIGRATE_LOG\" ;;\n  internal) exit 1 ;;\nesac\n", strings.TrimPrefix(tag, "v"), releaseSha))
 	})
 
 	gitIn(b.src, "push", "-q", "--force", "origin", "HEAD:refs/heads/main", "refs/tags/"+tag)

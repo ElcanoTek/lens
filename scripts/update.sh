@@ -84,6 +84,13 @@ die()  { printf '%s✗ %s%s\n' "$c_red" "$*" "$c_reset" >&2; exit 1; }
 [[ -d "$APP_DIR" ]]      || die "no existing install at $APP_DIR"
 lens_lock "$@"
 
+# The new layout (F-127 redesign): $APP_DIR is root's (root-trusted), and
+# root reaches the service's files only by running a process as the service.
+# First answer from bash (no verified binary yet); the staged binary confirms
+# it below. Every other box keeps the old path.
+NEW_LAYOUT=0
+if lens_prebinary_trusted "$APP_DIR"; then NEW_LAYOUT=1; fi
+
 step "1/4  Fetching latest"
 cd "$SRC_DIR"
 git() { lens_git "$SRC_DIR" "$@"; }
@@ -286,7 +293,10 @@ ensure_auth_pubkey() {
     warn "non-interactive — set it with: lens env edit   (then: lens restart)"
   fi
 }
-ensure_auth_pubkey
+# On the new layout .env is root's (root:lens 0640) and is written only
+# through `lens env set` from the verified staged binary, after staging
+# (ensure_auth_pubkey_root below).
+if [[ "$NEW_LAYOUT" != 1 ]]; then ensure_auth_pubkey; fi
 
 # ── 1c. rootless podman for deep scrapes ─────────────────────────────────
 # Heals boxes bootstrapped before deep-scrape support: system users get no
@@ -363,14 +373,64 @@ built="$("$STAGING/bin/lens" --version 2>/dev/null || true)"
 # below the service user owns $STAGING and could swap its bin/ entry, so
 # nothing root executes may come from there.
 install -m 0755 "$STAGING/bin/lens" "$PRIV_DIR/lens"
+# The verified binary confirms bash's answer about the layout; a release that
+# predates the check reads as the old layout, so it is refused on a new one.
+staged_new=0
+if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then staged_new=1; fi
+[[ "$staged_new" == "$NEW_LAYOUT" ]] \
+  || die "the layout checks disagree about $APP_DIR (bash: $NEW_LAYOUT, $built: $staged_new); live install untouched"
 # Likewise every file root installs into the system: the unit (its
 # directives run as root) and the motd.
 install -d -m 0755 "$PRIV_DIR/deploy"
 install -m 0644 "$STAGING/deploy/lens.service" "$STAGING/deploy/motd" "$PRIV_DIR/deploy/"
+if [[ "$NEW_LAYOUT" == 1 ]]; then
+  # The new layout's unit has no StateDirectory=; it replaces root's copy of
+  # lens.service.
+  install -m 0644 "$STAGING/deploy/lens-layout2.service" "$PRIV_DIR/deploy/" \
+    || die "this release has no deploy/lens-layout2.service for the new layout; live install untouched"
+  mv -f -- "$PRIV_DIR/deploy/lens-layout2.service" "$PRIV_DIR/deploy/lens.service"
+fi
 chown -R "$BIN_OWNER" "$PRIV_DIR"
-chown -R "$APP_USER:$APP_USER" "$STAGING"
-chown -R "$BIN_OWNER" "$STAGING/bin"
+if [[ "$NEW_LAYOUT" == 1 ]]; then
+  # Root's tree stays root's: the release files are root's, and the home
+  # stays enterable (rsync -a gives $APP_DIR the staging tree's own mode).
+  chown -R "$BIN_OWNER" "$STAGING"
+  chmod 0755 "$STAGING"
+else
+  chown -R "$APP_USER:$APP_USER" "$STAGING"
+  chown -R "$BIN_OWNER" "$STAGING/bin"
+fi
 ok "staging release ready: $built"
+
+# ── unified-auth key, new layout ─────────────────────────────────────────
+# As ensure_auth_pubkey, but .env is root's: read it with the verified
+# binary, and write it the one way root writes configuration (lens env set:
+# a temp file in $APP_DIR, root:lens 0640, renamed into place).
+ensure_auth_pubkey_root() {
+  local found="" f v pubkey_in
+  for f in "$APP_DIR/.env.shared" "$APP_DIR/.env"; do
+    [[ -f "$f" ]] || continue
+    v="$(lens_env_value "$PRIV_DIR/lens" "$f" AUTH_SIGNING_PUBKEY)"
+    [[ -n "$v" ]] && found="$v"
+  done
+  [[ -n "$found" ]] && return 0
+  warn "AUTH_SIGNING_PUBKEY is not set: Lens can't verify the elcano_auth"
+  warn "cookie, so every request will redirect to auth in a loop until it is."
+  if [[ -t 0 ]]; then
+    printf '%s?%s Paste it now (run `auth pubkey` on the auth host; blank to skip): ' "$c_cyan" "$c_reset"
+    read -r pubkey_in
+    if [[ -n "$pubkey_in" ]]; then
+      AUTH_SIGNING_PUBKEY="$pubkey_in" "$PRIV_DIR/lens" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY \
+        || die "could not write AUTH_SIGNING_PUBKEY to $APP_DIR/.env; live install untouched"
+      ok "AUTH_SIGNING_PUBKEY written to $APP_DIR/.env"
+    else
+      warn "skipped; set it later with: lens env edit   (then: lens restart)"
+    fi
+  else
+    warn "non-interactive; set it with: lens env edit   (then: lens restart)"
+  fi
+}
+if [[ "$NEW_LAYOUT" == 1 ]]; then ensure_auth_pubkey_root; fi
 
 step "3/4  Swapping + restarting"
 BACKUP="$(mktemp -d "${APP_DIR}.rollback.XXXXXX")"
@@ -411,12 +471,20 @@ trap rollback EXIT
 systemctl stop "$SERVICE"
 # Persistent auth state lives in $STATE_DIR (/var/lib/lens), outside the release tree.
 # Stopped first so no session or allowlist write lands between the online
-# backup and the restart on the new database.
-if ! "$PRIV_DIR/lens" migrate-access-db \
-  --legacy "$APP_DIR/data/access.db" \
-  --target "$STATE_DIR/access.db" \
-  --env-file "$APP_DIR/.env" \
-  --owner "$APP_USER"; then
+# backup and the restart on the new database. On the new layout root only
+# makes $STATE_DIR when it is missing (the unit no longer has systemd make
+# it) and runs the migration as the service, through the runner; it then
+# rewrites .env's legacy default itself.
+if [[ "$NEW_LAYOUT" == 1 ]]; then
+  migrate=("$PRIV_DIR/lens" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER")
+else
+  migrate=("$PRIV_DIR/lens" migrate-access-db
+    --legacy "$APP_DIR/data/access.db"
+    --target "$STATE_DIR/access.db"
+    --env-file "$APP_DIR/.env"
+    --owner "$APP_USER")
+fi
+if ! "${migrate[@]}"; then
   systemctl start "$SERVICE" 2>/dev/null || true
   die "could not prepare persistent Lens access database; previous service restarted"
 fi

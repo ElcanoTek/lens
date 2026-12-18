@@ -13,11 +13,24 @@ import (
 )
 
 // fakeLens stands in for bin/lens: it reports the revision the Makefile
-// stamped and records migrate-access-db calls.
+// stamped, records migrate-access-db and env set calls, and answers the
+// root-trusted check as FAKE_TRUSTED says (a box under the test's temp dir is
+// never root-trusted, so the default is the old layout).
 const fakeLens = `#!/bin/sh
 case "$1" in
   --version) echo "lens test (@COMMIT@)" ;;
   migrate-access-db) shift; echo "$*" >> "$MIGRATE_LOG" ;;
+  internal) shift
+    case "$1" in
+      check-trusted) [ "${FAKE_TRUSTED:-0}" = 1 ] ;;
+      migrate-access-db) shift; echo "internal $*" >> "$MIGRATE_LOG" ;;
+      *) exit 2 ;;
+    esac ;;
+  env) shift
+    case "$1" in
+      dump0) ;;
+      set) shift; echo "env set $* $AUTH_SIGNING_PUBKEY" >> "$MIGRATE_LOG" ;;
+    esac ;;
 esac
 `
 
@@ -40,8 +53,43 @@ type updateBox struct {
 // when it re-execs the new one.
 func newUpdateBox(t *testing.T) updateBox {
 	t.Helper()
-	requireTools(t, "git", "rsync", "make", "sed")
+	return newUpdateBoxIn(t, scratchDir(t))
+}
+
+// scratchDir is a fresh temp dir. As root it and its parent are made 0755,
+// so the non-root service account root's cases run as (serviceUser) can
+// enter it, as it can enter /opt/lens.
+func scratchDir(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
+	if os.Geteuid() == 0 {
+		for _, d := range []string{dir, filepath.Dir(dir)} {
+			if err := os.Chmod(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return dir
+}
+
+// serviceUser is the service account update.sh is given: the test user, or
+// nobody under root, so a root run never makes root its own service account
+// (on the new layout every service-side step refuses a uid-0 account).
+func serviceUser(t *testing.T) string {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		return "nobody"
+	}
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.Username
+}
+
+func newUpdateBoxIn(t *testing.T, dir string) updateBox {
+	t.Helper()
+	requireTools(t, "git", "rsync", "make", "sed")
 	b := updateBox{dir: dir, src: filepath.Join(dir, "lens-src"), app: filepath.Join(dir, "lens"),
 		unit: filepath.Join(dir, "units"), cli: filepath.Join(dir, "cli"), stubs: filepath.Join(dir, "stubs"),
 		systemctlLog: filepath.Join(dir, "systemctl.log"), migrateLog: filepath.Join(dir, "migrate.log")}
@@ -49,7 +97,7 @@ func newUpdateBox(t *testing.T) updateBox {
 	// Source checkout: the real deploy scripts + unit, a fake build.
 	for _, rel := range []string{
 		"scripts/update.sh", "scripts/lib/deploy.sh", "scripts/lib/release.sh",
-		"scripts/version.sh", "scripts/cosign.lock", "deploy/lens.service", "deploy/motd",
+		"scripts/version.sh", "scripts/cosign.lock", "deploy/lens.service", "deploy/lens-layout2.service", "deploy/motd",
 	} {
 		write(t, filepath.Join(b.src, rel), read(t, rel), 0o755)
 	}
@@ -107,7 +155,7 @@ func (b updateBox) env(t *testing.T, kv ...string) []string {
 		// LENS_FROM_SOURCE=1; signed-release tests override with LENS_FROM_SOURCE=0.
 		"LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1", "LENS_UPDATE_BASE_SHA=0123456789ab", "LENS_DEPLOY_LOCKED=1",
 		"LENS_FROM_SOURCE=1",
-		"SRC_DIR=" + b.src, "APP_DIR=" + b.app, "APP_USER=" + u.Username, "LENS_BIN_OWNER=" + u.Username,
+		"SRC_DIR=" + b.src, "APP_DIR=" + b.app, "APP_USER=" + serviceUser(t), "LENS_BIN_OWNER=" + u.Username,
 		"LENS_UNIT_DIR=" + b.unit, "LENS_CLI_TARGET=" + b.cli, "LENS_STATE_DIR=" + filepath.Join(b.dir, "state"),
 		"LENS_MOTD_FILE=" + filepath.Join(b.dir, "motd"), "LENS_BUILD_CACHE=" + filepath.Join(b.dir, "cache"),
 		"LENS_UPDATE_SKIP_DEEP=1", "LENS_UPDATE_TEST_NONROOT=1", "LENS_HEALTH_ATTEMPTS=1",

@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/ElcanoTek/lens/internal/auth"
+	"github.com/ElcanoTek/lens/internal/opscli"
+	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/trust"
+)
+
+// migrateDeps are the side effects of `lens internal migrate-access-db`;
+// tests replace them.
+type migrateDeps struct {
+	geteuid func() int
+	trusted func(string) error
+	lookup  func(string) (runner.Account, error)
+	// stage copies this verified binary where the service can execute it.
+	stage func() (string, func(), error)
+	run   func(ctx context.Context, user, home string, spec runner.Spec) (int, error)
+	// setEnv writes root's .env (opscli.SetRootEnv).
+	setEnv         func(path string, values [][2]string) error
+	stdout, stderr io.Writer
+}
+
+func realMigrateDeps() migrateDeps {
+	return migrateDeps{
+		geteuid: os.Geteuid, trusted: trust.Check, lookup: runner.LookupAccount, stage: runner.StageSelf,
+		run: func(ctx context.Context, user, home string, spec runner.Spec) (int, error) {
+			return runner.New(user, home).Run(ctx, spec)
+		},
+		setEnv: opscli.SetRootEnv, stdout: os.Stdout, stderr: os.Stderr,
+	}
+}
+
+func migrateAccessDBAsService(args []string) int {
+	return realMigrateDeps().migrate(args)
+}
+
+// migrate is `lens internal migrate-access-db --app-dir DIR --state-dir DIR
+// [--user USER]`, root's side of the access database migration on the new
+// layout (F-127 redesign, R2, R6, R7). update.sh and bootstrap.sh call it
+// from the binary they just verified or built, with the service stopped.
+//
+//   - Root makes the state directory (/var/lib/lens) when it is missing,
+//     with mkdirat and fchown and nothing more, because the unit no longer
+//     has systemd make it (no StateDirectory=). One that exists must be the
+//     service's own directory; root never looks inside it.
+//   - `lens migrate-access-db --keep-env` runs as the service through the
+//     runner, from a copy of this binary in /run/lens-runner, so the
+//     databases are opened, copied and checked with the service's rights.
+//   - Root then reads .env itself (root's file on the new layout) and, when
+//     it names the legacy default, writes its own constant target there. The
+//     service's output is only passed on as text (R7).
+func (d migrateDeps) migrate(args []string) int {
+	fs := flag.NewFlagSet("lens internal migrate-access-db", flag.ContinueOnError)
+	fs.SetOutput(d.stderr)
+	appDir := fs.String("app-dir", "", "the Lens home (root-trusted)")
+	stateDir := fs.String("state-dir", "", "the service's state directory (/var/lib/lens)")
+	user := fs.String("user", opscli.ServiceUser(), "the service account")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *appDir == "" || *stateDir == "" {
+		fmt.Fprintln(d.stderr, "usage: lens internal migrate-access-db --app-dir DIR --state-dir DIR [--user USER]")
+		return 2
+	}
+	fail := func(format string, a ...any) int {
+		fmt.Fprintf(d.stderr, "lens internal migrate-access-db: "+format+"\n", a...)
+		return 1
+	}
+	if d.geteuid() != 0 {
+		return fail("needs root")
+	}
+	app, state := filepath.Clean(*appDir), filepath.Clean(*stateDir)
+	if err := d.trusted(app); err != nil {
+		return fail("%s is not on the new layout: %v", app, err)
+	}
+	if err := d.trusted(filepath.Dir(state)); err != nil {
+		return fail("%v", err)
+	}
+	acct, err := d.lookup(*user)
+	if err != nil {
+		return fail("service account %q missing: %v", *user, err)
+	}
+	if acct.UID == 0 {
+		return fail("the service account is root")
+	}
+	if err := makeStateDir(state, acct); err != nil {
+		return fail("%v", err)
+	}
+	bin, cleanup, err := d.stage()
+	if err != nil {
+		return fail("cannot stage this binary for the service: %v", err)
+	}
+	defer cleanup()
+	legacy, target, envFile := filepath.Join(app, "data", "access.db"), filepath.Join(state, "access.db"), filepath.Join(app, ".env")
+	code, err := d.run(context.Background(), *user, app, runner.Spec{
+		Binary: bin,
+		Args: []string{"migrate-access-db", "--legacy", legacy, "--target", target,
+			"--env-file", envFile, "--owner", *user, "--keep-env"},
+		Stdout: d.stdout, Stderr: d.stderr, Timeout: 15 * time.Minute,
+	})
+	if err != nil {
+		return fail("%v", err)
+	}
+	if code != 0 {
+		return code
+	}
+	configured, found, err := auth.ConfiguredAccessPath(envFile)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if found && configured == legacy {
+		if err := d.setEnv(envFile, [][2]string{{"LENS_ACCESS_DB", target}}); err != nil {
+			return fail("%v", err)
+		}
+		fmt.Fprintf(d.stdout, "updated LENS_ACCESS_DB in %s\n", envFile)
+	}
+	return 0
+}
+
+// makeStateDir makes the service's state directory when it is missing:
+// mkdirat in its root-trusted parent, then fchown of the new directory
+// through a descriptor opened without following links, and nothing more (the
+// service sets its mode). One that exists must be a real directory the
+// service account owns; root never goes below it (R2).
+func makeStateDir(path string, acct runner.Account) error {
+	parent, err := unix.Open(filepath.Dir(path), unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(parent) }()
+	name := filepath.Base(path)
+	var st unix.Stat_t
+	err = unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	switch {
+	case err == nil:
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != acct.UID {
+			return fmt.Errorf("%s exists but is not a directory the service account (uid %d) owns; move it aside first", path, acct.UID)
+		}
+		return nil
+	case !errors.Is(err, unix.ENOENT):
+		return err
+	}
+	if err := unix.Mkdirat(parent, name, 0o750); err != nil {
+		return err
+	}
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return unix.Fchown(fd, int(acct.UID), int(acct.GID))
+}

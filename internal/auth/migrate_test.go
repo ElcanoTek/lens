@@ -318,3 +318,100 @@ func TestPyPath(t *testing.T) {
 		}
 	}
 }
+
+// walOnlyDB leaves at path a WAL-mode database whose last write is only in
+// path-wal, with no path-shm: the files a lens serve killed on SIGTERM leaves
+// behind once the shared-memory file is gone (agy finding F2 on #110). The
+// database is written in a scratch directory with automatic checkpoints off,
+// and its two files copied while the writer is still open (closing would
+// checkpoint the WAL away).
+func walOnlyDB(t *testing.T, path, marker string) {
+	t.Helper()
+	scratch := filepath.Join(t.TempDir(), "w.db")
+	db, err := sql.Open("sqlite", scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		"PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0",
+		"CREATE TABLE state (marker TEXT NOT NULL)", "INSERT INTO state(marker) VALUES ('" + marker + "')",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(scratch + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if suffix == "-wal" && len(raw) == 0 {
+			t.Fatal("the write was checkpointed; the WAL is empty")
+		}
+		if err := os.WriteFile(path+suffix, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(path + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("%s-shm exists", path)
+	}
+}
+
+// F2: run as the files' owner (the service, through the runner), an existing
+// target with a -wal and no -shm validates, and the update goes on. A
+// read-only SQLite connection cannot create the -shm it needs to read the
+// WAL, so main's mode=ro check failed here and stopped lens update.
+func TestExistingTargetWithAWALAndNoSHMValidatesAsTheOwner(t *testing.T) {
+	_, target := migratePaths(t)
+	walOnlyDB(t, target, "wal-only-state")
+	migrated, err := MigrateAccessDatabase(context.Background(), target+".no-legacy", target, os.Getuid(), os.Getgid())
+	if err != nil || migrated {
+		t.Fatalf("existing WAL target: migrated %v, err %v", migrated, err)
+	}
+	if readMarker(t, target) != "wal-only-state" {
+		t.Fatal("target lost its WAL write")
+	}
+}
+
+// F2, legacy side: a legacy database whose last writes are only in its WAL
+// migrates with those writes.
+func TestLegacyDatabaseWithAWALAndNoSHMMigratesItsWALWrites(t *testing.T) {
+	legacy, target := migratePaths(t)
+	walOnlyDB(t, legacy, "written-to-the-wal")
+	migrated, err := MigrateAccessDatabase(context.Background(), legacy, target, os.Getuid(), os.Getgid())
+	if err != nil || !migrated {
+		t.Fatalf("migrated %v, err %v", migrated, err)
+	}
+	if readMarker(t, target) != "written-to-the-wal" {
+		t.Fatal("the WAL's write did not reach the target")
+	}
+}
+
+// --keep-env: the service half (the new layout) never writes .env, which is
+// root's (root:lens 0640); root rewrites the legacy default itself.
+func TestMigrationCommandKeepEnvLeavesTheEnvFileAlone(t *testing.T) {
+	legacy, target := migratePaths(t)
+	envFile := filepath.Join(filepath.Dir(filepath.Dir(legacy)), ".env")
+	createMarkerDB(t, legacy, "kept")
+	body := `LENS_ACCESS_DB="` + legacy + "\"\n"
+	_ = os.WriteFile(envFile, []byte(body), 0o600)
+	var out, errOut bytes.Buffer
+	code := migrateMain(context.Background(), []string{"--legacy", legacy, "--target", target, "--env-file", envFile, "--owner", currentUserName(t), "--keep-env"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if readMarker(t, target) != "kept" {
+		t.Fatal("not migrated")
+	}
+	if data, _ := os.ReadFile(envFile); string(data) != body {
+		t.Fatalf("env rewritten: %q", data)
+	}
+	if strings.Contains(out.String(), "updated LENS_ACCESS_DB") {
+		t.Fatalf("output %q", out.String())
+	}
+}

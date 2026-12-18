@@ -23,6 +23,7 @@
 package submit
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/ElcanoTek/lens/internal/categories"
 	"github.com/ElcanoTek/lens/internal/opscli"
+	"github.com/ElcanoTek/lens/internal/runner"
 )
 
 const usage = "usage: lens submit FILE [--name NAME] [--categories JSON] [--ctv] [--decision-model M]\n" +
@@ -62,9 +64,18 @@ type Runner struct {
 	AsServiceUser func(args []string) (done bool, code int)
 	AppDir        string
 	ServiceUser   string
-	Sleep         func(time.Duration)
-	Stdout        io.Writer
-	Stderr        io.Writer
+	// The new layout (internal/submit/newlayout.go).
+	NewLayout func() bool
+	Getenv    func(string) string
+	LookupUID func(uid string) (runner.Account, error)
+	// StartOpener starts the opener as the caller with stdout to w and
+	// returns its wait function.
+	StartOpener func(ctx context.Context, exe string, args []string, caller Caller, w *os.File, stderr io.Writer) (func() error, error)
+	// RunAsService runs a step as the service account (the runner).
+	RunAsService func(ctx context.Context, spec runner.Spec) (int, error)
+	Sleep        func(time.Duration)
+	Stdout       io.Writer
+	Stderr       io.Writer
 }
 
 // NewRunner returns a Runner wired to the real machine.
@@ -73,6 +84,10 @@ func NewRunner() *Runner {
 		Geteuid: os.Geteuid, LookupUser: lookupUser, Chown: os.Chown, Executable: os.Executable,
 		Exec: execReplace, AsServiceUser: opscli.AsServiceUser,
 		AppDir: opscli.AppDir(), ServiceUser: opscli.ServiceUser(),
+		NewLayout: opscli.NewLayout, Getenv: os.Getenv, LookupUID: lookupUID, StartOpener: startOpener,
+		RunAsService: func(ctx context.Context, spec runner.Spec) (int, error) {
+			return runner.New(opscli.ServiceUser(), opscli.AppDir()).Run(ctx, spec)
+		},
 		Sleep: time.Sleep, Stdout: os.Stdout, Stderr: os.Stderr,
 	}
 }
@@ -88,6 +103,8 @@ type options struct {
 	timeout                                                  float64
 	// client side only
 	entry, input string
+	// service half only: the categories file comes in the stream
+	streamed bool
 }
 
 func modelFlag(fs *flag.FlagSet, target *string, name, help string) {
@@ -118,6 +135,7 @@ func parseFlags(args []string, stderr io.Writer, client bool) (*options, []strin
 	if client {
 		fs.StringVar(&o.entry, "entry", "", "spool entry (internal)")
 		fs.StringVar(&o.input, "input", "", "input file name in the entry (internal)")
+		fs.BoolVar(&o.streamed, "categories-streamed", false, "the categories file comes in the input stream (internal)")
 	}
 	if err := fs.Parse(args); err != nil {
 		return nil, nil, err
@@ -166,6 +184,22 @@ func (r *Runner) operator(args []string) int {
 		return 2
 	}
 	file := args[0]
+	if r.NewLayout != nil && r.NewLayout() {
+		// Root never looks at FILE on the new layout: the opener reads it
+		// as the caller (R11).
+		opts, rest, err := parseFlags(args[1:], r.Stderr, false)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return 2
+		}
+		if len(rest) > 0 {
+			fmt.Fprintf(r.Stderr, "lens submit: unexpected argument: %s\n%s", rest[0], usage)
+			return 2
+		}
+		return r.operatorNewLayout(file, opts)
+	}
 	if !isRegular(file) {
 		fmt.Fprintf(r.Stderr, "lens submit: no such file: %s\n", file)
 		return 1

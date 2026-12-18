@@ -107,19 +107,57 @@ lens_clean_dir() {
 # point it elsewhere. The override is for internal/deploytest.
 LENS_DEPLOY_TMP="${LENS_DEPLOY_TMP:-/run/lens-deploy}"
 
-# lens_mktemp [-d] — mktemp inside $LENS_DEPLOY_TMP, which is made 0700 when
-# missing and refused when it is a symlink, not a directory, or not this
-# user's.
-# shellcheck disable=SC2120 # release.sh passes -d
-lens_mktemp() {
+# lens_deploy_dir: make $LENS_DEPLOY_TMP 0700 when missing; refuse it when
+# it is a symlink, not a directory, or not this user's.
+lens_deploy_dir() {
   local dir="$LENS_DEPLOY_TMP"
   mkdir -m 0700 -- "$dir" 2>/dev/null || true
   if [[ -L "$dir" || ! -d "$dir" || ! -O "$dir" ]]; then
-    echo "$dir is not a directory this user owns — refusing to make temp files there" >&2
+    echo "$dir is not a directory this user owns; refusing to use it" >&2
     return 1
   fi
-  chmod 0700 -- "$dir" || return
-  mktemp -p "$dir" "$@"
+  chmod 0700 -- "$dir"
+}
+
+# lens_mktemp [-d]: mktemp inside $LENS_DEPLOY_TMP (lens_deploy_dir).
+# shellcheck disable=SC2120 # release.sh passes -d
+lens_mktemp() {
+  lens_deploy_dir || return
+  mktemp -p "$LENS_DEPLOY_TMP" "$@"
+}
+
+# lens_prebinary_trusted PATH: the root-trusted check (internal/trust) in
+# bash, for the moment before a verified binary exists to ask: every
+# directory from / to PATH is a real directory (no symlink), owned by uid 0,
+# not writable by group or others, without an ACL (the "+" ls -ld prints).
+# Stricter than the Go check (a root symlink fails here), and only ever a
+# first answer: the scripts confirm it with `lens internal check-trusted`
+# once they have a binary, and stop when the two disagree.
+lens_prebinary_trusted() {
+  local path dir owner perm cur="" part
+  path="$(lens_clean_dir "$1")"
+  [[ "$path" == /* ]] || return 1
+  local -a parts dirs=(/)
+  IFS=/ read -r -a parts <<<"${path#/}"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    cur+="/$part"
+    dirs+=("$cur")
+  done
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    read -r owner perm < <(stat -c '%u %a' -- "$dir") || return 1
+    [[ "$owner" == 0 ]] || return 1
+    (( (8#$perm & 8#022) == 0 )) || return 1
+    [[ "$(ls -ld -- "$dir" | cut -c11)" != "+" ]] || return 1
+  done
+}
+
+# lens_new_layout BIN APP_DIR: whether APP_DIR is on the new layout (F-127
+# redesign: root's home, root-trusted), asked of the verified binary BIN.
+# A binary that predates the check exits 2, which reads as the old layout.
+lens_new_layout() {
+  "$1" internal check-trusted "$2" >/dev/null 2>&1
 }
 
 # The .env keys bootstrap writes, and the only ones a re-run reads back
@@ -156,9 +194,13 @@ lens_env_value() {
 
 lens_lock() {
   # flock's parent owns the lock across update.sh's self-exec; no inheritable
-  # descriptor leaks into systemd or long-lived child processes.
+  # descriptor leaks into systemd or long-lived child processes. The lock
+  # lives in root's own 0700 deploy directory: in /run/lock (world-writable
+  # on some distributions) another account could create the lock file first,
+  # or hold it, and so block every update.
   if [[ "${LENS_DEPLOY_LOCKED:-0}" != 1 ]]; then
-    exec flock --nonblock --conflict-exit-code 75 --close /run/lock/lens-deploy.lock \
+    lens_deploy_dir || exit 1
+    exec flock --nonblock --conflict-exit-code 75 --close "$LENS_DEPLOY_TMP/deploy.lock" \
       env LENS_DEPLOY_LOCKED=1 bash "$0" "$@"
   fi
 }

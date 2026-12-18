@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/ElcanoTek/lens/internal/dotenv"
+	"github.com/ElcanoTek/lens/internal/runner"
 )
 
 type execCall struct {
@@ -24,12 +25,17 @@ type execCall struct {
 
 type harness struct {
 	*CLI
-	execs  []execCall
-	runs   [][]string
-	chowns []string
-	chmods []string
-	stdout bytes.Buffer
-	stderr bytes.Buffer
+	// trusted names the paths the fake T check passes; anything else is
+	// untrusted (a box on the old layout).
+	trusted  map[string]bool
+	fchowns  []string
+	services []runner.Spec
+	execs    []execCall
+	runs     [][]string
+	chowns   []string
+	chmods   []string
+	stdout   bytes.Buffer
+	stderr   bytes.Buffer
 }
 
 func newHarness(t *testing.T, euid int, env map[string]string) *harness {
@@ -62,6 +68,22 @@ func newHarness(t *testing.T, euid int, env map[string]string) *harness {
 		Doctor: func(args []string) int { h.runs = append(h.runs, append([]string{"doctor"}, args...)); return 0 },
 		Stdin:  strings.NewReader(""),
 	}
+	h.trusted = map[string]bool{}
+	h.Trusted = func(p string) error {
+		if h.trusted[p] {
+			return nil
+		}
+		return errors.New(p + " is not root-trusted (test)")
+	}
+	h.Fchown = func(f *os.File, uid, gid int) error {
+		h.fchowns = append(h.fchowns, fmt.Sprintf("%s %d %d", filepath.Base(f.Name()), uid, gid))
+		return nil
+	}
+	h.RunAsService = func(_ context.Context, spec runner.Spec) (int, error) {
+		h.services = append(h.services, spec)
+		return 0, nil
+	}
+	h.DeployTmp = filepath.Join(t.TempDir(), "lens-deploy")
 	h.Run = func(_ context.Context, argv []string) int {
 		h.runs = append(h.runs, argv)
 		return 0

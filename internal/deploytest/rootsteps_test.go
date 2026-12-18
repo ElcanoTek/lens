@@ -6,7 +6,6 @@ package deploytest
 import (
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -45,18 +44,15 @@ func TestUpdateWithATrailingSlashStagesBesideTheHome(t *testing.T) {
 // service's files to that account, not to "lens".
 func TestUpdateHonoursLensAppUser(t *testing.T) {
 	b := newUpdateBox(t)
-	u, err := user.Current()
-	if err != nil {
-		t.Fatal(err)
-	}
 	chownLog := filepath.Join(b.dir, "chown.log")
 	stub(t, b.stubs, "chown", `echo "$*" >> "`+chownLog+`"`)
-	r := b.run(t, "APP_USER=", "LENS_APP_USER="+u.Username)
+	svc := serviceUser(t)
+	r := b.run(t, "APP_USER=", "LENS_APP_USER="+svc)
 	if r.code != 0 {
 		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
 	calls := readFile(t, chownLog)
-	if !strings.Contains(calls, "-R "+u.Username+":"+u.Username+" ") || strings.Contains(calls, "lens:lens") {
+	if !strings.Contains(calls, "-R "+svc+":"+svc+" ") || strings.Contains(calls, "lens:lens") {
 		t.Fatalf("chown calls:\n%s", calls)
 	}
 }
