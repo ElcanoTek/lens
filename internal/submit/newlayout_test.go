@@ -499,3 +499,51 @@ func TestStartOpenerRefusesAnUntrustedExecutable(t *testing.T) {
 		t.Fatal("the untrusted binary ran")
 	}
 }
+
+// The file itself must be closed to everyone but the caller (and the
+// caller's private group): a group or other write bit, or an ACL, would let
+// the service change it while root streams it as the caller's submission.
+func TestOpenerRefusesALeafOthersCanWrite(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sites.csv")
+	mustWrite(t, file, "x", 0o600)
+	for _, mode := range []os.FileMode{0o666, 0o662, 0o660, 0o620} {
+		if err := os.Chmod(file, mode); err != nil {
+			t.Fatal(err)
+		}
+		wantRefused(t, selfOpener(t), file, "others can write")
+	}
+	// Group-writable through the caller's own private group: accepted.
+	if err := os.Chmod(file, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	o := selfOpener(t)
+	o.privateGID = int64(os.Getegid())
+	f, err := o.open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if err := os.Chmod(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var leaf unix.Stat_t
+	if err := unix.Stat(file, &leaf); err != nil {
+		t.Fatal(err)
+	}
+	isLeaf := func(fd int) bool {
+		var st unix.Stat_t
+		return unix.Fstat(fd, &st) == nil && st.Ino == leaf.Ino && st.Dev == leaf.Dev
+	}
+	o = selfOpener(t)
+	o.acl = func(fd int) (bool, error) { return isLeaf(fd), nil }
+	wantRefused(t, o, file, "has an ACL")
+	o.acl = func(fd int) (bool, error) {
+		if isLeaf(fd) {
+			return false, errors.New("EIO")
+		}
+		return false, nil
+	}
+	wantRefused(t, o, file, "cannot be read")
+}

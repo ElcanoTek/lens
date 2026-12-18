@@ -202,13 +202,13 @@ step "2/7  Preparing $APP_DIR + '$APP_USER' user"
 if ! id -u "$APP_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin "$APP_USER"
 fi
-# The new layout (F-127 redesign): an existing $APP_DIR that is root's
-# (root-trusted) stays root's. Nothing in it is handed to the service; root
+# The new layout (F-127 redesign): an installed $APP_DIR that is root's
+# (root-trusted) stays root's; an empty one takes the old path. Nothing in it is handed to the service; root
 # reaches the service's files only by running a process as the service. The
 # verified binary confirms this first answer in step 3. Every other box keeps
 # the old path.
 NEW_LAYOUT=0
-if lens_prebinary_trusted "$APP_DIR"; then NEW_LAYOUT=1; fi
+if lens_layout2_home "$APP_DIR"; then NEW_LAYOUT=1; fi
 mkdir -p "$APP_DIR"
 if [[ "$NEW_LAYOUT" != 1 ]]; then chown -R "$APP_USER:$APP_USER" "$APP_DIR"; fi
 

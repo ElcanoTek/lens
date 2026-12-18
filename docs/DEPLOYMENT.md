@@ -483,7 +483,9 @@ command.
 
 A box whose `/opt/lens` passes the root-trusted check (`lens internal
 check-trusted /opt/lens`: every component from `/` root's, closed to group and
-others, no ACL) is on the new layout: `/opt/lens` is root's, and only
+others, no ACL) and has a release installed (`bin/lens`) is on the new layout
+(a root-owned but empty `/opt/lens`, made by hand or a mounted volume, takes the
+old path, as a missing one does): `/opt/lens` is root's, and only
 `managed-files/`, `data/`, podman's `.local`, `.config` and `.cache`, and
 `/var/lib/lens` are the service's. No box is on it yet: fresh installs move to
 it in a later release, existing boxes through a migration command. On such a

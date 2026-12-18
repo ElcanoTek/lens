@@ -178,12 +178,25 @@ func TestRunnerRefusesBinariesOutsideItsAllowlist(t *testing.T) {
 		r.Home + "/releases/r1/bin/../bin/lens",
 		filepath.Join(r.Home, "releases", "r1", "bin", "sh"),
 		filepath.Join(r.Home, "releases", "r1", "x", "bin", "lens"),
-		filepath.Join(r.Home, "bin", "lens"),
+		filepath.Join(r.Home, "bin", "sh"),
+		filepath.Join(r.Home, "x", "bin", "lens"),
 		filepath.Join(StageDir, "sub", "lens"),
 	} {
 		if _, _, _, err := run(t, r, Spec{Binary: path}); err == nil || !strings.Contains(err.Error(), "refusing") {
 			t.Errorf("%s: err = %v, want refused", path, err)
 		}
+	}
+	// <home>/bin/lens, what an operator runs as /opt/lens/bin/lens, is one of
+	// the places.
+	homeBin := filepath.Join(r.Home, "bin", "lens")
+	if err := os.MkdirAll(filepath.Dir(homeBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(homeBin, []byte(childScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := run(t, r, Spec{Binary: homeBin}); err != nil {
+		t.Fatalf("%s: %v", homeBin, err)
 	}
 	// An allowed place is still refused when root does not trust it.
 	r.trusted = func(string) error { return errors.New("owned by uid 1000") }

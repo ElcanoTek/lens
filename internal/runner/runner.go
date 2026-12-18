@@ -266,7 +266,9 @@ func LookupAccount(name string) (Account, error) {
 }
 
 // allowed checks that binary is one of the places the runner executes from
-// and that root trusts it (nobody but root can change it).
+// and that root trusts it (nobody but root can change it): the trust check
+// covers every component, so <home>/bin/lens passes only while the home and
+// its bin are root's.
 func (r *Runner) allowed(binary string) error {
 	if !filepath.IsAbs(binary) || filepath.Clean(binary) != binary {
 		return fmt.Errorf("%q is not a clean absolute path", binary)
@@ -275,9 +277,10 @@ func (r *Runner) allowed(binary string) error {
 		strings.HasSuffix(binary, "/bin/lens") &&
 		strings.Count(strings.TrimPrefix(binary, r.Home+"/releases/"), "/") == 2
 	staged := filepath.Dir(binary) == StageDir
-	if binary != CLIPath && binary != PodmanPath && !inReleases && !staged {
-		return fmt.Errorf("%s is not a release binary, %s, %s or a binary staged in %s",
-			binary, CLIPath, PodmanPath, StageDir)
+	homeBin := binary == r.Home+"/bin/lens"
+	if binary != CLIPath && binary != PodmanPath && !inReleases && !homeBin && !staged {
+		return fmt.Errorf("%s is not a release binary, %s/bin/lens, %s, %s or a binary staged in %s",
+			binary, r.Home, CLIPath, PodmanPath, StageDir)
 	}
 	check := trust.Check
 	if r.trusted != nil {

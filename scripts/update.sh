@@ -89,7 +89,7 @@ lens_lock "$@"
 # First answer from bash (no verified binary yet); the staged binary confirms
 # it below. Every other box keeps the old path.
 NEW_LAYOUT=0
-if lens_prebinary_trusted "$APP_DIR"; then NEW_LAYOUT=1; fi
+if lens_layout2_home "$APP_DIR"; then NEW_LAYOUT=1; fi
 
 step "1/4  Fetching latest"
 cd "$SRC_DIR"

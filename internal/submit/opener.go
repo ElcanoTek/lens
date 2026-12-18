@@ -198,8 +198,10 @@ func hasMore(rest []string) bool {
 
 // openLeaf opens the file read-only, without following a link in its place
 // and without blocking on a FIFO, and checks the file it got: a regular file
-// with one link, owned by the caller, on a filesystem whose owners mean
-// something.
+// with one link, owned by the caller, that nobody else can write (no write
+// bit for others, a group write bit only for the caller's private group, no
+// ACL), on a filesystem whose owners mean something. Otherwise the service
+// could change the file while root streams it as the caller's submission.
 func (o opener) openLeaf(dirFD int, name, component, path string) (*os.File, error) {
 	refuse := func(reason string) (*os.File, error) {
 		return nil, &OpenError{Path: path, Component: component, Reason: reason}
@@ -223,6 +225,16 @@ func (o opener) openLeaf(dirFD int, name, component, path string) (*os.File, err
 		reason = fmt.Sprintf("has %d hard links; copy it to a fresh file first", st.Nlink)
 	case st.Uid != o.caller:
 		reason = fmt.Sprintf("is owned by uid %d, not by you (uid %d); copy it to a file of your own first", st.Uid, o.caller)
+	case o.othersCanWrite(&st):
+		reason = fmt.Sprintf("is a file others can write (mode %04o); copy it to a file only you can write first", st.Mode&0o7777)
+	}
+	if reason == "" {
+		switch has, err := o.hasACL(fd); {
+		case err != nil:
+			reason = "has an ACL that cannot be read: " + err.Error()
+		case has:
+			reason = "has an ACL; copy it to a fresh file first"
+		}
 	}
 	if reason != "" {
 		_ = f.Close()
@@ -279,7 +291,7 @@ func (o opener) checkDir(fd int, st *unix.Stat_t) string {
 }
 
 // othersCanWrite reports whether anyone but the owner (and the caller's
-// private group) can write the directory.
+// private group) can write the directory or file.
 func (o opener) othersCanWrite(st *unix.Stat_t) bool {
 	if st.Mode&0o002 != 0 {
 		return true

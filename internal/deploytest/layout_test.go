@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -55,7 +56,7 @@ func TestLayout2UnitIsLensServiceWithoutStateDirectory(t *testing.T) {
 func TestRootScriptsGateTheNewLayout(t *testing.T) {
 	for script, wants := range map[string][]string{
 		"scripts/update.sh": {
-			`if lens_prebinary_trusted "$APP_DIR"; then NEW_LAYOUT=1; fi`,
+			`if lens_layout2_home "$APP_DIR"; then NEW_LAYOUT=1; fi`,
 			`if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then staged_new=1; fi`,
 			`if [[ "$NEW_LAYOUT" != 1 ]]; then ensure_auth_pubkey; fi`,
 			`AUTH_SIGNING_PUBKEY="$pubkey_in" LENS_APP_USER="$APP_USER" "$PRIV_DIR/lens" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY`,
@@ -63,7 +64,7 @@ func TestRootScriptsGateTheNewLayout(t *testing.T) {
 			`install -m 0644 "$STAGING/deploy/lens-layout2.service" "$PRIV_DIR/deploy/"`,
 		},
 		"scripts/bootstrap.sh": {
-			`if lens_prebinary_trusted "$APP_DIR"; then NEW_LAYOUT=1; fi`,
+			`if lens_layout2_home "$APP_DIR"; then NEW_LAYOUT=1; fi`,
 			`if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then built_new=1; fi`,
 			`if [[ "$NEW_LAYOUT" != 1 ]]; then chown -R "$APP_USER:$APP_USER" "$APP_DIR"; fi`,
 			`"$LENS_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir /var/lib/lens --user "$APP_USER"`,
@@ -179,6 +180,7 @@ func TestUpdateOnTheNewLayoutKeepsTheHomeRoots(t *testing.T) {
 	if err := os.Chmod(b.app, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	installedRelease(t, b.app)
 	r := b.run(t, "FAKE_TRUSTED=1")
 	if r.code != 0 {
 		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
@@ -211,9 +213,82 @@ func TestUpdateStopsWhenTheLayoutChecksDisagree(t *testing.T) {
 	if err := os.Chmod(b.app, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	installedRelease(t, b.app)
 	r := b.run(t, "FAKE_TRUSTED=0")
 	if r.code == 0 || !strings.Contains(r.stderr, "the layout checks disagree") {
 		t.Fatalf("exit %d:\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
-	b.assertPythonRelease(t)
+	// The live tree is as it was: the installed release's bin/lens included.
+	if readFile(t, filepath.Join(b.app, "bin", "lens")) != installedLens || exists(filepath.Join(b.app, "Makefile")) ||
+		readFile(t, filepath.Join(b.unit, "lens.service")) != "python unit" ||
+		strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))) != "oldsha" {
+		t.Fatal("the update changed the live tree before stopping")
+	}
+	b.assertState(t)
+}
+
+// installedRelease puts a release's bin/lens in app, as a completed install
+// has: without one a root-owned home is not on the new layout.
+func installedRelease(t *testing.T, app string) {
+	t.Helper()
+	write(t, filepath.Join(app, "bin", "lens"), installedLens, 0o755)
+}
+
+const installedLens = "#!/bin/sh\nexit 0\n"
+
+// A root-owned /opt/lens that nothing has been installed in (someone ran
+// mkdir, or a volume is mounted there) takes the old path, as a missing one
+// does: on the new layout nothing would make the service's folders in it, so
+// the service could not start. Each script's own decision line is run.
+func TestAnEmptyRootOwnedHomeTakesTheOldPath(t *testing.T) {
+	runnertest.RequireRoot(t)
+	decision := regexp.MustCompile(`(?m)^if .*; then NEW_LAYOUT=1; fi$`)
+	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+		line := decision.FindString(read(t, script))
+		if line == "" {
+			t.Fatalf("%s has no NEW_LAYOUT decision line", script)
+		}
+		layout := func(app string) string {
+			r := bash(t, `. "$1"; APP_DIR="$2"; NEW_LAYOUT=0; `+line+`; printf %s "$NEW_LAYOUT"`,
+				[]string{lib(t), app})
+			if r.code != 0 {
+				t.Fatalf("%s: exit %d: %s", script, r.code, r.stderr)
+			}
+			return r.stdout
+		}
+		app := trustedScratch(t)
+		if got := layout(app); got != "0" {
+			t.Errorf("%s: an empty root-owned home is NEW_LAYOUT=%s", script, got)
+		}
+		if err := os.Mkdir(filepath.Join(app, "lost+found"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got := layout(app); got != "0" {
+			t.Errorf("%s: a root-owned volume with only lost+found is NEW_LAYOUT=%s", script, got)
+		}
+		installedRelease(t, app)
+		if got := layout(app); got != "1" {
+			t.Errorf("%s: an installed root-owned home is NEW_LAYOUT=%s", script, got)
+		}
+	}
+}
+
+// The verified binary's answer needs an installed release too, so it agrees
+// with bash about an empty home instead of stopping the deploy.
+func TestLensNewLayoutNeedsAnInstalledRelease(t *testing.T) {
+	dir := t.TempDir()
+	yes := filepath.Join(dir, "yes")
+	write(t, yes, "#!/bin/sh\nexit 0\n", 0o755)
+	app := filepath.Join(dir, "app")
+	check := func() int { return bash(t, `. "$1"; lens_new_layout "$2" "$3"`, []string{lib(t), yes, app}).code }
+	if err := os.Mkdir(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if check() == 0 {
+		t.Error("an empty home is the new layout to a binary that trusts it")
+	}
+	installedRelease(t, app)
+	if check() != 0 {
+		t.Error("an installed home the binary trusts is not the new layout")
+	}
 }

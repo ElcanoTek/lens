@@ -153,11 +153,27 @@ lens_prebinary_trusted() {
   done
 }
 
-# lens_new_layout BIN APP_DIR: whether APP_DIR is on the new layout (F-127
-# redesign: root's home, root-trusted), asked of the verified binary BIN.
-# A binary that predates the check exits 2, which reads as the old layout.
+# lens_home_installed APP_DIR: whether a Lens release is installed in
+# APP_DIR (bin/lens, which only a completed install puts there). A root-owned
+# APP_DIR without one (someone ran mkdir, or a volume is mounted there) is
+# not a new-layout home: nothing has made the service's folders in it, so it
+# takes the old path, as a missing APP_DIR does.
+lens_home_installed() {
+  [[ -f "$1/bin/lens" && -x "$1/bin/lens" ]]
+}
+
+# lens_layout2_home APP_DIR: bash's answer, before a verified binary exists,
+# to whether APP_DIR is on the new layout (F-127 redesign: root's home,
+# root-trusted, with a release installed).
+lens_layout2_home() {
+  lens_prebinary_trusted "$1" && lens_home_installed "$1"
+}
+
+# lens_new_layout BIN APP_DIR: the same question asked of the verified binary
+# BIN. A binary that predates the check exits 2, which reads as the old
+# layout.
 lens_new_layout() {
-  "$1" internal check-trusted "$2" >/dev/null 2>&1
+  lens_home_installed "$2" && "$1" internal check-trusted "$2" >/dev/null 2>&1
 }
 
 # The .env keys bootstrap writes, and the only ones a re-run reads back
