@@ -33,7 +33,7 @@ func TestAuthNavigationWithoutPreferenceCookies(t *testing.T) {
 	for _, tc := range []struct{ query, language, title string }{
 		{"en", "en", "Your files"},
 		{"es-MX", "es", "Tus archivos"},
-		{"pt-BR", "pt", "Os seus ficheiros"},
+		{"pt-BR", "pt", "Seus arquivos"},
 		{"//evil.example/\"<script>", "en", "Your files"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
@@ -78,7 +78,7 @@ func TestLocalizedDashboardPreservesJobsFilesAndPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ lang, title, queued, field string }{{"en", "Your files", "queued", "Field required"}, {"es", "Tus archivos", "en cola", "Campo obligatorio"}, {"pt", "Os seus ficheiros", "em fila", "Campo obrigatório"}} {
+	for _, tc := range []struct{ lang, title, queued, field string }{{"en", "Your files", "queued", "Field required"}, {"es", "Tus archivos", "en cola", "Campo obligatorio"}, {"pt", "Seus arquivos", "na fila", "Campo obrigatório"}} {
 		response, body := h.get("/?lang=" + tc.lang)
 		for _, want := range []string{`<html lang="` + tc.lang + `">`, tc.title, tc.queued, "customer.csv", "Customer label", "Educational"} {
 			if !strings.Contains(body, want) {
@@ -117,7 +117,7 @@ func TestPreferenceCookieAndLocalizedFileAction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if target.Query().Get("files_message") != "Foi eliminado 1 ficheiro" {
+	if target.Query().Get("files_message") != "1 arquivo excluído" {
 		t.Fatal(target)
 	}
 	response, body := h.get("/?lang=es-MX")

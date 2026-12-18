@@ -126,15 +126,12 @@ func Number(value any, language string) string {
 	if strings.HasPrefix(digits, "-") {
 		sign, digits = "-", digits[1:]
 	}
-	if len(digits) <= 3 || ((language == "es" || language == "pt") && len(digits) == 4) {
+	if len(digits) <= 3 || (language == "es" && len(digits) == 4) {
 		return sign + digits
 	}
 	separator := ","
-	if language == "es" {
+	if language == "es" || language == "pt" {
 		separator = "."
-	}
-	if language == "pt" {
-		separator = "\u00a0"
 	}
 	var groups []string
 	for len(digits) > 3 {
