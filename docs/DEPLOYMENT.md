@@ -151,7 +151,8 @@ Seven steps, in order:
    `podman system migrate` to clear any stale pause process, and a pre-pull of
    the Chrome image so the first deep crawl doesn't stall on a large
    download. Finally it seeds `/opt/lens-src` (keeping `.git`) and rsyncs it to
-   `/opt/lens` with `--delete`, preserving `.git`, `.env*`, `config.json`,
+   `/opt/lens` with `--delete`, preserving `.git`, `.env*` (but not the
+   tracked `.env.example`, which ships with the release), `config.json`,
    `managed-files`, the legacy `data` directory during migration, a
    Python-era `.venv`, CLI run files, and podman's `.local`/`.config`/`.cache`.
 3. **Release binary (or `--from-source` build)** — by default, downloads and
@@ -590,7 +591,8 @@ build cannot take down a working install:
    one, the unit and the operator CLI — then stop the service, migrate a
    legacy access database to `/var/lib/lens` (`lens migrate-access-db`, run
    from the staged binary), and rsync the staged tree over `$APP_DIR`
-   (preserving `.git`, `.venv`, `.env*`, `config.json`, `managed-files`,
+   (preserving `.git`, `.venv`, `.env*` other than the tracked `.env.example`,
+   `config.json`, `managed-files`,
    legacy `data`, podman's caches and CLI run files). `restorecon` the new
    `bin/`, reinstall the unit, install `/usr/local/bin/lens` as a root-owned copy of the new binary,
    retire the old Firecrawl stack if present (see below), refresh `/etc/motd`,
