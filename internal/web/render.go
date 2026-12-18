@@ -23,6 +23,7 @@ func loadTemplates(fsys fs.FS, staticURL func(string) string, languages ...strin
 	funcs := template.FuncMap{
 		"tr":          func(source string, values ...any) string { return i18n.T(language, source, values...) },
 		"language":    func() string { return language },
+		"dir":         func() string { return i18n.Dir(language) },
 		"catalog":     func() string { return i18n.CatalogJSON(language) },
 		"number":      func(value any) string { return i18n.Number(value, language) },
 		"languageURL": func(raw string) string { return i18n.URL(raw, language, "lang") },

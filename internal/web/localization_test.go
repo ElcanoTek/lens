@@ -45,7 +45,7 @@ func TestAuthNavigationWithoutPreferenceCookies(t *testing.T) {
 					t.Fatalf("%s redirect: %d %q", route, response.StatusCode, location(response))
 				}
 				page, body := h.get(location(response))
-				if page.StatusCode != http.StatusOK || !strings.Contains(body, `<html lang="`+tc.language+`">`) || !strings.Contains(body, tc.title) {
+				if page.StatusCode != http.StatusOK || !strings.Contains(body, `<html lang="`+tc.language+`" dir="ltr">`) || !strings.Contains(body, tc.title) {
 					t.Fatalf("%s lost language on the final dashboard", route)
 				}
 			}
@@ -78,22 +78,25 @@ func TestLocalizedDashboardPreservesJobsFilesAndPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ lang, title, queued, field string }{
-		{"en", "Your files", "queued", "Field required"},
-		{"es", "Tus archivos", "en cola", "Campo obligatorio"},
-		{"pt", "Seus arquivos", "na fila", "Campo obrigatório"},
-		{"de", "Ihre Dateien", "in Warteschlange", "Pflichtfeld"},
-		{"fr", "Vos fichiers", "en file d’attente", "Champ obligatoire"},
-		{"it", "I tuoi file", "in coda", "Campo obbligatorio"},
-		{"hi", "आपकी फ़ाइलें", "कतार में", "यह फ़ील्ड आवश्यक है"},
-		{"bn", "আপনার ফাইলসমূহ", "সারিবদ্ধ", "এই ক্ষেত্রটি আবশ্যক"},
-		{"uk", "Ваші файли", "у черзі", "Обов’язкове поле"},
-		{"zh", "您的文件", "排队中", "此字段为必填项"},
-		{"ja", "あなたのファイル", "待機中", "必須項目です"},
-		{"ko", "내 파일", "대기 중", "필수 입력 항목입니다"},
+	for _, tc := range []struct{ lang, dir, title, queued, field string }{
+		{"en", "ltr", "Your files", "queued", "Field required"},
+		{"es", "ltr", "Tus archivos", "en cola", "Campo obligatorio"},
+		{"pt", "ltr", "Seus arquivos", "na fila", "Campo obrigatório"},
+		{"de", "ltr", "Ihre Dateien", "in Warteschlange", "Pflichtfeld"},
+		{"fr", "ltr", "Vos fichiers", "en file d’attente", "Champ obligatoire"},
+		{"it", "ltr", "I tuoi file", "in coda", "Campo obbligatorio"},
+		{"hi", "ltr", "आपकी फ़ाइलें", "कतार में", "यह फ़ील्ड आवश्यक है"},
+		{"bn", "ltr", "আপনার ফাইলসমূহ", "সারিবদ্ধ", "এই ক্ষেত্রটি আবশ্যক"},
+		{"uk", "ltr", "Ваші файли", "у черзі", "Обов’язкове поле"},
+		{"zh", "ltr", "您的文件", "排队中", "此字段为必填项"},
+		{"ja", "ltr", "あなたのファイル", "待機中", "必須項目です"},
+		{"ko", "ltr", "내 파일", "대기 중", "필수 입력 항목입니다"},
+		{"ru", "ltr", "Ваши файлы", "в очереди", "Обязательное поле"},
+		{"ar", "rtl", "ملفاتك", "في قائمة الانتظار", "هذا الحقل مطلوب"},
+		{"he", "rtl", "הקבצים שלך", "בתור", "שדה חובה"},
 	} {
 		response, body := h.get("/?lang=" + tc.lang)
-		for _, want := range []string{`<html lang="` + tc.lang + `">`, tc.title, tc.queued, "customer.csv", "Customer label", "Educational"} {
+		for _, want := range []string{`<html lang="` + tc.lang + `" dir="` + tc.dir + `">`, tc.title, tc.queued, "customer.csv", "Customer label", "Educational"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("%s missing %q", tc.lang, want)
 			}
@@ -110,8 +113,8 @@ func TestLocalizedDashboardPreservesJobsFilesAndPayloads(t *testing.T) {
 			t.Fatal(invalid)
 		}
 		_, signedOut := h.get("/signed-out?lang=" + tc.lang)
-		if !strings.Contains(signedOut, `next=%2F&amp;lang=`+tc.lang) {
-			t.Fatal("sign-in link lost language")
+		if !strings.Contains(signedOut, `<html lang="`+tc.lang+`" dir="`+tc.dir+`">`) || !strings.Contains(signedOut, `next=%2F&amp;lang=`+tc.lang) {
+			t.Fatal("sign-in link or dir lost language")
 		}
 	}
 	after, err := os.ReadFile(h.dirs.StatePath())
@@ -134,7 +137,7 @@ func TestPreferenceCookieAndLocalizedFileAction(t *testing.T) {
 		t.Fatal(target)
 	}
 	response, body := h.get("/?lang=es-MX")
-	if !strings.Contains(body, `<html lang="es">`) || !strings.Contains(response.Header.Get("Set-Cookie"), "elcano_language=es;") {
+	if !strings.Contains(body, `<html lang="es" dir="ltr">`) || !strings.Contains(response.Header.Get("Set-Cookie"), "elcano_language=es;") {
 		t.Fatal(response.Header)
 	}
 }
@@ -167,6 +170,26 @@ func TestLocaleFormattingAndProviderNames(t *testing.T) {
 			t.Fatalf("%s cost: %q", lang, got)
 		}
 	}
+	if got := displayTimestamp(now, "ru"); got != "10/11/2026 17:08 UTC" {
+		t.Fatalf("ru timestamp: %q", got)
+	}
+	if got := displaySize("1.5 MB", "ru"); got != "1,5 MB" {
+		t.Fatalf("ru size: %q", got)
+	}
+	if got := displayCost("<$0.001+", "ru"); got != "<0,001 US$+" {
+		t.Fatalf("ru cost: %q", got)
+	}
+	for _, lang := range []string{"ar", "he"} {
+		if got := displayTimestamp(now, lang); got != "10/11/2026 17:08 UTC" {
+			t.Fatalf("%s timestamp: %q", lang, got)
+		}
+		if got := displaySize("1.5 MB", lang); got != "1.5 MB" {
+			t.Fatalf("%s size: %q", lang, got)
+		}
+		if got := displayCost("<$0.001+", lang); got != "<0.001 US$+" {
+			t.Fatalf("%s cost: %q", lang, got)
+		}
+	}
 }
 
 func TestHTTPDeploymentKeepsLanguageAcrossFormActions(t *testing.T) {
@@ -187,7 +210,7 @@ func TestHTTPDeploymentKeepsLanguageAcrossFormActions(t *testing.T) {
 		t.Fatal("form action lost locale", target)
 	}
 	_, body := h.get(target.String())
-	if !strings.Contains(body, `<html lang="es">`) || !strings.Contains(body, "Se ha eliminado 1 archivo") {
+	if !strings.Contains(body, `<html lang="es" dir="ltr">`) || !strings.Contains(body, "Se ha eliminado 1 archivo") {
 		t.Fatal("post-action page lost locale")
 	}
 }

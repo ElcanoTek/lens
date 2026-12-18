@@ -339,7 +339,7 @@ select option {
   align-items: center;
   flex-wrap: wrap;
   gap: 0.3rem 0.6rem;
-  padding-left: 1.6rem;
+  padding-inline-start: 1.6rem;
 }
 
 .metanum {
@@ -428,7 +428,7 @@ select option {
 /* ── Ready to analyze + run controls ────────────────────────────────── */
 
 .launch-empty .panel-empty {
-  text-align: left;
+  text-align: start;
   display: grid;
   gap: var(--space-1);
 }
@@ -652,11 +652,11 @@ select option {
   width: 0.55rem;
   height: 0.55rem;
   border-radius: 50%;
-  margin-left: 0.4rem;
+  margin-inline-start: 0.4rem;
 }
 
 .legend-dot:first-child {
-  margin-left: 0;
+  margin-inline-start: 0;
 }
 
 .queue-progress-text,
@@ -749,6 +749,8 @@ select option {
   max-height: 50vh;
   overflow: auto;
   white-space: pre-wrap;
+  direction: ltr;
+  text-align: left;
   padding: var(--space-4);
   border-radius: var(--radius-md);
   border: 1px solid var(--color-border);
@@ -795,6 +797,56 @@ select option {
   }
 }
 
+/* ── RTL overrides for vendored Flag components ─────────────────────── */
+
+.table-wrap th,
+.table-wrap td {
+  text-align: start;
+}
+
+[dir="rtl"] .select-wrap select {
+  padding-right: var(--space-3);
+  padding-left: 2rem;
+}
+
+[dir="rtl"] .select-icon {
+  right: auto;
+  left: 0.625rem;
+}
+
+[dir="rtl"] .search-compact__icon {
+  left: auto;
+  right: 10px;
+}
+
+[dir="rtl"] .search-compact input {
+  padding: 0 32px 0 10px;
+}
+
+[dir="rtl"] .modal__header {
+  padding-right: 0;
+  padding-left: var(--space-8);
+}
+
+[dir="rtl"] .modal__close {
+  right: auto;
+  left: var(--space-4);
+}
+
+[dir="rtl"] .toast-region {
+  right: auto;
+  left: var(--space-4);
+}
+
+[dir="rtl"] .menu-item {
+  text-align: right;
+}
+
+[dir="rtl"] .ds-accordion summary::after {
+  right: auto;
+  left: 1rem;
+}
+
 /* ── Responsive ─────────────────────────────────────────────────────── */
 
 @media (max-width: 64rem) {
@@ -819,7 +871,7 @@ select option {
 
   .ds-app-header__actions {
     flex-wrap: wrap;
-    margin-left: auto;
+    margin-inline-start: auto;
   }
 
   .ds-app-header__title,
@@ -894,7 +946,7 @@ select option {
     align-items: flex-start;
     flex-wrap: wrap;
     gap: var(--space-2);
-    text-align: right;
+    text-align: end;
     border: 0;
     border-bottom: 1px dashed var(--color-border-strong);
     padding: var(--space-2) 0;
@@ -915,7 +967,7 @@ select option {
     color: var(--color-text-secondary);
     font-size: var(--font-size-caption);
     text-transform: uppercase;
-    text-align: left;
+    text-align: start;
     flex-shrink: 0;
   }
 

@@ -29,6 +29,10 @@ func TestRequestPreferenceAndSafeCookie(t *testing.T) {
 		{"lang=zh-CN", "", "en", "zh"},
 		{"ui_locales=ja-JP+en", "", "en", "ja"},
 		{"", "", "en;q=0.5,ko-KR;q=0.9", "ko"},
+		{"lang=ru-RU", "", "en", "ru"},
+		{"ui_locales=ar-SA+en", "", "en", "ar"},
+		{"", "he-IL", "en", "he"},
+		{"", "", "en;q=0.5,iw-IL;q=0.9", "he"},
 	} {
 		r := httptest.NewRequest(http.MethodGet, "https://lens.example/?"+tc.query, nil)
 		r.Header.Set("Accept-Language", tc.browser)
@@ -72,7 +76,7 @@ func TestDisplayLanguageLeavesAuthenticationRequestUnchanged(t *testing.T) {
 }
 
 func TestLanguageURLPreservesOpaqueQueryFields(t *testing.T) {
-	for _, language := range []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko"} {
+	for _, language := range []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he"} {
 		source := "/jobs/a%2Fb?q=alpha;beta&opaque=100%done&%zz=opaque&filter=a%26b&filter=c&empty=&flag&&l%61ng=en&%6cang=pt#saved"
 		want := "/jobs/a%2Fb?q=alpha;beta&opaque=100%done&%zz=opaque&filter=a%26b&filter=c&empty=&flag&&lang=" + language + "#saved"
 		if got := URL(source, language+"-XX", "lang"); got != want {
@@ -149,6 +153,15 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 	if got := Message("ko", "Invalid model id: customer/model"); got != "유효하지 않은 모델 ID: customer/model" {
 		t.Fatal(got)
 	}
+	if got := Message("ru", "Invalid model id: customer/model"); got != "Некорректный ID модели: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("ar", "Invalid model id: customer/model"); got != "معرّف النموذج غير صالح: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("he", "Invalid model id: customer/model"); got != "מזהה מודל לא תקין: customer/model" {
+		t.Fatal(got)
+	}
 	if got := Message("es", "customer text should stay unchanged"); got != "customer text should stay unchanged" {
 		t.Fatal(got)
 	}
@@ -165,6 +178,9 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 		{"zh", "1,234", "12,345", "123,456"},
 		{"ja", "1,234", "12,345", "123,456"},
 		{"ko", "1,234", "12,345", "123,456"},
+		{"ru", "1\u00a0234", "12\u00a0345", "123\u00a0456"},
+		{"ar", "1,234", "12,345", "123,456"},
+		{"he", "1,234", "12,345", "123,456"},
 	} {
 		if got := Number(1234, tc.lang); got != tc.want4 {
 			t.Errorf("%s 4-digit: %q, want %q", tc.lang, got, tc.want4)
@@ -177,6 +193,27 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 		}
 		if got := Number("12345", tc.lang); got != "12345" {
 			t.Fatalf("identifier changed: %q", got)
+		}
+	}
+}
+
+func TestDir(t *testing.T) {
+	for _, tc := range []struct{ lang, want string }{
+		{"ar", "rtl"},
+		{"ar-EG", "rtl"},
+		{"he", "rtl"},
+		{"he-IL", "rtl"},
+		{"iw", "rtl"},
+		{"iw-IL", "rtl"},
+		{"ru", "ltr"},
+		{"ru-RU", "ltr"},
+		{"en", "ltr"},
+		{"es", "ltr"},
+		{"", "ltr"},
+		{"unsupported", "ltr"},
+	} {
+		if got := Dir(tc.lang); got != tc.want {
+			t.Errorf("Dir(%q) = %q, want %q", tc.lang, got, tc.want)
 		}
 	}
 }

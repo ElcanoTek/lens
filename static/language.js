@@ -4,11 +4,17 @@
   'use strict';
   function normalize(value) {
     const base = (value || '').trim().toLowerCase().split('-')[0];
-    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko'].includes(base) ? base : '';
+    if (base === 'iw') return 'he';
+    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko', 'ru', 'ar', 'he'].includes(base) ? base : '';
+  }
+  function isRTL(lang) {
+    return lang === 'ar' || lang === 'he';
   }
   const root = document.documentElement;
   const language = normalize(root.lang) || 'en';
-  const locale = { en: 'en-US', es: 'es-ES', pt: 'pt-BR', de: 'de-DE', fr: 'fr-FR', it: 'it-IT', hi: 'hi-IN', bn: 'bn-BD', uk: 'uk-UA', zh: 'zh-CN', ja: 'ja-JP', ko: 'ko-KR' }[language];
+  const dir = isRTL(language) ? 'rtl' : 'ltr';
+  root.dir = dir;
+  const locale = { en: 'en-US', es: 'es-ES', pt: 'pt-BR', de: 'de-DE', fr: 'fr-FR', it: 'it-IT', hi: 'hi-IN', bn: 'bn-BD', uk: 'uk-UA', zh: 'zh-CN', ja: 'ja-JP', ko: 'ko-KR', ru: 'ru-RU', ar: 'ar', he: 'he-IL' }[language];
   const url = new URL(window.location.href);
   const explicit = normalize(url.searchParams.get('lang'));
   let saved = '';
@@ -30,7 +36,7 @@
   function html(source, ...values) {
     return text(source, ...values).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
   }
-  window.LensI18n = { text, html, number, language, locale };
+  window.LensI18n = { text, html, number, language, locale, dir };
   document.addEventListener('DOMContentLoaded', () => {
     // Supply translated accessible labels without changing vendored Flag code.
     const toggles = document.querySelectorAll('[data-flag-theme-toggle]');

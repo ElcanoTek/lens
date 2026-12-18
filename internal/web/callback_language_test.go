@@ -119,7 +119,7 @@ func TestCentralCallbackKeepsSignedOutLinkLanguageWithoutStorage(t *testing.T) {
 				t.Fatalf("callback lost language: %d %q", callback.StatusCode, location(callback))
 			}
 			page, body := h.get(location(callback))
-			if page.StatusCode != http.StatusOK || page.Header.Get("Content-Language") != language || !strings.Contains(body, `<html lang="`+language+`">`) {
+			if page.StatusCode != http.StatusOK || page.Header.Get("Content-Language") != language || !strings.Contains(body, `<html lang="`+language+`" dir="ltr">`) {
 				t.Fatal("final dashboard language was not preserved")
 			}
 		})

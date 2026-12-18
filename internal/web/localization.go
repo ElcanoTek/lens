@@ -43,7 +43,7 @@ func displayUploaded(raw string, value time.Time, language string) string {
 	return value.Format("02/01/2006")
 }
 func displaySize(raw, language string) string {
-	if language == "en" || language == "hi" || language == "bn" || language == "zh" || language == "ja" || language == "ko" {
+	if language == "en" || language == "hi" || language == "bn" || language == "zh" || language == "ja" || language == "ko" || language == "ar" || language == "he" {
 		return raw
 	}
 	return strings.Replace(raw, ".", ",", 1)
@@ -73,7 +73,7 @@ func displayCost(raw, language string) string {
 	result := match[1] + i18n.Number(whole, language)
 	if match[3] != "" {
 		decimal := ","
-		if language == "hi" || language == "bn" || language == "zh" || language == "ja" || language == "ko" {
+		if language == "hi" || language == "bn" || language == "zh" || language == "ja" || language == "ko" || language == "ar" || language == "he" {
 			decimal = "."
 		}
 		result += decimal + match[3]
