@@ -4,11 +4,14 @@
 package deploytest
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/ElcanoTek/lens/internal/runner/runnertest"
 )
 
 // The new layout's unit is lens.service without the *Directory= directives:
@@ -142,21 +145,16 @@ func TestLensLockLivesInTheDeployDirectory(t *testing.T) {
 }
 
 // trustedScratch is a temp dir every component of which is root's and
-// closed (outside the sticky /tmp), as the new layout's /opt/lens is.
+// closed (outside the sticky /tmp), as the new layout's /opt/lens is. The
+// check under test, lens_prebinary_trusted, must accept it.
 func trustedScratch(t *testing.T) string {
 	t.Helper()
-	for _, base := range []string{"/run", "/var/cache", "/opt"} {
-		d, err := os.MkdirTemp(base, "lens-deploytest-")
-		if err != nil {
-			continue
+	return runnertest.TrustedScratch(t, "lens-deploytest-", func(dir string) error {
+		if r := bash(t, `. "$1"; lens_prebinary_trusted "$2"`, []string{lib(t), dir}); r.code != 0 {
+			return fmt.Errorf("lens_prebinary_trusted exit %d: %s", r.code, r.stderr)
 		}
-		t.Cleanup(func() { _ = os.RemoveAll(d) })
-		if os.Chmod(d, 0o755) == nil && bash(t, `. "$1"; lens_prebinary_trusted "$2"`, []string{lib(t), d}).code == 0 {
-			return d
-		}
-	}
-	t.Skip("no root-trusted scratch location")
-	return ""
+		return nil
+	})
 }
 
 func ownerOf(t *testing.T, path string) uint32 {

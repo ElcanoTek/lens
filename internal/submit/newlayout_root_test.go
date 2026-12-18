@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/runner/runnertest"
 	"github.com/ElcanoTek/lens/internal/trust"
 )
 
@@ -21,14 +22,15 @@ import (
 // (nobody) through the real runner. CI's go job runs them in its root step,
 // and the factory runs them as root in a ubi9 container.
 
-func needRoot(t *testing.T) runner.Account {
+// serviceAccount is nobody, the real non-root account these tests switch
+// to; it skips only when not root or when the machine has no nobody.
+func serviceAccount(t *testing.T) runner.Account {
 	t.Helper()
-	if os.Geteuid() != 0 {
-		t.Skip("needs root (CI's root step; the factory's container run)")
-	}
+	runnertest.RequireRoot(t)
+	runnertest.RequireAccount(t, "nobody")
 	acct, err := runner.LookupAccount("nobody")
 	if err != nil {
-		t.Skipf("no nobody account: %v", err)
+		t.Fatalf("LookupAccount(nobody): %v", err)
 	}
 	return acct
 }
@@ -38,21 +40,7 @@ func needRoot(t *testing.T) runner.Account {
 // service half from it.
 func trustedHome(t *testing.T) (string, string) {
 	t.Helper()
-	var home string
-	for _, base := range []string{"/run", "/var/cache", "/opt"} {
-		d, err := os.MkdirTemp(base, "lens-submit-test-")
-		if err != nil {
-			continue
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(d) })
-		if err := os.Chmod(d, 0o755); err == nil && trust.Check(d) == nil {
-			home = d
-			break
-		}
-	}
-	if home == "" {
-		t.Skip("no root-trusted scratch location")
-	}
+	home := runnertest.TrustedScratch(t, "lens-submit-test-", trust.Check)
 	bin := filepath.Join(home, "releases", "r1", "bin", "lens")
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
@@ -86,7 +74,7 @@ func TestServiceHalfHelper(t *testing.T) {
 // it there, and the symlink's target is left exactly as it was. (On the old
 // path root itself made the entry, through the symlink.)
 func TestSymlinkedSpoolLeavesItsTargetUnchanged(t *testing.T) {
-	acct := needRoot(t)
+	acct := serviceAccount(t)
 	home, bin := trustedHome(t)
 	victim := filepath.Join(home, "victim")
 	if err := os.Mkdir(victim, 0o755); err != nil {
@@ -134,7 +122,7 @@ func TestSymlinkedSpoolLeavesItsTargetUnchanged(t *testing.T) {
 // A symlink in a directory the service account owns (and so can write) is
 // refused by the opener, even for root, whose rights would follow it.
 func TestOpenerRefusesASymlinkInAServiceDirectory(t *testing.T) {
-	acct := needRoot(t)
+	acct := serviceAccount(t)
 	dir := t.TempDir()
 	file := filepath.Join(dir, "sites.csv")
 	mustWrite(t, file, "x", 0o600)
@@ -161,7 +149,7 @@ func TestOpenerRefusesASymlinkInAServiceDirectory(t *testing.T) {
 // From a root shell (`sudo -i`), the caller is root, and root's own file in
 // the shared /tmp opens: /tmp is sticky, and the entries in it are root's.
 func TestOpenerAcceptsARootShellTmpFile(t *testing.T) {
-	needRoot(t)
+	runnertest.RequireRoot(t)
 	dir, err := os.MkdirTemp("/tmp", "lens-submit-root-")
 	if err != nil {
 		t.Fatal(err)

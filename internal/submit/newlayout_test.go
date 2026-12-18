@@ -474,3 +474,28 @@ func TestNewLayoutOperatorRoutesThroughTheOpenerAndTheRunner(t *testing.T) {
 		t.Fatalf("spool %v", entries)
 	}
 }
+
+// Root starts the opener from its own executable: one anybody but root could
+// replace is refused before it runs.
+func TestStartOpenerRefusesAnUntrustedExecutable(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	exe := filepath.Join(dir, "lens")
+	mustWrite(t, exe, "#!/bin/sh\ntouch "+marker+"\n", 0o755)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pr.Close(); _ = pw.Close() }()
+	wait, err := startOpener(context.Background(), exe, nil, Caller{UID: uint32(os.Getuid())}, pw, io.Discard)
+	if err == nil {
+		_ = wait()
+		t.Fatal("started an opener from a binary under /tmp")
+	}
+	if !strings.Contains(err.Error(), "refusing to run") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("the untrusted binary ran")
+	}
+}

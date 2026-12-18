@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/runner/runnertest"
 	"github.com/ElcanoTek/lens/internal/trust"
 )
 
@@ -39,28 +40,13 @@ type serviceBox struct {
 
 func newServiceBox(t *testing.T) serviceBox {
 	t.Helper()
-	if os.Geteuid() != 0 {
-		t.Skip("needs root (CI's root step; the factory's container run)")
-	}
+	runnertest.RequireRoot(t)
+	runnertest.RequireAccount(t, "nobody")
 	acct, err := runner.LookupAccount("nobody")
 	if err != nil {
-		t.Skipf("no nobody account: %v", err)
+		t.Fatalf("LookupAccount(nobody): %v", err)
 	}
-	var home string
-	for _, base := range []string{"/run", "/var/cache", "/opt"} {
-		d, err := os.MkdirTemp(base, "lens-migrate-test-")
-		if err != nil {
-			continue
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(d) })
-		if os.Chmod(d, 0o755) == nil && trust.Check(d) == nil {
-			home = d
-			break
-		}
-	}
-	if home == "" {
-		t.Skip("no root-trusted scratch location")
-	}
+	home := runnertest.TrustedScratch(t, "lens-migrate-test-", trust.Check)
 	b := serviceBox{home: home, acct: acct, bin: filepath.Join(home, "releases", "r1", "bin", "lens"),
 		state: filepath.Join(home, "state"), env: filepath.Join(home, ".env")}
 	b.legacy, b.target = filepath.Join(home, "data", "access.db"), filepath.Join(b.state, "access.db")

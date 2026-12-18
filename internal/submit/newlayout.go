@@ -19,6 +19,7 @@ import (
 
 	"github.com/ElcanoTek/lens/internal/jobs"
 	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/trust"
 )
 
 // On the new layout (F-127 redesign, R11) `lens submit` never touches the
@@ -171,8 +172,13 @@ func (r *Runner) operatorNewLayout(file string, opts *options) int {
 // startOpener is the production StartOpener: `exe args...` as the caller
 // (root's own credentials when the caller is root), in a session of its own,
 // with stdout to w and stderr, stripped of control characters, to stderr.
+// exe must pass the root-trusted check: root starts it, so nobody but root
+// may be able to replace it.
 func startOpener(ctx context.Context, exe string, args []string, caller Caller, w *os.File, stderr io.Writer) (func() error, error) {
-	cmd := exec.CommandContext(ctx, exe, args...) //nolint:gosec // this root-trusted binary
+	if err := trust.Check(exe); err != nil {
+		return nil, fmt.Errorf("refusing to run %s: %w", exe, err)
+	}
+	cmd := exec.CommandContext(ctx, exe, args...) //nolint:gosec // checked root-trusted above
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
 	cmd.Stdout = w

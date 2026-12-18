@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ElcanoTek/lens/internal/runner/runnertest"
 )
 
 // childScript reports what the runner gave the child: its environment, its
@@ -49,8 +51,9 @@ esac
 func testUser(t *testing.T) (string, bool) {
 	t.Helper()
 	if os.Geteuid() == 0 {
+		runnertest.RequireAccount(t, "nobody")
 		if _, err := LookupAccount("nobody"); err != nil {
-			t.Skipf("no nobody account: %v", err)
+			t.Fatalf("LookupAccount(nobody): %v", err)
 		}
 		return "nobody", false
 	}
@@ -416,12 +419,11 @@ func rootTempDir(t *testing.T) string {
 // non-root service account (nobody), the child's uid, gid and supplementary
 // groups are exactly the account's, and root's own groups are gone.
 func TestChildRunsAsTheServiceWithItsGroups(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root (CI's root step; the factory's container run)")
-	}
+	runnertest.RequireRoot(t)
+	runnertest.RequireAccount(t, "nobody")
 	acct, err := LookupAccount("nobody")
 	if err != nil {
-		t.Skipf("no nobody account: %v", err)
+		t.Fatalf("LookupAccount(nobody): %v", err)
 	}
 	home := rootTempDir(t)
 	bin := filepath.Join(home, "releases", "r1", "bin", "lens")
