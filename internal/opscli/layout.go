@@ -199,13 +199,28 @@ func (c *CLI) runAsService(ctx context.Context, spec runner.Spec) (int, error) {
 }
 
 // SetRootEnv merges key=value pairs into the .env at path, the way root
-// writes configuration on the new layout (`lens env set`'s new-layout path):
+// writes configuration on the new layout (`lens env set`'s new-layout path),
+// group-readable by the service account user (the account the caller
+// selected, as the scripts' APP_USER; empty means LENS_APP_USER, else lens).
 // path's directory must be root-trusted.
-func SetRootEnv(path string, values [][2]string) error {
-	c := New()
+func SetRootEnv(path, user string, values [][2]string) error {
+	return New().setRootEnvAs(path, user, values)
+}
+
+func (c *CLI) setRootEnvAs(path, user string, values [][2]string) error {
+	as := *c
+	if user != "" {
+		getenv := c.Getenv
+		as.Getenv = func(k string) string {
+			if k == "LENS_APP_USER" {
+				return user
+			}
+			return getenv(k)
+		}
+	}
 	var stderr strings.Builder
-	c.Stderr = &stderr
-	if c.envSetRoot(path, values) != 0 {
+	as.Stderr = &stderr
+	if as.envSetRoot(path, values) != 0 {
 		return errors.New(strings.TrimSpace(stderr.String()))
 	}
 	return nil

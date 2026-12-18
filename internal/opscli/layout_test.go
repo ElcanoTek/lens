@@ -5,6 +5,7 @@ package opscli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -232,5 +233,49 @@ func TestEnvShowOnTheNewLayoutRefusesASymlink(t *testing.T) {
 	}
 	if code := h.Main("env", []string{"show"}); code != 1 || strings.Contains(h.stdout.String(), "PLAIN") {
 		t.Fatalf("exit %d, stdout %q", code, h.stdout.String())
+	}
+}
+
+// The selected service account (the scripts' APP_USER, which they pass as
+// LENS_APP_USER, or internal migrate-access-db's --user) owns .env's group,
+// not the default lens account.
+func TestRootEnvWritesUseTheSelectedServiceAccount(t *testing.T) {
+	h := newHarness(t, 0, nil)
+	h.LookupUser = func(name string) (int, int, error) {
+		switch name {
+		case "custom":
+			return 1500, 1501, nil
+		case "lens":
+			return 987, 986, nil
+		}
+		return 0, 0, errors.New("unknown user")
+	}
+	app := newLayoutEnv(t, h, "")
+	appDir := h.Getenv
+	h.Getenv = func(k string) string {
+		if k == "LENS_APP_USER" {
+			return "custom"
+		}
+		return appDir(k)
+	}
+	envFile := filepath.Join(app, ".env")
+	h.LookupEnv = func(k string) (string, bool) { return map[string]string{"A": "1"}[k], k == "A" }
+	if code := h.Main("env", []string{"set", envFile, "A"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.stderr.String())
+	}
+	if len(h.fchowns) != 1 || !strings.HasSuffix(h.fchowns[0], " 0 1501") {
+		t.Fatalf("env set fchowns %v, want root:<custom gid>", h.fchowns)
+	}
+
+	// SetRootEnv's account wins over LENS_APP_USER and the default.
+	h.fchowns = nil
+	if err := h.setRootEnvAs(envFile, "lens", [][2]string{{"B", "2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.fchowns) != 1 || !strings.HasSuffix(h.fchowns[0], " 0 986") {
+		t.Fatalf("SetRootEnv fchowns %v, want root:<lens gid>", h.fchowns)
+	}
+	if err := h.setRootEnvAs(envFile, "absent", [][2]string{{"B", "3"}}); err == nil || !strings.Contains(err.Error(), `"absent"`) {
+		t.Fatalf("an unknown account: %v", err)
 	}
 }

@@ -389,7 +389,9 @@ export AUTH_ISSUER_URL="${AUTH_ISSUER_URL:-}" LENS_PUBLIC_URL="${LENS_PUBLIC_URL
 export AUTH_CLIENT_ID="${AUTH_CLIENT_ID:-}" AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET:-}"
 # Merge only the configured keys; retain custom settings and comments on rerun.
 # Values travel through the environment, never argv (ps would show them).
-"$LENS_BIN" env set "$ENV_FILE" "${LENS_ENV_KEYS[@]}" || die "could not write $ENV_FILE"
+# LENS_APP_USER: on the new layout env set makes .env readable by this
+# account's group, the one bootstrap selected (APP_USER), not lens.
+LENS_APP_USER="$APP_USER" "$LENS_BIN" env set "$ENV_FILE" "${LENS_ENV_KEYS[@]}" || die "could not write $ENV_FILE"
 if [[ "$NEW_LAYOUT" != 1 ]]; then
   chown "$APP_USER:$APP_USER" "$ENV_FILE"
   # Owner-only: the file carries the session secret, the central-auth client

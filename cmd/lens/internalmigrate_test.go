@@ -49,7 +49,13 @@ func newMigrateHarness(t *testing.T, env string) *migrateHarness {
 			h.runs = append(h.runs, spec)
 			return 0, nil
 		},
-		setEnv: func(_ string, v [][2]string) error { h.envWrites = append(h.envWrites, v...); return nil },
+		setEnv: func(_, user string, v [][2]string) error {
+			if user != "lens" {
+				t.Fatalf(".env written for %q, want the selected account", user)
+			}
+			h.envWrites = append(h.envWrites, v...)
+			return nil
+		},
 	}
 	h.stdout, h.stderr = &h.out, &h.err
 	return h

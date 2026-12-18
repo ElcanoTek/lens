@@ -55,7 +55,7 @@ func TestRootScriptsGateTheNewLayout(t *testing.T) {
 			`if lens_prebinary_trusted "$APP_DIR"; then NEW_LAYOUT=1; fi`,
 			`if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then staged_new=1; fi`,
 			`if [[ "$NEW_LAYOUT" != 1 ]]; then ensure_auth_pubkey; fi`,
-			`AUTH_SIGNING_PUBKEY="$pubkey_in" "$PRIV_DIR/lens" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY`,
+			`AUTH_SIGNING_PUBKEY="$pubkey_in" LENS_APP_USER="$APP_USER" "$PRIV_DIR/lens" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY`,
 			`migrate=("$PRIV_DIR/lens" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER")`,
 			`install -m 0644 "$STAGING/deploy/lens-layout2.service" "$PRIV_DIR/deploy/"`,
 		},
@@ -64,6 +64,7 @@ func TestRootScriptsGateTheNewLayout(t *testing.T) {
 			`if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then built_new=1; fi`,
 			`if [[ "$NEW_LAYOUT" != 1 ]]; then chown -R "$APP_USER:$APP_USER" "$APP_DIR"; fi`,
 			`"$LENS_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir /var/lib/lens --user "$APP_USER"`,
+			`LENS_APP_USER="$APP_USER" "$LENS_BIN" env set "$ENV_FILE"`,
 			`install -m 0644 "$PRIV_DIR/tree/deploy/$UNIT_SRC" /etc/systemd/system/lens.service`,
 		},
 	} {
@@ -194,7 +195,7 @@ func TestUpdateOnTheNewLayoutKeepsTheHomeRoots(t *testing.T) {
 		t.Errorf("installed unit is not the layout-2 one:\n%s", unit)
 	}
 	calls := readFile(t, b.migrateLog)
-	want := "internal --app-dir " + b.app + " --state-dir " + filepath.Join(b.dir, "state") + " --user nobody"
+	want := "internal --app-dir " + b.app + " --state-dir " + filepath.Join(b.dir, "state") + " --user " + serviceUser(t)
 	if !strings.Contains(calls, want) || strings.Contains(calls, "--legacy") {
 		t.Errorf("migration calls:\n%s\nwant %q", calls, want)
 	}

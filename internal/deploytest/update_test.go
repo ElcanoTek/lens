@@ -73,12 +73,24 @@ func scratchDir(t *testing.T) string {
 }
 
 // serviceUser is the service account update.sh is given: the test user, or
-// nobody under root, so a root run never makes root its own service account
-// (on the new layout every service-side step refuses a uid-0 account).
+// under root a non-root system account, so a root run never makes root its
+// own service account (on the new layout every service-side step refuses a
+// uid-0 account). The scripts chown to "$APP_USER:$APP_USER", as bootstrap's
+// useradd makes lens:lens, so the account needs a group of its own name:
+// nobody on Fedora and RHEL, daemon on Ubuntu (whose nobody is in nogroup).
 func serviceUser(t *testing.T) string {
 	t.Helper()
 	if os.Geteuid() == 0 {
-		return "nobody"
+		for _, name := range []string{"nobody", "daemon", "bin"} {
+			u, err := user.Lookup(name)
+			if err != nil || u.Uid == "0" {
+				continue
+			}
+			if g, err := user.LookupGroup(name); err == nil && g.Gid == u.Gid {
+				return name
+			}
+		}
+		t.Skip("no non-root account with a group of its own name")
 	}
 	u, err := user.Current()
 	if err != nil {

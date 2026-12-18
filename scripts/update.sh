@@ -420,7 +420,7 @@ ensure_auth_pubkey_root() {
     printf '%s?%s Paste it now (run `auth pubkey` on the auth host; blank to skip): ' "$c_cyan" "$c_reset"
     read -r pubkey_in
     if [[ -n "$pubkey_in" ]]; then
-      AUTH_SIGNING_PUBKEY="$pubkey_in" "$PRIV_DIR/lens" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY \
+      AUTH_SIGNING_PUBKEY="$pubkey_in" LENS_APP_USER="$APP_USER" "$PRIV_DIR/lens" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY \
         || die "could not write AUTH_SIGNING_PUBKEY to $APP_DIR/.env; live install untouched"
       ok "AUTH_SIGNING_PUBKEY written to $APP_DIR/.env"
     else

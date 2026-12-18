@@ -31,7 +31,7 @@ type migrateDeps struct {
 	stage func() (string, func(), error)
 	run   func(ctx context.Context, user, home string, spec runner.Spec) (int, error)
 	// setEnv writes root's .env (opscli.SetRootEnv).
-	setEnv         func(path string, values [][2]string) error
+	setEnv         func(path, user string, values [][2]string) error
 	stdout, stderr io.Writer
 }
 
@@ -121,7 +121,7 @@ func (d migrateDeps) migrate(args []string) int {
 		return fail("%v", err)
 	}
 	if found && configured == legacy {
-		if err := d.setEnv(envFile, [][2]string{{"LENS_ACCESS_DB", target}}); err != nil {
+		if err := d.setEnv(envFile, *user, [][2]string{{"LENS_ACCESS_DB", target}}); err != nil {
 			return fail("%v", err)
 		}
 		fmt.Fprintf(d.stdout, "updated LENS_ACCESS_DB in %s\n", envFile)
