@@ -23,6 +23,9 @@ func displayTimestamp(value time.Time, language string) string {
 	if language == "en" {
 		return value.Format(displayLayout)
 	}
+	if language == "zh" || language == "ja" || language == "ko" {
+		return value.Format("2006-01-02 15:04 UTC")
+	}
 	return value.Format("02/01/2006 15:04 UTC")
 }
 func displayUploaded(raw string, value time.Time, language string) string {
@@ -34,10 +37,13 @@ func displayUploaded(raw string, value time.Time, language string) string {
 			return i18n.T(language, prefix+"{0}", tail)
 		}
 	}
+	if language == "zh" || language == "ja" || language == "ko" {
+		return value.Format("2006-01-02")
+	}
 	return value.Format("02/01/2006")
 }
 func displaySize(raw, language string) string {
-	if language == "en" || language == "hi" || language == "bn" {
+	if language == "en" || language == "hi" || language == "bn" || language == "zh" || language == "ja" || language == "ko" {
 		return raw
 	}
 	return strings.Replace(raw, ".", ",", 1)
@@ -67,7 +73,7 @@ func displayCost(raw, language string) string {
 	result := match[1] + i18n.Number(whole, language)
 	if match[3] != "" {
 		decimal := ","
-		if language == "hi" || language == "bn" {
+		if language == "hi" || language == "bn" || language == "zh" || language == "ja" || language == "ko" {
 			decimal = "."
 		}
 		result += decimal + match[3]

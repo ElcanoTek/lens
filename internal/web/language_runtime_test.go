@@ -79,6 +79,9 @@ func TestBrowserLanguagePreferenceAndEscaping(t *testing.T) {
  a=boot('de','https://lens.example/?lang=de-AT',null,true);assert.equal(a.runtime.language,'de');assert.equal(a.runtime.locale,'de-DE');
  a=boot('fr','https://lens.example/?lang=fr-CA',null,true);assert.equal(a.runtime.language,'fr');assert.equal(a.runtime.locale,'fr-FR');
  a=boot('uk','https://lens.example/?lang=uk-UA',null,true);assert.equal(a.runtime.language,'uk');assert.equal(a.runtime.locale,'uk-UA');
+ a=boot('zh','https://lens.example/?lang=zh-CN',null,true);assert.equal(a.runtime.language,'zh');assert.equal(a.runtime.locale,'zh-CN');
+ a=boot('ja','https://lens.example/?lang=ja-JP',null,true);assert.equal(a.runtime.language,'ja');assert.equal(a.runtime.locale,'ja-JP');
+ a=boot('ko','https://lens.example/?lang=ko-KR',null,true);assert.equal(a.runtime.language,'ko');assert.equal(a.runtime.locale,'ko-KR');
  a=boot('en','https://lens.example/?lang=unsupported','invalid');assert.equal(a.state.replaced,null);
  `
 	encoded, _ := json.Marshal(string(raw))

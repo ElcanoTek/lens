@@ -88,6 +88,9 @@ func TestLocalizedDashboardPreservesJobsFilesAndPayloads(t *testing.T) {
 		{"hi", "आपकी फ़ाइलें", "कतार में", "यह फ़ील्ड आवश्यक है"},
 		{"bn", "আপনার ফাইলসমূহ", "সারিবদ্ধ", "এই ক্ষেত্রটি আবশ্যক"},
 		{"uk", "Ваші файли", "у черзі", "Обов’язкове поле"},
+		{"zh", "您的文件", "排队中", "此字段为必填项"},
+		{"ja", "あなたのファイル", "待機中", "必須項目です"},
+		{"ko", "내 파일", "대기 중", "필수 입력 항목입니다"},
 	} {
 		response, body := h.get("/?lang=" + tc.lang)
 		for _, want := range []string{`<html lang="` + tc.lang + `">`, tc.title, tc.queued, "customer.csv", "Customer label", "Educational"} {
@@ -152,6 +155,17 @@ func TestLocaleFormattingAndProviderNames(t *testing.T) {
 	}
 	if got := displayModelLabel("Customer-owned label", "pt"); got != "Customer-owned label" {
 		t.Fatal(got)
+	}
+	for _, lang := range []string{"zh", "ja", "ko"} {
+		if got := displayTimestamp(now, lang); got != "2026-11-10 17:08 UTC" {
+			t.Fatalf("%s timestamp: %q", lang, got)
+		}
+		if got := displaySize("1.5 MB", lang); got != "1.5 MB" {
+			t.Fatalf("%s size: %q", lang, got)
+		}
+		if got := displayCost("<$0.001+", lang); got != "<0.001 US$+" {
+			t.Fatalf("%s cost: %q", lang, got)
+		}
 	}
 }
 

@@ -16,16 +16,19 @@ import (
 func TestRequestPreferenceAndSafeCookie(t *testing.T) {
 	for _, tc := range []struct{ query, cookie, browser, want string }{
 		{"lang=es-MX&ui_locales=pt", "pt", "en", "es"},
-		{"ui_locales=ja+pt-BR+es", "es", "en", "pt"},
+		{"ui_locales=sv+pt-BR+es", "es", "en", "pt"},
 		{"lang=unsupported", "pt-PT", "es", "pt"},
 		{"", "", "en;q=0.2,es-AR;q=0.9,pt;q=0.5", "es"},
-		{"", "", "pt;q=0,es;q=invalid,ja", "en"},
+		{"", "", "pt;q=0,es;q=invalid,sv", "en"},
 		{"lang=de-AT", "", "en", "de"},
 		{"ui_locales=fr-CA+en", "", "en", "fr"},
 		{"", "it-CH", "en", "it"},
 		{"", "", "en;q=0.5,hi-IN;q=0.9", "hi"},
 		{"", "", "bn-BD,en;q=0.8", "bn"},
 		{"", "", "uk-UA;q=0.9,en;q=0.5", "uk"},
+		{"lang=zh-CN", "", "en", "zh"},
+		{"ui_locales=ja-JP+en", "", "en", "ja"},
+		{"", "", "en;q=0.5,ko-KR;q=0.9", "ko"},
 	} {
 		r := httptest.NewRequest(http.MethodGet, "https://lens.example/?"+tc.query, nil)
 		r.Header.Set("Accept-Language", tc.browser)
@@ -69,7 +72,7 @@ func TestDisplayLanguageLeavesAuthenticationRequestUnchanged(t *testing.T) {
 }
 
 func TestLanguageURLPreservesOpaqueQueryFields(t *testing.T) {
-	for _, language := range []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk"} {
+	for _, language := range []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko"} {
 		source := "/jobs/a%2Fb?q=alpha;beta&opaque=100%done&%zz=opaque&filter=a%26b&filter=c&empty=&flag&&l%61ng=en&%6cang=pt#saved"
 		want := "/jobs/a%2Fb?q=alpha;beta&opaque=100%done&%zz=opaque&filter=a%26b&filter=c&empty=&flag&&lang=" + language + "#saved"
 		if got := URL(source, language+"-XX", "lang"); got != want {
@@ -137,6 +140,15 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 	if got := Message("uk", "Invalid model id: customer/model"); got != "Некоректний ID моделі: customer/model" {
 		t.Fatal(got)
 	}
+	if got := Message("zh", "Invalid model id: customer/model"); got != "模型 ID 无效：customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("ja", "Invalid model id: customer/model"); got != "無効なモデル ID: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("ko", "Invalid model id: customer/model"); got != "유효하지 않은 모델 ID: customer/model" {
+		t.Fatal(got)
+	}
 	if got := Message("es", "customer text should stay unchanged"); got != "customer text should stay unchanged" {
 		t.Fatal(got)
 	}
@@ -150,6 +162,9 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 		{"hi", "1,234", "12,345", "1,23,456"},
 		{"bn", "1,234", "12,345", "1,23,456"},
 		{"uk", "1\u00a0234", "12\u00a0345", "123\u00a0456"},
+		{"zh", "1,234", "12,345", "123,456"},
+		{"ja", "1,234", "12,345", "123,456"},
+		{"ko", "1,234", "12,345", "123,456"},
 	} {
 		if got := Number(1234, tc.lang); got != tc.want4 {
 			t.Errorf("%s 4-digit: %q, want %q", tc.lang, got, tc.want4)

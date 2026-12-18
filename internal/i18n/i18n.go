@@ -23,7 +23,7 @@ var localeFS embed.FS
 var languageCatalogs = loadLanguageCatalogs()
 var messageSlot = regexp.MustCompile(`\{([0-9]+)\}`)
 
-var supportedLanguages = []string{"en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk"}
+var supportedLanguages = []string{"en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko"}
 
 // Languages returns a copy of all supported presentation language codes.
 func Languages() []string {
@@ -53,7 +53,7 @@ func loadLanguageCatalogs() map[string]map[string]string {
 
 func Normalize(raw string) string {
 	switch lang := strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0]; lang {
-	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk":
+	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko":
 		return lang
 	default:
 		return ""
