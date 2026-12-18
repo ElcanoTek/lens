@@ -78,27 +78,33 @@ func newUpdateBox(t *testing.T) updateBox {
 	write(t, filepath.Join(b.unit, "lens.service"), "python unit", 0o644)
 	write(t, b.cli, "bash cli", 0o755)
 
-	// Caddy is running unless STUB_CADDY_INACTIVE, restarts unless
-	// STUB_CADDY_RESTART_FAIL, and stays up after a restart unless
-	// STUB_CADDY_DIES (Caddy reports ready, then fails to load its config).
-	// STUB_SYSTEMD_BUS_DOWN: systemctl cannot reach systemd to ask about
-	// Caddy. STUB_KILL_ON_CADDY_RESTART: the update is killed (SIGTERM, as
-	// from a dropped SSH session) while Caddy restarts.
+	// Caddy is running unless STUB_CADDY_INACTIVE, and restarts unless
+	// STUB_CADDY_RESTART_FAIL. STUB_CADDY_DIES: a restart onto a Caddyfile
+	// holding `admin off` reports success, then Caddy exits (it reports
+	// ready before its config loads); a restart onto any other file runs.
+	// b.caddyState holds the state a restart left. STUB_SYSTEMD_BUS_DOWN:
+	// systemctl cannot reach systemd to ask about Caddy.
+	// STUB_KILL_ON_CADDY_RESTART: the update is killed (SIGTERM, as from a
+	// dropped SSH session) right after its first Caddy restart.
 	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"
 case "$*" in
   *caddy.service*) if [ -n "$STUB_SYSTEMD_BUS_DOWN" ]; then echo "Failed to connect to bus: No such file or directory" >&2; exit 1; fi ;;
 esac
-restarted() { grep -qx "restart caddy.service" "`+b.systemctlLog+`"; }
 case "$*" in
   "show -p ActiveState --value caddy.service"|"is-active --quiet caddy.service")
     state=active
     [ -z "$STUB_CADDY_INACTIVE" ] || state=inactive
-    if [ -n "$STUB_CADDY_DIES" ] && restarted; then state=failed; fi
+    [ ! -f "`+b.caddyState()+`" ] || state=$(cat "`+b.caddyState()+`")
     [ "$1" = show ] && echo "$state"
     [ "$1" = show ] || [ "$state" = active ] || exit 3 ;;
   "restart caddy.service")
-    if [ -n "$STUB_KILL_ON_CADDY_RESTART" ]; then kill -TERM "$PPID"; exit 0; fi
-    [ -z "$STUB_CADDY_RESTART_FAIL" ] || exit 1 ;;
+    [ -z "$STUB_CADDY_RESTART_FAIL" ] || exit 1
+    state=active
+    if [ -n "$STUB_CADDY_DIES" ] && grep -q "admin off" "`+b.caddyfile()+`"; then state=failed; fi
+    echo "$state" > "`+b.caddyState()+`"
+    if [ -n "$STUB_KILL_ON_CADDY_RESTART" ] && [ ! -e "`+b.caddyState()+`.killed" ]; then
+      : > "`+b.caddyState()+`.killed"; kill -TERM "$PPID"
+    fi ;;
 esac`)
 	// sha256sum fails without output when STUB_SHA256_FAIL is set.
 	realSHA, err := exec.LookPath("sha256sum")
@@ -455,6 +461,10 @@ const adminOffCaddyfile = "{\n\temail ops@example.org\n\tservers {\n\t\tprotocol
 // caddyfile is where the update looks for /etc/caddy/Caddyfile.
 func (b updateBox) caddyfile() string { return filepath.Join(b.dir, "caddy", "Caddyfile") }
 
+// caddyState is where the systemctl stub keeps the state Caddy's last
+// restart left it in (outside the Caddyfile's directory).
+func (b updateBox) caddyState() string { return filepath.Join(b.dir, "caddy-state") }
+
 // withCaddyfile gives the box a Caddyfile (root:caddy 0640 on a real box).
 func (b updateBox) withCaddyfile(t *testing.T, body string) {
 	t.Helper()
@@ -734,4 +744,25 @@ func TestUpdateStopsWhenTheCaddyfilesLabelCannotBeRestored(t *testing.T) {
 			b.assertPythonRelease(t)
 		})
 	}
+}
+
+// Caddy fails to come up on the new file and the update is killed before
+// its failure path runs: the exit handler puts the previous Caddyfile back
+// and, because Caddy was running before the update, restarts it on that
+// file, so the box is not left without a web server.
+func TestUpdateInterruptedAfterAFailedCaddyRestartBringsCaddyBack(t *testing.T) {
+	b := newUpdateBox(t)
+	b.withCaddyfile(t, preAdminCaddyfile)
+	r := b.run(t, "STUB_CADDY_DIES=1", "STUB_KILL_ON_CADDY_RESTART=1")
+	if r.code == 0 {
+		t.Fatal("a killed update reported success")
+	}
+	b.assertCaddyfile(t, preAdminCaddyfile)
+	if got := strings.TrimSpace(readFile(t, b.caddyState())); got != "active" {
+		t.Fatalf("Caddy ended %s, want active on the previous file:\n%s", got, r.stderr)
+	}
+	if calls := logOf(t, b.systemctlLog); strings.Count(calls, "restart caddy.service") != 2 {
+		t.Fatalf("want a restart on the new file and one on the restored file:\n%s", calls)
+	}
+	b.assertPythonRelease(t)
 }

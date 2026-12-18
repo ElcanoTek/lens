@@ -375,8 +375,9 @@ caddy_restart() {
   [[ "$(caddy_active_state)" == active ]]
 }
 # State for the restore below and its exit trap: the saved previous file,
-# the edited copy not yet renamed in, and whether the live file was replaced.
-CADDY_SAVED="" CADDY_CANDIDATE="" CADDY_SWAPPED=0
+# the edited copy not yet renamed in, whether the live file was replaced,
+# and whether Caddy was running before it was.
+CADDY_SAVED="" CADDY_CANDIDATE="" CADDY_SWAPPED=0 CADDY_WAS_RUNNING=0
 # caddy_relabel gives the Caddyfile its SELinux label: a file renamed in
 # from a temp copy keeps the copy's, which Caddy may be refused. Without
 # SELinux, restorecon succeeds doing nothing, so a failure is real.
@@ -401,16 +402,29 @@ caddy_restore() {
     return 1
   fi
 }
+# caddy_on_exit (the step's exit trap) puts the previous file back when the
+# update ends between the swap and a Caddy seen running on the new file.
+# Caddy may already have been restarted onto the new file and failed (a
+# signal can land inside caddy_restart's settle loop, before the failure
+# path runs), so a Caddy that was running before the update is restarted
+# on the restored file rather than left down.
 caddy_on_exit() {
   if [[ "$CADDY_SWAPPED" == 1 ]]; then
     caddy_restore && warn "update stopped before Caddy was seen running on the new $CADDYFILE — put the previous file back"
+    if [[ "$CADDY_WAS_RUNNING" == 1 ]]; then
+      if caddy_restart; then
+        warn "restarted Caddy on the previous $CADDYFILE"
+      else
+        warn "Caddy did not come back on the previous $CADDYFILE — journalctl -u caddy, then: systemctl restart caddy"
+      fi
+    fi
   fi
   rm -f -- ${CADDY_CANDIDATE:+"$CADDY_CANDIDATE"} ${CADDY_SAVED:+"$CADDY_SAVED"}
 }
 # caddy_done ends the step: removes the copies and drops the traps.
 caddy_done() {
   rm -f -- ${CADDY_CANDIDATE:+"$CADDY_CANDIDATE"} ${CADDY_SAVED:+"$CADDY_SAVED"}
-  CADDY_SAVED="" CADDY_CANDIDATE="" CADDY_SWAPPED=0
+  CADDY_SAVED="" CADDY_CANDIDATE="" CADDY_SWAPPED=0 CADDY_WAS_RUNNING=0
   trap - EXIT HUP INT TERM
 }
 ensure_caddy_global() {
@@ -475,6 +489,7 @@ ensure_caddy_global() {
     inactive|failed) running=0 ;;
     *) die "could not tell whether Caddy is running (it is $state); $CADDYFILE is unchanged — live install untouched $skip" ;;
   esac
+  CADDY_WAS_RUNNING=$running
   CADDY_SWAPPED=1
   mv -f -- "$CADDY_CANDIDATE" "$CADDYFILE" || die "could not replace $CADDYFILE — live install untouched $skip"
   CADDY_CANDIDATE=""
