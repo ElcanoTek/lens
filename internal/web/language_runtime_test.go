@@ -86,6 +86,9 @@ func TestBrowserLanguagePreferenceAndEscaping(t *testing.T) {
  a=boot('ar','https://lens.example/?lang=ar-SA',null,true);assert.equal(a.runtime.language,'ar');assert.equal(a.runtime.locale,'ar');assert.equal(a.root.dir,'rtl');assert.equal(a.runtime.dir,'rtl');
  a=boot('he','https://lens.example/?lang=he-IL',null,true);assert.equal(a.runtime.language,'he');assert.equal(a.runtime.locale,'he-IL');assert.equal(a.root.dir,'rtl');assert.equal(a.runtime.dir,'rtl');
  a=boot('iw-IL','https://lens.example/?lang=iw-IL',null,true);assert.equal(a.runtime.language,'he');assert.equal(a.runtime.locale,'he-IL');assert.equal(a.root.dir,'rtl');assert.equal(a.runtime.dir,'rtl');
+ a=boot('pl','https://lens.example/?lang=pl-PL',null,true);assert.equal(a.runtime.language,'pl');assert.equal(a.runtime.locale,'pl-PL');assert.equal(a.root.dir,'ltr');assert.equal(a.runtime.dir,'ltr');
+ a=boot('nl','https://lens.example/?lang=nl-NL',null,true);assert.equal(a.runtime.language,'nl');assert.equal(a.runtime.locale,'nl-NL');assert.equal(a.root.dir,'ltr');assert.equal(a.runtime.dir,'ltr');
+ a=boot('tr','https://lens.example/?lang=tr-TR',null,true);assert.equal(a.runtime.language,'tr');assert.equal(a.runtime.locale,'tr-TR');assert.equal(a.root.dir,'ltr');assert.equal(a.runtime.dir,'ltr');
  a=boot('en','https://lens.example/?lang=unsupported','invalid');assert.equal(a.state.replaced,null);assert.equal(a.root.dir,'ltr');
  `
 	encoded, _ := json.Marshal(string(raw))

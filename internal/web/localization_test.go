@@ -94,6 +94,9 @@ func TestLocalizedDashboardPreservesJobsFilesAndPayloads(t *testing.T) {
 		{"ru", "ltr", "Ваши файлы", "в очереди", "Обязательное поле"},
 		{"ar", "rtl", "ملفاتك", "في قائمة الانتظار", "هذا الحقل مطلوب"},
 		{"he", "rtl", "הקבצים שלך", "בתור", "שדה חובה"},
+		{"pl", "ltr", "Twoje pliki", "w kolejce", "Pole wymagane"},
+		{"nl", "ltr", "Je bestanden", "in wachtrij", "Verplicht veld"},
+		{"tr", "ltr", "Dosyalarınız", "kuyrukta", "Bu alan zorunludur"},
 	} {
 		response, body := h.get("/?lang=" + tc.lang)
 		for _, want := range []string{`<html lang="` + tc.lang + `" dir="` + tc.dir + `">`, tc.title, tc.queued, "customer.csv", "Customer label", "Educational"} {
@@ -187,6 +190,17 @@ func TestLocaleFormattingAndProviderNames(t *testing.T) {
 			t.Fatalf("%s size: %q", lang, got)
 		}
 		if got := displayCost("<$0.001+", lang); got != "<0.001 US$+" {
+			t.Fatalf("%s cost: %q", lang, got)
+		}
+	}
+	for _, lang := range []string{"pl", "nl", "tr"} {
+		if got := displayTimestamp(now, lang); got != "10/11/2026 17:08 UTC" {
+			t.Fatalf("%s timestamp: %q", lang, got)
+		}
+		if got := displaySize("1.5 MB", lang); got != "1,5 MB" {
+			t.Fatalf("%s size: %q", lang, got)
+		}
+		if got := displayCost("<$0.001+", lang); got != "<0,001 US$+" {
 			t.Fatalf("%s cost: %q", lang, got)
 		}
 	}

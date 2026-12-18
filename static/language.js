@@ -5,7 +5,7 @@
   function normalize(value) {
     const base = (value || '').trim().toLowerCase().split('-')[0];
     if (base === 'iw') return 'he';
-    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko', 'ru', 'ar', 'he'].includes(base) ? base : '';
+    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko', 'ru', 'ar', 'he', 'pl', 'nl', 'tr'].includes(base) ? base : '';
   }
   function isRTL(lang) {
     return lang === 'ar' || lang === 'he';
@@ -14,7 +14,7 @@
   const language = normalize(root.lang) || 'en';
   const dir = isRTL(language) ? 'rtl' : 'ltr';
   root.dir = dir;
-  const locale = { en: 'en-US', es: 'es-ES', pt: 'pt-BR', de: 'de-DE', fr: 'fr-FR', it: 'it-IT', hi: 'hi-IN', bn: 'bn-BD', uk: 'uk-UA', zh: 'zh-CN', ja: 'ja-JP', ko: 'ko-KR', ru: 'ru-RU', ar: 'ar', he: 'he-IL' }[language];
+  const locale = { en: 'en-US', es: 'es-ES', pt: 'pt-BR', de: 'de-DE', fr: 'fr-FR', it: 'it-IT', hi: 'hi-IN', bn: 'bn-BD', uk: 'uk-UA', zh: 'zh-CN', ja: 'ja-JP', ko: 'ko-KR', ru: 'ru-RU', ar: 'ar', he: 'he-IL', pl: 'pl-PL', nl: 'nl-NL', tr: 'tr-TR' }[language];
   const url = new URL(window.location.href);
   const explicit = normalize(url.searchParams.get('lang'));
   let saved = '';

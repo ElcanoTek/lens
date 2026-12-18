@@ -23,7 +23,7 @@ var localeFS embed.FS
 var languageCatalogs = loadLanguageCatalogs()
 var messageSlot = regexp.MustCompile(`\{([0-9]+)\}`)
 
-var supportedLanguages = []string{"en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he"}
+var supportedLanguages = []string{"en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he", "pl", "nl", "tr"}
 
 // Languages returns a copy of all supported presentation language codes.
 func Languages() []string {
@@ -53,7 +53,7 @@ func loadLanguageCatalogs() map[string]map[string]string {
 
 func Normalize(raw string) string {
 	switch lang := strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0]; lang {
-	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he":
+	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he", "pl", "nl", "tr":
 		return lang
 	case "iw":
 		return "he"
@@ -146,14 +146,14 @@ func Number(value any, language string) string {
 	if strings.HasPrefix(digits, "-") {
 		sign, digits = "-", digits[1:]
 	}
-	if len(digits) <= 3 || ((language == "es" || language == "it") && len(digits) == 4) {
+	if len(digits) <= 3 || ((language == "es" || language == "it" || language == "pl") && len(digits) == 4) {
 		return sign + digits
 	}
 	separator := ","
 	switch language {
-	case "es", "pt", "de", "it":
+	case "es", "pt", "de", "it", "nl", "tr":
 		separator = "."
-	case "uk", "ru":
+	case "uk", "ru", "pl":
 		separator = "\u00a0"
 	case "fr":
 		separator = "\u202f"
