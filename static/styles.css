@@ -833,18 +833,23 @@ select option {
   left: var(--space-4);
 }
 
-[dir="rtl"] .toast-region {
+.toast-region {
   right: auto;
-  left: var(--space-4);
+  inset-inline-end: var(--space-4);
 }
 
-[dir="rtl"] .menu-item {
-  text-align: right;
+.menu-item {
+  text-align: start;
 }
 
 [dir="rtl"] .ds-accordion summary::after {
   right: auto;
   left: 1rem;
+}
+
+/* Mirror directional sign-out exit arrow in RTL. */
+[dir="rtl"] .header-action-form .icon-action svg {
+  transform: scaleX(-1);
 }
 
 /* ── Responsive ─────────────────────────────────────────────────────── */
@@ -894,8 +899,7 @@ select option {
   }
 
   .toast-region {
-    right: var(--space-3);
-    left: var(--space-3);
+    inset-inline: var(--space-3);
     width: auto;
   }
 
