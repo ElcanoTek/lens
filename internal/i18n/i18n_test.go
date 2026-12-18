@@ -33,6 +33,9 @@ func TestRequestPreferenceAndSafeCookie(t *testing.T) {
 		{"ui_locales=ar-SA+en", "", "en", "ar"},
 		{"", "he-IL", "en", "he"},
 		{"", "", "en;q=0.5,iw-IL;q=0.9", "he"},
+		{"lang=pl-PL", "", "en", "pl"},
+		{"ui_locales=nl-BE+en", "", "en", "nl"},
+		{"", "", "en;q=0.5,tr-TR;q=0.9", "tr"},
 	} {
 		r := httptest.NewRequest(http.MethodGet, "https://lens.example/?"+tc.query, nil)
 		r.Header.Set("Accept-Language", tc.browser)
@@ -76,7 +79,7 @@ func TestDisplayLanguageLeavesAuthenticationRequestUnchanged(t *testing.T) {
 }
 
 func TestLanguageURLPreservesOpaqueQueryFields(t *testing.T) {
-	for _, language := range []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he"} {
+	for _, language := range []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he", "pl", "nl", "tr"} {
 		source := "/jobs/a%2Fb?q=alpha;beta&opaque=100%done&%zz=opaque&filter=a%26b&filter=c&empty=&flag&&l%61ng=en&%6cang=pt#saved"
 		want := "/jobs/a%2Fb?q=alpha;beta&opaque=100%done&%zz=opaque&filter=a%26b&filter=c&empty=&flag&&lang=" + language + "#saved"
 		if got := URL(source, language+"-XX", "lang"); got != want {
@@ -162,6 +165,15 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 	if got := Message("he", "Invalid model id: customer/model"); got != "מזהה מודל לא תקין: customer/model" {
 		t.Fatal(got)
 	}
+	if got := Message("pl", "Invalid model id: customer/model"); got != "Nieprawidłowy identyfikator modelu: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("nl", "Invalid model id: customer/model"); got != "Ongeldige model-ID: customer/model" {
+		t.Fatal(got)
+	}
+	if got := Message("tr", "Invalid model id: customer/model"); got != "Geçersiz model kimliği: customer/model" {
+		t.Fatal(got)
+	}
 	if got := Message("es", "customer text should stay unchanged"); got != "customer text should stay unchanged" {
 		t.Fatal(got)
 	}
@@ -181,6 +193,9 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 		{"ru", "1\u00a0234", "12\u00a0345", "123\u00a0456"},
 		{"ar", "1,234", "12,345", "123,456"},
 		{"he", "1,234", "12,345", "123,456"},
+		{"pl", "1234", "12\u00a0345", "123\u00a0456"},
+		{"nl", "1.234", "12.345", "123.456"},
+		{"tr", "1.234", "12.345", "123.456"},
 	} {
 		if got := Number(1234, tc.lang); got != tc.want4 {
 			t.Errorf("%s 4-digit: %q, want %q", tc.lang, got, tc.want4)
@@ -207,6 +222,9 @@ func TestDir(t *testing.T) {
 		{"iw-IL", "rtl"},
 		{"ru", "ltr"},
 		{"ru-RU", "ltr"},
+		{"pl", "ltr"},
+		{"nl", "ltr"},
+		{"tr", "ltr"},
 		{"en", "ltr"},
 		{"es", "ltr"},
 		{"", "ltr"},
