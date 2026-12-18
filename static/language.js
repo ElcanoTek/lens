@@ -4,11 +4,11 @@
   'use strict';
   function normalize(value) {
     const base = (value || '').trim().toLowerCase().split('-')[0];
-    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk'].includes(base) ? base : '';
+    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko'].includes(base) ? base : '';
   }
   const root = document.documentElement;
   const language = normalize(root.lang) || 'en';
-  const locale = { en: 'en-US', es: 'es-ES', pt: 'pt-BR', de: 'de-DE', fr: 'fr-FR', it: 'it-IT', hi: 'hi-IN', bn: 'bn-BD', uk: 'uk-UA' }[language];
+  const locale = { en: 'en-US', es: 'es-ES', pt: 'pt-BR', de: 'de-DE', fr: 'fr-FR', it: 'it-IT', hi: 'hi-IN', bn: 'bn-BD', uk: 'uk-UA', zh: 'zh-CN', ja: 'ja-JP', ko: 'ko-KR' }[language];
   const url = new URL(window.location.href);
   const explicit = normalize(url.searchParams.get('lang'));
   let saved = '';
