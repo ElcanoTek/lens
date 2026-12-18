@@ -23,7 +23,7 @@ var localeFS embed.FS
 var languageCatalogs = loadLanguageCatalogs()
 var messageSlot = regexp.MustCompile(`\{([0-9]+)\}`)
 
-var supportedLanguages = []string{"en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko"}
+var supportedLanguages = []string{"en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he"}
 
 // Languages returns a copy of all supported presentation language codes.
 func Languages() []string {
@@ -53,10 +53,22 @@ func loadLanguageCatalogs() map[string]map[string]string {
 
 func Normalize(raw string) string {
 	switch lang := strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0]; lang {
-	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko":
+	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he":
 		return lang
+	case "iw":
+		return "he"
 	default:
 		return ""
+	}
+}
+
+// Dir returns the HTML text direction ("rtl" or "ltr") for a presentation language.
+func Dir(lang string) string {
+	switch Normalize(lang) {
+	case "ar", "he":
+		return "rtl"
+	default:
+		return "ltr"
 	}
 }
 
@@ -141,7 +153,7 @@ func Number(value any, language string) string {
 	switch language {
 	case "es", "pt", "de", "it":
 		separator = "."
-	case "uk":
+	case "uk", "ru":
 		separator = "\u00a0"
 	case "fr":
 		separator = "\u202f"

@@ -69,7 +69,7 @@ func TestBrowserLanguagePreferenceAndEscaping(t *testing.T) {
   const context={URL,Intl,window:{location:{href:url,replace:u=>state.replaced=u,assign:u=>state.assigned=u}},
    localStorage:{getItem:()=>{if(blocked)throw Error('disabled');return state.stored},setItem:(k,v)=>{if(blocked)throw Error('disabled');assert.equal(k,'elcano.language');state.stored=v}},
    document:{documentElement:root,querySelector:s=>s.startsWith('meta')?{content:JSON.stringify(catalog)}:null,querySelectorAll:()=>[],addEventListener:(e,fn)=>events[e]=fn}};
-  vm.runInNewContext(source,context);return {state,runtime:context.window.LensI18n};
+  vm.runInNewContext(source,context);return {state,root,runtime:context.window.LensI18n};
  }
  let a=boot('es','https://lens.example/?lang=es-MX','pt');assert.equal(a.state.stored,'es');assert.equal(a.state.replaced,null);
  assert.equal(a.runtime.text('Deleted {0}','{1}<customer>'),'Eliminado {1}<customer>');assert.equal(a.runtime.html('Deleted {0}','<img onerror="bad">'),'Eliminado &lt;img onerror=&quot;bad&quot;&gt;');
@@ -79,10 +79,14 @@ func TestBrowserLanguagePreferenceAndEscaping(t *testing.T) {
  a=boot('de','https://lens.example/?lang=de-AT',null,true);assert.equal(a.runtime.language,'de');assert.equal(a.runtime.locale,'de-DE');
  a=boot('fr','https://lens.example/?lang=fr-CA',null,true);assert.equal(a.runtime.language,'fr');assert.equal(a.runtime.locale,'fr-FR');
  a=boot('uk','https://lens.example/?lang=uk-UA',null,true);assert.equal(a.runtime.language,'uk');assert.equal(a.runtime.locale,'uk-UA');
- a=boot('zh','https://lens.example/?lang=zh-CN',null,true);assert.equal(a.runtime.language,'zh');assert.equal(a.runtime.locale,'zh-CN');
- a=boot('ja','https://lens.example/?lang=ja-JP',null,true);assert.equal(a.runtime.language,'ja');assert.equal(a.runtime.locale,'ja-JP');
- a=boot('ko','https://lens.example/?lang=ko-KR',null,true);assert.equal(a.runtime.language,'ko');assert.equal(a.runtime.locale,'ko-KR');
- a=boot('en','https://lens.example/?lang=unsupported','invalid');assert.equal(a.state.replaced,null);
+ a=boot('zh','https://lens.example/?lang=zh-CN',null,true);assert.equal(a.runtime.language,'zh');assert.equal(a.runtime.locale,'zh-CN');assert.equal(a.root.dir,'ltr');
+ a=boot('ja','https://lens.example/?lang=ja-JP',null,true);assert.equal(a.runtime.language,'ja');assert.equal(a.runtime.locale,'ja-JP');assert.equal(a.root.dir,'ltr');
+ a=boot('ko','https://lens.example/?lang=ko-KR',null,true);assert.equal(a.runtime.language,'ko');assert.equal(a.runtime.locale,'ko-KR');assert.equal(a.root.dir,'ltr');
+ a=boot('ru','https://lens.example/?lang=ru-RU',null,true);assert.equal(a.runtime.language,'ru');assert.equal(a.runtime.locale,'ru-RU');assert.equal(a.root.dir,'ltr');assert.equal(a.runtime.dir,'ltr');
+ a=boot('ar','https://lens.example/?lang=ar-SA',null,true);assert.equal(a.runtime.language,'ar');assert.equal(a.runtime.locale,'ar');assert.equal(a.root.dir,'rtl');assert.equal(a.runtime.dir,'rtl');
+ a=boot('he','https://lens.example/?lang=he-IL',null,true);assert.equal(a.runtime.language,'he');assert.equal(a.runtime.locale,'he-IL');assert.equal(a.root.dir,'rtl');assert.equal(a.runtime.dir,'rtl');
+ a=boot('iw-IL','https://lens.example/?lang=iw-IL',null,true);assert.equal(a.runtime.language,'he');assert.equal(a.runtime.locale,'he-IL');assert.equal(a.root.dir,'rtl');assert.equal(a.runtime.dir,'rtl');
+ a=boot('en','https://lens.example/?lang=unsupported','invalid');assert.equal(a.state.replaced,null);assert.equal(a.root.dir,'ltr');
  `
 	encoded, _ := json.Marshal(string(raw))
 	output, err := exec.Command(node, "-e", script, string(encoded)).CombinedOutput()
