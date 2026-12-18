@@ -6,9 +6,13 @@
 # never release files. A Python-era .venv is excluded too, so --delete never
 # removes the interpreter a first Go migration may still have to roll back to;
 # update.sh snapshots it separately and retires it only after a healthy start.
+# .env.example is a tracked release file, as .gitignore's !.env.example says:
+# rsync stops at the first rule that matches, so its include comes before
+# '/.env*'. Without it, a checkout seeded from another one lacks the file and
+# `lens update` refuses it for local changes.
 LENS_STATE_EXCLUDES=(
   --exclude='/.git' --exclude='/.venv' --exclude='/.venv.old'
-  --exclude='/.env*' --exclude='/config.json'
+  --include='/.env.example' --exclude='/.env*' --exclude='/config.json'
   --exclude='/managed-files' --exclude='/data'
   --exclude='/.local' --exclude='/.config' --exclude='/.cache'
   --exclude='/input.csv' --exclude='/output.csv' --exclude='/progress.json'
