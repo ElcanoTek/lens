@@ -42,3 +42,60 @@ func TestLoadInstanceEnvPrefersLensHome(t *testing.T) {
 		t.Fatalf("LENS_ACCESS_DB = %q, want LENS_HOME's", got)
 	}
 }
+
+// Root's commands start from umask 022, whatever the caller's shell had;
+// other users' commands keep theirs.
+func TestSetRootUmask(t *testing.T) {
+	for _, tc := range []struct {
+		euid int
+		want []int
+	}{{0, []int{0o022}}, {1000, nil}} {
+		var got []int
+		setRootUmask(func() int { return tc.euid }, func(m int) int { got = append(got, m); return 0o002 })
+		if len(got) != len(tc.want) || (len(got) == 1 && got[0] != tc.want[0]) {
+			t.Errorf("euid %d: umask calls %o, want %o", tc.euid, got, tc.want)
+		}
+	}
+}
+
+// `lens internal check-trusted` is how the deploy scripts ask the T check:
+// 0 only when every path is root-trusted, 1 when any is not, 2 on misuse.
+func TestInternalCheckTrustedExitStatus(t *testing.T) {
+	untrusted := t.TempDir() // under the world-writable temp dir, and not root's
+	// A root-owned regular file every Linux host has; check-trusted-tree of
+	// it is a plain path check.
+	const rootFile = "/etc/passwd"
+	if got := run([]string{"internal", "check-trusted", rootFile}); got != 0 {
+		t.Fatalf("fixture: %s is not root-trusted on this host (%d)", rootFile, got)
+	}
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"internal", "check-trusted", "/"}, 0},
+		{[]string{"internal", "check-trusted", "--", "/"}, 0},
+		{[]string{"internal", "check-trusted", untrusted}, 1},
+		{[]string{"internal", "check-trusted", "/", untrusted}, 1},
+		{[]string{"internal", "check-trusted", "relative/path"}, 1},
+		{[]string{"internal", "check-trusted-tree", rootFile}, 0},
+		{[]string{"internal", "check-trusted-tree", "--", rootFile}, 0},
+		{[]string{"internal", "check-trusted-tree", "/proc/self"}, 1},
+		{[]string{"internal", "check-trusted-tree", untrusted}, 1},
+		// No options: an argument that looks like one is a path, and a
+		// relative one, so a variable holding "--tree" or "-x" can never
+		// change what the others are checked for.
+		{[]string{"internal", "check-trusted", "--tree", rootFile}, 1},
+		{[]string{"internal", "check-trusted", rootFile, "--tree"}, 1},
+		{[]string{"internal", "check-trusted", "--", "--tree", rootFile}, 1},
+		{[]string{"internal", "check-trusted-tree", "-x", rootFile}, 1},
+		{[]string{"internal", "check-trusted"}, 2},
+		{[]string{"internal", "check-trusted", "--"}, 2},
+		{[]string{"internal", "check-trusted-tree"}, 2},
+		{[]string{"internal"}, 2},
+		{[]string{"internal", "nope"}, 2},
+	} {
+		if got := run(tc.args); got != tc.want {
+			t.Errorf("lens %v = %d, want %d", tc.args, got, tc.want)
+		}
+	}
+}

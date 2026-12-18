@@ -21,11 +21,137 @@ LENS_STATE_EXCLUDES=(
 # (systemd and sudo -i differ), and reruns reuse the downloaded modules.
 LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
 
+# Root runs git in the source checkout: through lens_git, and inside
+# scripts/version.sh. A checkout's own config can name programs for git to
+# run, so these settings are fixed for every git this deploy starts, through
+# the environment: command scope, which overrides every config file.
+#   - core.hooksPath=/dev/null, core.fsmonitor=false: never run the
+#     checkout's hooks or its file-system monitor;
+#   - gc.auto=0, maintenance.auto=false: no background gc or maintenance;
+#   - merge.stat=false: no diffstat after a merge (a diff root does not
+#     need, and one more place a checkout's diff drivers could be asked);
+#   - https only: protocol.allow=never with protocol.https.allow=always, and
+#     GIT_ALLOW_PROTOCOL=https, which also overrides a protocol.<name>.allow
+#     in the checkout's config (protocol.allow alone loses to a
+#     protocol.ext.allow=always there, and an ext:: remote runs a command).
+#     LENS_GIT_TEST_FILE_PROTOCOL=1 adds file, for tests whose origin is a
+#     local path; it never crosses sudo.
+# Diff and log calls also pass --no-ext-diff --no-textconv, which only those
+# subcommands accept, and the merge passes --no-stat.
+# These settings are defence in depth, not the boundary: a checkout's config
+# can still name programs no setting turns off as a class (filter drivers,
+# credential helpers, alternateRefsCommand, a gpg.program for signed logs).
+# Nobody but root may therefore write a checkout root runs git in: on the new
+# layout the root-only clone must pass `lens internal check-trusted-tree`
+# first. A box on the old layout keeps main's behaviour until it migrates.
+lens_git_harden() {
+  local -a kv=(
+    core.hooksPath /dev/null core.fsmonitor false
+    gc.auto 0 maintenance.auto false merge.stat false
+    protocol.allow never protocol.https.allow always
+  )
+  local allow=https i
+  if [[ "${LENS_GIT_TEST_FILE_PROTOCOL:-0}" == 1 ]]; then
+    kv+=(protocol.file.allow always)
+    allow=https:file
+  fi
+  export GIT_CONFIG_COUNT=$(( ${#kv[@]} / 2 )) GIT_ALLOW_PROTOCOL="$allow"
+  for (( i = 0; i < ${#kv[@]}; i += 2 )); do
+    export "GIT_CONFIG_KEY_$(( i / 2 ))=${kv[i]}" "GIT_CONFIG_VALUE_$(( i / 2 ))=${kv[i + 1]}"
+  done
+}
+lens_git_harden
+
 lens_git() {
-  local source="$1"; shift
+  local source="$1" real; shift
   # Legacy installs have a service-owned checkout. Scope trust to this command
   # instead of writing root's global config (HOME may be unset under systemd).
-  command git -c "safe.directory=$source" -C "$source" "$@"
+  # git compares safe.directory with the checkout's real path (git before
+  # 2.46 literally), so name it resolved: no symlink, no relative path.
+  real="$(CDPATH='' cd -P -- "$source" 2>/dev/null && pwd -P)" || real="$source"
+  command git -c "safe.directory=$real" -C "$real" "$@"
+}
+
+# lens_clean_dir PATH — PATH spelled as Go's filepath.Clean spells it, which
+# is what opscli and doctor use: no repeated, trailing or "." components, and
+# ".." applied to the component before it ("/.." stays "/"). Root's own
+# paths (APP_DIR, SRC_DIR) take this one spelling: ${APP_DIR}.staging.* must
+# sit beside APP_DIR, not inside it, so /opt/lens/ and /opt/lens/. must both
+# name /opt/lens. Lexical only: symlinks are not resolved.
+lens_clean_dir() {
+  local p="$1" lead="" part
+  local -a parts out=()
+  [[ "$p" == /* ]] && lead=/
+  IFS=/ read -r -a parts <<<"$p"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      "" | .) ;;
+      ..)
+        if ((${#out[@]})) && [[ "${out[-1]}" != .. ]]; then
+          unset 'out[-1]'
+        elif [[ -z "$lead" ]]; then
+          out+=(..)
+        fi
+        ;;
+      *) out+=("$part") ;;
+    esac
+  done
+  local IFS=/
+  p="$lead${out[*]}"
+  printf '%s' "${p:-.}"
+}
+
+# Root's temp files live in LENS_DEPLOY_TMP (/run/lens-deploy), never the
+# shared /tmp: only root can create a name in /run, and only root can enter
+# the 0700 directory, so no other account can take a temp name first or
+# point it elsewhere. The override is for internal/deploytest.
+LENS_DEPLOY_TMP="${LENS_DEPLOY_TMP:-/run/lens-deploy}"
+
+# lens_mktemp [-d] — mktemp inside $LENS_DEPLOY_TMP, which is made 0700 when
+# missing and refused when it is a symlink, not a directory, or not this
+# user's.
+# shellcheck disable=SC2120 # release.sh passes -d
+lens_mktemp() {
+  local dir="$LENS_DEPLOY_TMP"
+  mkdir -m 0700 -- "$dir" 2>/dev/null || true
+  if [[ -L "$dir" || ! -d "$dir" || ! -O "$dir" ]]; then
+    echo "$dir is not a directory this user owns — refusing to make temp files there" >&2
+    return 1
+  fi
+  chmod 0700 -- "$dir" || return
+  mktemp -p "$dir" "$@"
+}
+
+# The .env keys bootstrap writes, and the only ones a re-run reads back
+# (F-127 redesign R7). .env is the service's file, and root's own settings
+# share its LENS_ prefix (LENS_DEPLOY_TMP, LENS_HOSTS_FILE, LENS_CADDY_TARGET,
+# LENS_RELEASE_*, ...), so root never imports that namespace: a key this
+# list does not name is never taken from .env, however it is spelled.
+LENS_ENV_KEYS=(AUTH_SIGNING_PUBKEY LENS_AUTH_MODE LENS_SESSION_SECRET LENS_ACCESS_DB
+  OPENROUTER_API_KEY TYPESAFE_API_KEY AUTH_ISSUER_URL LENS_PUBLIC_URL
+  AUTH_CLIENT_ID AUTH_CLIENT_SECRET)
+
+# lens_env_import LENS_BIN FILE: export FILE's values for LENS_ENV_KEYS, read
+# with `lens env dump0` (KEY\0VALUE\0, so .env is never run as a root shell
+# script). Every other key is ignored.
+lens_env_import() {
+  local bin="$1" file="$2" key value known
+  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    for known in "${LENS_ENV_KEYS[@]}"; do
+      if [[ "$key" == "$known" ]]; then export "$known=$value"; break; fi
+    done
+  done < <("$bin" env dump0 "$file")
+  return 0
+}
+
+# lens_env_value LENS_BIN FILE KEY: print FILE's value for KEY without
+# putting it in the environment (bootstrap's summary names the sign-in URL).
+lens_env_value() {
+  local bin="$1" file="$2" want="$3" key value
+  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    if [[ "$key" == "$want" ]]; then printf '%s' "$value"; return 0; fi
+  done < <("$bin" env dump0 "$file")
+  return 0
 }
 
 lens_lock() {
@@ -70,6 +196,15 @@ lens_build() {
 
 # lens_ensure_go — install the distro Go toolchain (plus make) when missing.
 # Any Go >= 1.21 is enough: GOTOOLCHAIN=auto downloads the pinned release.
+# lens_ensure_git — install git when it is missing. Bootstrap reads the
+# checkout's release tag before its dnf step, and a checkout copied to a
+# host without git must get git first, not fail (or read as untagged).
+lens_ensure_git() {
+  command -v git >/dev/null 2>&1 && return 0
+  dnf install -y git >/dev/null || return
+  command -v git >/dev/null 2>&1
+}
+
 lens_ensure_go() {
   local -a missing=()
   command -v go >/dev/null 2>&1 || missing+=(golang)
@@ -236,9 +371,9 @@ lens_ssh_key_only() {
     info "[dry-run] would write $conf (key-only SSH), check it with sshd -t and reload sshd"
     return 0
   fi
-  tmp="$(mktemp)" || { warn "could not write $conf — SSH still accepts passwords"; return 0; }
+  tmp="$(lens_mktemp)" || { warn "could not write $conf — SSH still accepts passwords"; return 0; }
   # Keep a differing hand-made copy so a failed sshd -t puts it back.
-  if [[ -f "$conf" ]]; then prev="$(mktemp)" && cp -p "$conf" "$prev" || prev=""; fi
+  if [[ -f "$conf" ]]; then prev="$(lens_mktemp)" && cp -p "$conf" "$prev" || prev=""; fi
   printf '%s\n' "$SSH_KEY_ONLY_CONF" >"$tmp"
   if ! install -m 0600 "$tmp" "$conf"; then
     rm -f "$tmp" ${prev:+"$prev"}
@@ -247,7 +382,7 @@ lens_ssh_key_only() {
   fi
   rm -f "$tmp"
   if ! sshd -t >/dev/null 2>&1; then
-    # cp onto the new inode, not mv: mv would carry /tmp's SELinux label along.
+    # cp onto the new inode, not mv: mv would carry the temp dir's SELinux label along.
     if [[ -n "$prev" ]]; then cp "$prev" "$conf"; rm -f "$prev"; else rm -f "$conf"; fi
     warn "sshd -t rejected the key-only drop-in — reverted $conf; sshd left as it was"
     return 0

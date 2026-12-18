@@ -84,6 +84,19 @@ jobs:
           cd internal/deploytest
           sudo "$RUNNER_TEMP/deploytest.test" -test.count=1 -test.v -test.run 'TestPythonEraUpdateReexecsIntoTheGoUpdate'
 
+      # The T check's cases that need files another uid owns (a non-root
+      # symlink or directory, a root:<group> 0775 parent) can only be built
+      # as root. Same pattern: a test binary built as the runner user.
+      # fuse-overlayfs lets TestRootRealFUSEMountIsUntrusted mount a real
+      # FUSE filesystem; LENS_TEST_REQUIRE_FUSE=1 makes a missing tool or
+      # /dev/fuse a failure here rather than a skip.
+      - name: Root-trusted path check (as root)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fuse-overlayfs
+          go test -c -o "$RUNNER_TEMP/trust.test" ./internal/trust
+          cd internal/trust
+          sudo LENS_TEST_REQUIRE_FUSE=1 "$RUNNER_TEMP/trust.test" -test.count=1 -test.v
+
       # Call-graph-aware scan of the dependency tree and the stdlib for known
       # vulnerabilities reachable from Lens. The advisory database is live on
       # purpose: this step can turn red with no commit involved, and that is

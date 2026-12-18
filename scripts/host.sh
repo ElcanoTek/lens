@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: BUSL-1.1
 # Copyright (c) 2026 ElcanoTek, Inc.
 set -euo pipefail
+# Every root step starts from umask 022, whatever the caller's shell had:
+# under 0002 the directories and files it creates would be group-writable
+# (and so not root-trusted), under 077 the service could not read them.
+umask 022
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/deploy.sh
 . "$SCRIPT_DIR/lib/deploy.sh"

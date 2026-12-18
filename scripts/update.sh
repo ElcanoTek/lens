@@ -14,10 +14,16 @@
 # only once the Go release has answered /health.
 
 set -euo pipefail
+# Every root step starts from umask 022, whatever the caller's shell had:
+# under 0002 the directories and files it creates would be group-writable
+# (and so not root-trusted), under 077 the service could not read them.
+umask 022
 
 SRC_DIR="${SRC_DIR:-${LENS_SRC_DIR:-/opt/lens-src}}"
 APP_DIR="${APP_DIR:-${LENS_APP_DIR:-/opt/lens}}"
-APP_USER="${APP_USER:-lens}"
+# The service account: APP_USER, else LENS_APP_USER (the name the operator
+# CLI uses and carries across sudo), else lens.
+APP_USER="${APP_USER:-${LENS_APP_USER:-lens}}"
 CLI_TARGET="${LENS_CLI_TARGET:-/usr/local/bin/lens}"
 # Host locations. The overrides exist for internal/deploytest, which runs
 # this script end to end against a scratch tree with stub tools.
@@ -57,6 +63,9 @@ set -- "${ORIG_ARGS[@]}"
 . "$SRC_DIR/scripts/lib/deploy.sh"
 # shellcheck source=lib/release.sh
 . "$SRC_DIR/scripts/lib/release.sh"
+# One spelling for root's own paths: no trailing slash (lens_clean_dir).
+SRC_DIR="$(lens_clean_dir "$SRC_DIR")"
+APP_DIR="$(lens_clean_dir "$APP_DIR")"
 
 if [[ -t 1 && "${TERM:-}" != "dumb" ]]; then
   c_reset=$'\033[0m' c_dim=$'\033[2m' c_red=$'\033[0;31m'
@@ -85,13 +94,19 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
   if [[ "${LENS_UPDATE_REEXEC:-0}" == "1" ]]; then
     after_sha="$before_sha"
     before_sha="${LENS_UPDATE_BASE_SHA:-$before_sha}"
-    RELEASE_TAG="${RELEASE_TAG:-$(bash "$SRC_DIR/scripts/version.sh" released-at HEAD 2>/dev/null || true)}"
+    if [[ -z "${RELEASE_TAG:-}" ]]; then
+      RELEASE_TAG="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD)" || die "could not read HEAD's release tag in $SRC_DIR"
+    fi
     [[ -n "$RELEASE_TAG" ]] || die "re-executed release update lost its tag"
     ok "re-executed on verified release $RELEASE_TAG (${after_sha:0:12})"
     say
   elif [[ "${LENS_UPDATE_NO_PULL:-0}" == "1" && -z "${LENS_UPDATE_BASE_SHA:-}" ]]; then
     after_sha="$before_sha"
-    RELEASE_TAG="${RELEASE_TAG:-$(bash "$SRC_DIR/scripts/version.sh" released-at HEAD 2>/dev/null || true)}"
+    if [[ -z "${RELEASE_TAG:-}" ]]; then
+      # Empty means HEAD carries no release tag; a failure stops here
+      # rather than reading as "no tag" and skipping the signed release.
+      RELEASE_TAG="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD)" || die "could not read HEAD's release tag in $SRC_DIR"
+    fi
     if [[ -z "$RELEASE_TAG" ]]; then
       if [[ "$EXPLICIT_ARTIFACT" == "1" ]]; then
         die "HEAD (${after_sha:0:12}) has no release tag — pass --from-source or run: lens update"
@@ -143,7 +158,7 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
     fi
     if [[ "$before_sha" != "$after_sha" ]]; then
       say; printf '%s  incoming commits (%s):%s\n' "$c_dim" "$RELEASE_TAG" "$c_reset"
-      git --no-pager log --oneline --no-decorate "${before_sha}..${after_sha}" | sed 's/^/    /' || true; say
+      git --no-pager log --no-ext-diff --no-textconv --oneline --no-decorate "${before_sha}..${after_sha}" | sed 's/^/    /' || true; say
     fi
 
     if [[ "${LENS_UPDATE_YES:-0}" != "1" ]]; then
@@ -162,7 +177,7 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
     git checkout --quiet --detach "refs/tags/$RELEASE_TAG"
     ok "checked out verified release $RELEASE_TAG (${after_sha:0:12})"
 
-    if [[ "$checkout_before_tag" != "$after_sha" ]] && ! git diff --quiet "$checkout_before_tag" "$after_sha" -- scripts/update.sh scripts/lib/deploy.sh scripts/lib/release.sh; then
+    if [[ "$checkout_before_tag" != "$after_sha" ]] && ! git diff --no-ext-diff --no-textconv --quiet "$checkout_before_tag" "$after_sha" -- scripts/update.sh scripts/lib/deploy.sh scripts/lib/release.sh; then
       warn "update.sh changed in this release — re-executing the verified release script"
       exec env LENS_UPDATE_NO_PULL=1 LENS_UPDATE_REEXEC=1 LENS_UPDATE_YES=1 \
         LENS_UPDATE_BASE_SHA="$before_sha" LENS_UPDATE_TAG="$RELEASE_TAG" LENS_FROM_SOURCE=0 \
@@ -208,7 +223,7 @@ else
     ok "already on ${after_sha:0:12} — nothing to update"; exit 0
   fi
   say; printf '%s  incoming commits:%s\n' "$c_dim" "$c_reset"
-  git --no-pager log --oneline --no-decorate "${before_sha}..${after_sha}" | sed 's/^/    /'; say
+  git --no-pager log --no-ext-diff --no-textconv --oneline --no-decorate "${before_sha}..${after_sha}" | sed 's/^/    /'; say
 
   if [[ "${LENS_UPDATE_YES:-0}" != "1" ]]; then
     count="$(git rev-list --count "${before_sha}..${after_sha}")"
@@ -223,7 +238,7 @@ else
   # exists, fast-forward it; otherwise create it from the fetched ref.
   if git show-ref --quiet --verify "refs/heads/$target_branch"; then
     git checkout --quiet "$target_branch"
-    git merge --ff-only "$target_ref" || die "$target_branch has diverged from $target_ref — resolve manually"
+    git merge --no-stat --ff-only "$target_ref" || die "$target_branch has diverged from $target_ref — resolve manually"
   else
     git checkout --quiet -b "$target_branch" "$target_ref"
   fi
@@ -232,7 +247,7 @@ else
   # old inode across the checkout above), so a fix to update.sh itself
   # would otherwise only take effect on the NEXT update. If this update
   # changed update.sh, re-exec the fresh copy in rebuild-only mode.
-  if ! git diff --quiet "$before_sha" "$after_sha" -- scripts/update.sh scripts/lib/deploy.sh scripts/lib/release.sh; then
+  if ! git diff --no-ext-diff --no-textconv --quiet "$before_sha" "$after_sha" -- scripts/update.sh scripts/lib/deploy.sh scripts/lib/release.sh; then
     warn "update.sh changed in this update — re-executing the new version"
     exec env LENS_UPDATE_NO_PULL=1 LENS_UPDATE_YES=1 LENS_FROM_SOURCE="$FROM_SOURCE" \
       LENS_UPDATE_BASE_SHA="$before_sha" bash "$SRC_DIR/scripts/update.sh"
@@ -332,7 +347,7 @@ if [[ "$FROM_SOURCE" == "1" ]]; then
   # neither). GOTOOLCHAIN=auto then fetches go.mod's pinned release into the
   # root-owned build cache (scripts/lib/deploy.sh).
   lens_ensure_go || die "could not install the Go toolchain (dnf install golang make) — live install untouched"
-  describe="$(bash "$SRC_DIR/scripts/version.sh" describe 2>/dev/null || git describe --tags --always --dirty 2>/dev/null || printf '%s' "${after_sha:0:12}")"
+  describe="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" describe 2>/dev/null || git describe --tags --always --dirty 2>/dev/null || printf '%s' "${after_sha:0:12}")"
   lens_build "$STAGING" "$after_sha" "$describe" || die "build failed — live install untouched"
 else
   verified_bin="$(lens_release_fetch "$SRC_DIR" "$RELEASE_TAG" "$PRIV_DIR/release" "$LENS_COSIGN_CACHE" "$after_sha")" \

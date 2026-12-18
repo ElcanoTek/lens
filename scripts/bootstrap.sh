@@ -28,11 +28,16 @@
 # plus AUTH_SIGNING_PUBKEY (from `auth pubkey`).
 
 set -euo pipefail
+# Every root step starts from umask 022, whatever the caller's shell had:
+# under 0002 the directories and files it creates would be group-writable
+# (and so not root-trusted), under 077 the service could not read them.
+umask 022
 
 if [[ ! -t 0 && -t 1 ]]; then exec </dev/tty; fi
 
 APP_DIR="${APP_DIR:-/opt/lens}"
-APP_USER="${APP_USER:-lens}"
+# The service account: APP_USER, else LENS_APP_USER, else lens (as update.sh).
+APP_USER="${APP_USER:-${LENS_APP_USER:-lens}}"
 SRC_DIR="${SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 INSTALL_SRC_DIR="${LENS_SRC_DIR:-/opt/lens-src}"
 ORIG_ARGS=("$@")
@@ -69,6 +74,9 @@ set -- "${ORIG_ARGS[@]}"
 # does the same. Resolve paths first so an environment override keeps its
 # meaning after the cd.
 SRC_DIR="$(cd "$SRC_DIR" && pwd)"
+# One spelling for root's own paths: no trailing slash (lens_clean_dir).
+APP_DIR="$(lens_clean_dir "$APP_DIR")"
+INSTALL_SRC_DIR="$(lens_clean_dir "$INSTALL_SRC_DIR")"
 for dir in "$APP_DIR" "$INSTALL_SRC_DIR"; do
   [[ "$dir" == /* ]] || { echo "APP_DIR and LENS_SRC_DIR must be absolute paths: $dir" >&2; exit 1; }
 done
@@ -124,7 +132,7 @@ signin_target() {
   if [[ "${LENS_AUTH_MODE:-}" == central ]]; then
     printf 'central Auth at %s' "${AUTH_ISSUER_URL:-(AUTH_ISSUER_URL unset)}"
   else
-    printf 'the auth service at %s' "${AUTH_LOGIN_URL:-https://auth.elcanotek.com}"
+    printf 'the auth service at %s' "${AUTH_LOGIN_URL:-${SIGNIN_LOGIN_URL:-https://auth.elcanotek.com}}"
   fi
 }
 
@@ -147,7 +155,13 @@ step "1/7  Installing system dependencies via dnf"
 # that pinned commit from source.
 PINNED_SRC_CHECKOUT=0
 if [[ "$FROM_SOURCE" != "1" && -z "$RELEASE_TAG" && "$EXPLICIT_ARTIFACT" != "1" && -d "$SRC_DIR/.git" ]]; then
-  if _head_tag="$( (cd "$SRC_DIR" && bash "$SRC_DIR/scripts/version.sh" released-at HEAD) 2>/dev/null || true)" && [[ -n "$_head_tag" ]]; then
+  # version.sh needs git, which the dnf step below installs on a host
+  # that lacks it; a checkout copied there gets git now instead.
+  lens_ensure_git || die "git is missing and dnf could not install it"
+  # Empty means HEAD carries no release tag; a failure stops here rather
+  # than reading as "no tag" and building from source.
+  _head_tag="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD)" || die "could not read HEAD's release tag in $SRC_DIR"
+  if [[ -n "$_head_tag" ]]; then
     RELEASE_TAG="$_head_tag"
     PINNED_SRC_CHECKOUT=1
   elif [[ "$(lens_git "$SRC_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)" == "HEAD" ]]; then
@@ -255,7 +269,7 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
   lens_git "$INSTALL_SRC_DIR" checkout --quiet --detach "refs/tags/$RELEASE_TAG"
 fi
 deploy_sha="$(lens_git "$INSTALL_SRC_DIR" rev-parse HEAD)"
-deploy_describe="$( (cd "$INSTALL_SRC_DIR" && bash "$INSTALL_SRC_DIR/scripts/version.sh" describe) 2>/dev/null || lens_git "$INSTALL_SRC_DIR" describe --tags --always --dirty 2>/dev/null || printf '%s' "${deploy_sha:0:12}")"
+deploy_describe="$(bash "$INSTALL_SRC_DIR/scripts/version.sh" --repo "$INSTALL_SRC_DIR" describe 2>/dev/null || lens_git "$INSTALL_SRC_DIR" describe --tags --always --dirty 2>/dev/null || printf '%s' "${deploy_sha:0:12}")"
 # Build in a root-only tree, never in $APP_DIR: that tree belongs to the
 # service user, and on a bootstrap re-run the service is still running, so
 # it could swap sources or bin/ while root builds. Root executes this binary
@@ -296,11 +310,10 @@ ok "built: $("$LENS_BIN" --version 2>/dev/null || echo "$LENS_BIN")"
 step "4/7  Configuring the instance"
 if [[ -f "$ENV_FILE" ]]; then
   info "found existing $ENV_FILE — re-using values"
-  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    # Load known configuration only, never execute .env as a root shell script.
-    case "$key" in AUTH_*|LENS_*|OPENROUTER_API_KEY|TYPESAFE_API_KEY) export "$key=$value" ;; esac
-  done < <("$LENS_BIN" env dump0 "$ENV_FILE")
+  # Only the keys this script writes back below (LENS_ENV_KEYS): .env is the
+  # service's file, and root's own LENS_* settings must not come from it.
+  lens_env_import "$LENS_BIN" "$ENV_FILE"
+  SIGNIN_LOGIN_URL="$(lens_env_value "$LENS_BIN" "$ENV_FILE" AUTH_LOGIN_URL)"
 fi
 
 # Unified auth: Lens verifies the elcano_auth cookie minted by the auth
@@ -356,10 +369,7 @@ export AUTH_ISSUER_URL="${AUTH_ISSUER_URL:-}" LENS_PUBLIC_URL="${LENS_PUBLIC_URL
 export AUTH_CLIENT_ID="${AUTH_CLIENT_ID:-}" AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET:-}"
 # Merge only the configured keys; retain custom settings and comments on rerun.
 # Values travel through the environment, never argv (ps would show them).
-"$LENS_BIN" env set "$ENV_FILE" AUTH_SIGNING_PUBKEY LENS_AUTH_MODE LENS_SESSION_SECRET \
-  LENS_ACCESS_DB OPENROUTER_API_KEY TYPESAFE_API_KEY AUTH_ISSUER_URL \
-  LENS_PUBLIC_URL AUTH_CLIENT_ID AUTH_CLIENT_SECRET \
-  || die "could not write $ENV_FILE"
+"$LENS_BIN" env set "$ENV_FILE" "${LENS_ENV_KEYS[@]}" || die "could not write $ENV_FILE"
 chown "$APP_USER:$APP_USER" "$ENV_FILE"
 # Owner-only: the file carries the session secret, the central-auth client
 # secret, and the OpenRouter key.
@@ -440,7 +450,7 @@ if [[ "$SETUP_CADDY" == "y" ]]; then
     *) die "could not update the global options block in $caddyfile" ;;
   esac
 
-  tmp=$(mktemp)
+  tmp=$(lens_mktemp)
   sed "s/{{HOSTNAME}}/$HOSTNAME_FOR_TLS/g" "$PRIV_DIR/tree/deploy/lens.caddy" > "$tmp"
   if [[ "$USE_LETSENCRYPT" != "y" ]]; then
     awk -v host="$HOSTNAME_FOR_TLS" '$0 == host " {" { print; print "\ttls internal"; next } { print }' "$tmp" > "$tmp.2" && mv "$tmp.2" "$tmp"
@@ -460,7 +470,7 @@ if [[ "$SETUP_CADDY" == "y" ]]; then
   # but never imported fails silently until someone opens the URL.
   caddy validate --config "$caddyfile" --adapter caddyfile >/dev/null 2>&1 ||
     die "the Caddy configuration does not validate — run: caddy validate --config $caddyfile --adapter caddyfile"
-  adapted=$(mktemp)
+  adapted=$(lens_mktemp)
   caddy adapt --config "$caddyfile" --adapter caddyfile > "$adapted" 2>/dev/null ||
     die "Caddy could not adapt $caddyfile"
   if ! lens_caddy_adapted_has_site "$adapted" "$HOSTNAME_FOR_TLS" "127.0.0.1:8808"; then

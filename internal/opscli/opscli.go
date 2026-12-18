@@ -130,8 +130,15 @@ func AppDir() string { return New().appDir() }
 // ServiceUser is the service account (LENS_APP_USER, default lens).
 func ServiceUser() string { return New().serviceUser() }
 
-func (c *CLI) appDir() string  { return firstNonEmpty(c.Getenv("LENS_APP_DIR"), "/opt/lens") }
-func (c *CLI) srcDir() string  { return firstNonEmpty(c.Getenv("LENS_SRC_DIR"), "/opt/lens-src") }
+// appDir and srcDir are cleaned (no trailing slash, no "//" or "."), the
+// one spelling the deploy scripts use too: /opt/lens/ must name the same
+// tree as /opt/lens, and ${APP_DIR}.staging.* must sit beside it, not in it.
+func (c *CLI) appDir() string {
+	return filepath.Clean(firstNonEmpty(c.Getenv("LENS_APP_DIR"), "/opt/lens"))
+}
+func (c *CLI) srcDir() string {
+	return filepath.Clean(firstNonEmpty(c.Getenv("LENS_SRC_DIR"), "/opt/lens-src"))
+}
 func (c *CLI) envFile() string { return filepath.Join(c.appDir(), ".env") }
 func (c *CLI) serviceUser() string {
 	return firstNonEmpty(c.Getenv("LENS_APP_USER"), "lens")

@@ -89,11 +89,18 @@ func newUpdateBox(t *testing.T) updateBox {
 
 func (b updateBox) run(t *testing.T, kv ...string) result {
 	t.Helper()
+	return runCmd(t, []string{bashPath(t), filepath.Join(b.src, "scripts/update.sh")}, extend(b.env(t, kv...)...))
+}
+
+// env is the environment b.run gives update.sh, plus kv (a later value for a
+// key wins).
+func (b updateBox) env(t *testing.T, kv ...string) []string {
+	t.Helper()
 	u, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return runCmd(t, []string{bashPath(t), filepath.Join(b.src, "scripts/update.sh")}, extend(append([]string{
+	return append([]string{
 		"PATH=" + b.stubs + ":" + os.Getenv("PATH"),
 		// What the Python-era update.sh passes when it re-execs this one,
 		// inside the deploy lock it holds. Existing source-build tests run with
@@ -105,7 +112,12 @@ func (b updateBox) run(t *testing.T, kv ...string) result {
 		"LENS_MOTD_FILE=" + filepath.Join(b.dir, "motd"), "LENS_BUILD_CACHE=" + filepath.Join(b.dir, "cache"),
 		"LENS_UPDATE_SKIP_DEEP=1", "LENS_UPDATE_TEST_NONROOT=1", "LENS_HEALTH_ATTEMPTS=1",
 		"MIGRATE_LOG=" + b.migrateLog, "TERM=dumb",
-	}, kv...)...))
+		// Root's deploy temp dir, and git's file protocol for the local origin.
+		"LENS_DEPLOY_TMP=" + filepath.Join(b.dir, "deploy-tmp"), "LENS_GIT_TEST_FILE_PROTOCOL=1",
+		// Root's temp files go to LENS_DEPLOY_TMP: one in the shared temp
+		// dir would fail here.
+		"TMPDIR=" + filepath.Join(b.dir, "no-shared-tmp"),
+	}, kv...)
 }
 
 func (b updateBox) assertPythonRelease(t *testing.T) {

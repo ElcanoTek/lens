@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: BUSL-1.1
 # Copyright (c) 2026 ElcanoTek, Inc.
 # scripts/lib/release.sh — signed release artifact download and verification
-# for Elcano Lens. Sourced by bootstrap.sh and update.sh.
+# for Elcano Lens. Sourced by bootstrap.sh and update.sh, after
+# scripts/lib/deploy.sh (lens_mktemp).
 #
 # Checks, in order, before a release binary is used (it is not even chmod +x
 # until they pass):
@@ -14,7 +15,8 @@
 #   5. The binary itself carries a valid keyless Sigstore bundle signed by
 #      Lens's release workflow on main.
 #   6. Everything is staged and verified inside a private 0700 directory whose
-#      parent chain cannot be written or renamed by unprivileged users.
+#      parent chain cannot be written or renamed by unprivileged users: root's
+#      deploy temp dir (lens_mktemp), never the shared /tmp.
 #
 # Needs: curl, sha256sum, awk, and git (tag resolution). Not Go, not Make.
 
@@ -164,7 +166,7 @@ lens_release_verify_manifest() {
   [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || { echo "not a release tag: $tag" >&2; return 1; }
   [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "not a commit: $commit" >&2; return 1; }
   cosign="$(lens_release_cosign "$root" "$cache")" || return 1
-  tmp="$(mktemp -d)" || return 1
+  tmp="$(lens_mktemp -d)" || return 1
   chmod 0700 "$tmp" || { rm -rf "$tmp"; return 1; }
   lens_release_private_dir "$tmp" || { rm -rf "$tmp"; return 1; }
   base="$(lens_release_base_url)/${tag}"
@@ -210,7 +212,7 @@ lens_release_fetch() {
   install -d -m 0700 "$dir" || return 1
   chmod 0700 "$dir" || return 1
   lens_release_private_dir "$dir" || return 1
-  tmp="$(mktemp -d)" || return 1
+  tmp="$(lens_mktemp -d)" || return 1
   chmod 0700 "$tmp" || { rm -rf "$tmp"; return 1; }
   lens_release_private_dir "$tmp" || { rm -rf "$tmp"; return 1; }
   for name in SHA256SUMS SHA256SUMS.sigstore.json "lens-linux-${arch}" "lens-linux-${arch}.sigstore.json" release.json; do

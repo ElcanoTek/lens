@@ -374,14 +374,36 @@ func (d *diagnosis) service() {
 }
 
 func (d *diagnosis) release() {
-	src := d.opts.Src
-	git := []string{"-c", "safe.directory=" + src, "-C", src}
+	src := realDir(d.opts.Src)
+	// Root runs git in the checkout with its hooks and fsmonitor off
+	// (scripts/lib/deploy.sh sets the same for the deploy scripts). That
+	// does not stop every program a checkout's config can name (a filter
+	// driver still runs on `git status`), so on a checkout the service can
+	// write this is no boundary; the fix is a doctor that runs no git.
+	git := []string{"-c", "safe.directory=" + src, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", src}
 	code, head := d.run("git", append(git, "rev-parse", "HEAD")...)
 	deployed := d.deployedRevision()
 	d.add("release", code == 0 && head == deployed, "deployed "+short(head),
 		"Run lens rebuild; source and deployed revision differ or stamp is missing", false)
 	code, dirty := d.run("git", append(git, "status", "--porcelain")...)
 	d.add("checkout", code == 0 && dirty == "", "clean", "Resolve local source changes before lens update", false)
+}
+
+// realDir names dir as git's ownership check sees it: absolute, with every
+// symlink resolved (git compares safe.directory with the checkout's real
+// path, and git before 2.46 literally), as lens_git and version.sh do with
+// cd -P. A dir that cannot be resolved is returned as given, and git then
+// reports it.
+func realDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return dir
+	}
+	return resolved
 }
 
 func (d *diagnosis) disk() {
@@ -708,8 +730,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		return 2
 	}
 	opts := Options{
-		App:       firstNonEmpty(getenv("LENS_APP_DIR"), "/opt/lens"),
-		Src:       firstNonEmpty(getenv("LENS_SRC_DIR"), "/opt/lens-src"),
+		// Cleaned as opscli and the deploy scripts do, so the paths in
+		// remedies never carry a trailing slash (which makes chown -R and
+		// rsync follow a symlink at the end).
+		App:       filepath.Clean(firstNonEmpty(getenv("LENS_APP_DIR"), "/opt/lens")),
+		Src:       filepath.Clean(firstNonEmpty(getenv("LENS_SRC_DIR"), "/opt/lens-src")),
 		User:      firstNonEmpty(getenv("APP_USER"), getenv("LENS_APP_USER"), "lens"),
 		PublicURL: *publicURL,
 	}
