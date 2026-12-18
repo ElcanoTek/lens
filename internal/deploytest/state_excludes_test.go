@@ -31,10 +31,19 @@ func gitRun(t *testing.T, home, dir string, args ...string) string {
 // instance data the deploy scripts protect stays out.
 func TestStateExclusionsKeepEveryTrackedFile(t *testing.T) {
 	requireTools(t, "git", "rsync")
+	// Only a tree with no git metadata at all (an exported source tarball)
+	// skips; in a checkout (where .git is a directory, or a file in a
+	// worktree) any git failure fails the test instead of hiding it.
+	if !exists(filepath.Join(repo(t), ".git")) {
+		t.Skip("not a git checkout: no .git at the repository root")
+	}
 	home := t.TempDir()
 	r := runCmd(t, []string{"git", "-C", repo(t), "ls-files", "-z"}, gitEnv(home))
 	if r.code != 0 {
-		t.Skipf("not a git checkout: %s", r.stderr)
+		t.Fatalf("git ls-files failed in a checkout: %+v", r)
+	}
+	if strings.TrimRight(r.stdout, "\x00") == "" {
+		t.Fatal("git ls-files listed no tracked files")
 	}
 	src, dst := t.TempDir(), t.TempDir()
 	tracked := strings.Split(strings.TrimRight(r.stdout, "\x00"), "\x00")
