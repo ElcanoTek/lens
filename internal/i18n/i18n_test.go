@@ -114,12 +114,16 @@ func TestCatalogsKeepMessageSlotsAndOpaqueValues(t *testing.T) {
 	if got := Message("es", "customer text should stay unchanged"); got != "customer text should stay unchanged" {
 		t.Fatal(got)
 	}
-	for _, tc := range []struct{ lang, want string }{{"en", "12,345"}, {"es", "12.345"}, {"pt", "12\u00a0345"}} {
-		if got := Number(12345, tc.lang); got != tc.want {
+	for _, tc := range []struct{ lang, want4, want5 string }{
+		{"en", "1,234", "12,345"},
+		{"es", "1234", "12.345"},
+		{"pt", "1.234", "12.345"},
+	} {
+		if got := Number(12345, tc.lang); got != tc.want5 {
 			t.Errorf("%s: %q", tc.lang, got)
 		}
-		if tc.lang != "en" && Number(1234, tc.lang) != "1234" {
-			t.Fatal("four-digit counts must match Intl grouping")
+		if got := Number(1234, tc.lang); got != tc.want4 {
+			t.Fatalf("%s four-digit count = %q, want %q (must match Intl grouping)", tc.lang, got, tc.want4)
 		}
 		if got := Number("12345", tc.lang); got != "12345" {
 			t.Fatalf("identifier changed: %q", got)

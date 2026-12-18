@@ -8,7 +8,7 @@
   }
   const root = document.documentElement;
   const language = normalize(root.lang) || 'en';
-  const locale = { en: 'en-US', es: 'es-ES', pt: 'pt-PT' }[language];
+  const locale = { en: 'en-US', es: 'es-ES', pt: 'pt-BR' }[language];
   const url = new URL(window.location.href);
   const explicit = normalize(url.searchParams.get('lang'));
   let saved = '';
