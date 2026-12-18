@@ -377,9 +377,16 @@ caddy_restart() {
 # State for the restore below and its exit trap: the saved previous file,
 # the edited copy not yet renamed in, and whether the live file was replaced.
 CADDY_SAVED="" CADDY_CANDIDATE="" CADDY_SWAPPED=0
+# caddy_relabel gives the Caddyfile its SELinux label: a file renamed in
+# from a temp copy keeps the copy's, which Caddy may be refused. Without
+# SELinux, restorecon succeeds doing nothing, so a failure is real.
+caddy_relabel() {
+  command -v restorecon >/dev/null 2>&1 || return 0
+  restorecon -- "$CADDYFILE"
+}
 # caddy_restore puts the saved previous Caddyfile back if the live one was
 # replaced; a no-op otherwise, so the trap and an explicit call never both
-# move it.
+# move it. It fails, saying what is left to do, when either step fails.
 caddy_restore() {
   [[ "$CADDY_SWAPPED" == 1 ]] || return 0
   CADDY_SWAPPED=0
@@ -389,7 +396,10 @@ caddy_restore() {
     return 1
   fi
   CADDY_SAVED=""
-  if command -v restorecon >/dev/null 2>&1; then restorecon -- "$CADDYFILE" >/dev/null 2>&1 || true; fi
+  if ! caddy_relabel; then
+    warn "the previous $CADDYFILE is back, but its SELinux label could not be restored; run: restorecon -v $CADDYFILE"
+    return 1
+  fi
 }
 caddy_on_exit() {
   if [[ "$CADDY_SWAPPED" == 1 ]]; then
@@ -468,14 +478,18 @@ ensure_caddy_global() {
   CADDY_SWAPPED=1
   mv -f -- "$CADDY_CANDIDATE" "$CADDYFILE" || die "could not replace $CADDYFILE — live install untouched $skip"
   CADDY_CANDIDATE=""
-  if command -v restorecon >/dev/null 2>&1; then restorecon -- "$CADDYFILE" >/dev/null 2>&1 || true; fi
+  # Before Caddy (now or at its next start) reads it.
+  if ! caddy_relabel; then
+    caddy_restore || die "could not restore the SELinux label of the updated $CADDYFILE, nor put the previous file back cleanly (see above); Caddy was not restarted — live install untouched $skip"
+    die "could not restore the SELinux label of the updated $CADDYFILE (restorecon); the previous file is back and Caddy was not restarted — live install untouched $skip"
+  fi
   if [[ $running == 0 ]]; then
     caddy_done
     ok "Caddy: admin API off and HTTP/1.1 + HTTP/2 only in $CADDYFILE's global block (Caddy is $state; applied when it starts)"
     return 0
   fi
   if ! caddy_restart; then
-    caddy_restore
+    caddy_restore || die "Caddy did not restart on the updated $CADDYFILE, and the previous file could not be put back cleanly (see above) — journalctl -u caddy; live install untouched $skip"
     caddy_restart || warn "Caddy did not come back on the previous $CADDYFILE either — journalctl -u caddy"
     die "Caddy did not restart on the updated $CADDYFILE; the previous file is back (journalctl -u caddy) — live install untouched $skip"
   fi

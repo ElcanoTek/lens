@@ -117,7 +117,10 @@ if [ -n "$STUB_CADDY_INVALID" ]; then
   exit 1
 fi`)
 	stub(t, b.stubs, "curl", `printf '%s' "${STUB_HEALTH:-200}"`)
-	for _, name := range []string{"dnf", "restorecon", "go", "usermod", "loginctl"} {
+	// restorecon fails as SELinux would refuse a relabel when
+	// STUB_RESTORECON_FAIL is set.
+	stub(t, b.stubs, "restorecon", `[ -z "$STUB_RESTORECON_FAIL" ] || { echo "restorecon: Could not set context for $*: Operation not permitted" >&2; exit 1; }`)
+	for _, name := range []string{"dnf", "go", "usermod", "loginctl"} {
 		stub(t, b.stubs, name, "exit 0")
 	}
 	stub(t, b.stubs, "podman", "exit 1")
@@ -701,4 +704,34 @@ func TestUpdateStopsWhenItCannotChecksumTheCaddyfile(t *testing.T) {
 	}
 	b.assertCaddyfile(t, preAdminCaddyfile)
 	b.assertPythonRelease(t)
+}
+
+// A Caddyfile whose SELinux label cannot be restored after the swap is not
+// left in place for Caddy (running or stopped) to fail to read: the previous
+// file goes back, the update stops, and a label that cannot be restored on
+// the previous file either is reported with the command that fixes it.
+func TestUpdateStopsWhenTheCaddyfilesLabelCannotBeRestored(t *testing.T) {
+	for _, tc := range []struct{ name, env string }{
+		{"Caddy running", ""},
+		{"Caddy stopped", "STUB_CADDY_INACTIVE=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newUpdateBox(t)
+			b.withCaddyfile(t, preAdminCaddyfile)
+			r := b.run(t, "STUB_RESTORECON_FAIL=1", tc.env)
+			if r.code == 0 {
+				t.Fatal("an unlabelled Caddyfile must stop the update")
+			}
+			for _, want := range []string{"SELinux label", "live install untouched", "restorecon -v " + b.caddyfile()} {
+				if !strings.Contains(r.stderr, want) {
+					t.Errorf("stderr lacks %q:\n%s", want, r.stderr)
+				}
+			}
+			b.assertCaddyfile(t, preAdminCaddyfile)
+			if strings.Contains(logOf(t, b.systemctlLog), "restart caddy") {
+				t.Fatal("Caddy restarted on an unlabelled file")
+			}
+			b.assertPythonRelease(t)
+		})
+	}
 }
