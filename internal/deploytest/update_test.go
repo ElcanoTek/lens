@@ -4,6 +4,8 @@
 package deploytest
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
@@ -81,22 +83,85 @@ func scratchDir(t *testing.T) string {
 func serviceUser(t *testing.T) string {
 	t.Helper()
 	if os.Geteuid() == 0 {
-		for _, name := range []string{"nobody", "daemon", "bin"} {
-			u, err := user.Lookup(name)
-			if err != nil || u.Uid == "0" {
-				continue
-			}
-			if g, err := user.LookupGroup(name); err == nil && g.Gid == u.Gid {
-				return name
-			}
+		name, err := pickServiceUser(user.Lookup, user.LookupGroup)
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Skip("no non-root account with a group of its own name")
+		if name == "" {
+			t.Skip("no non-root account with a group of its own name")
+		}
+		return name
 	}
 	u, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
 	return u.Username
+}
+
+// pickServiceUser returns the first of nobody, daemon and bin that is not
+// root and has a group of its own name, or "" when none does. A candidate is
+// passed over only when its account or group does not exist; any other
+// lookup error is returned.
+func pickServiceUser(lookup func(string) (*user.User, error), lookupGroup func(string) (*user.Group, error)) (string, error) {
+	for _, name := range []string{"nobody", "daemon", "bin"} {
+		u, err := lookup(name)
+		var noUser user.UnknownUserError
+		if errors.As(err, &noUser) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("looking up account %s: %w", name, err)
+		}
+		if u.Uid == "0" {
+			continue
+		}
+		g, err := lookupGroup(name)
+		var noGroup user.UnknownGroupError
+		if errors.As(err, &noGroup) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("looking up group %s: %w", name, err)
+		}
+		if g.Gid == u.Gid {
+			return name, nil
+		}
+	}
+	return "", nil
+}
+
+func TestPickServiceUserSkipsOnlyAbsentAccounts(t *testing.T) {
+	users := map[string]*user.User{"nobody": {Uid: "65534", Gid: "65534"}, "daemon": {Uid: "1", Gid: "1"}}
+	groups := map[string]*user.Group{"nogroup": {Gid: "65534"}, "daemon": {Gid: "1"}}
+	lookup := func(n string) (*user.User, error) {
+		if u, ok := users[n]; ok {
+			return u, nil
+		}
+		return nil, user.UnknownUserError(n)
+	}
+	lookupGroup := func(n string) (*user.Group, error) {
+		if g, ok := groups[n]; ok {
+			return g, nil
+		}
+		return nil, user.UnknownGroupError(n)
+	}
+	// Ubuntu: nobody is in nogroup, so daemon.
+	if name, err := pickServiceUser(lookup, lookupGroup); err != nil || name != "daemon" {
+		t.Fatalf("got %q, %v; want daemon", name, err)
+	}
+	// None suitable: "" without an error, which serviceUser turns into a skip.
+	if name, err := pickServiceUser(func(n string) (*user.User, error) { return nil, user.UnknownUserError(n) }, lookupGroup); err != nil || name != "" {
+		t.Fatalf("got %q, %v; want none", name, err)
+	}
+	// Any other failure is an error, never a skip.
+	broken := errors.New("nss: connection refused")
+	if _, err := pickServiceUser(func(string) (*user.User, error) { return nil, broken }, lookupGroup); !errors.Is(err, broken) {
+		t.Fatalf("account lookup failure: err = %v", err)
+	}
+	if _, err := pickServiceUser(lookup, func(string) (*user.Group, error) { return nil, broken }); !errors.Is(err, broken) {
+		t.Fatalf("group lookup failure: err = %v", err)
+	}
 }
 
 func newUpdateBoxIn(t *testing.T, dir string) updateBox {
