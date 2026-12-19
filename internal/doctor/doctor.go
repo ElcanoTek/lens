@@ -538,10 +538,10 @@ func (d *diagnosis) caddy() {
 }
 
 // caddyGlobalOptions checks the two options bootstrap writes into the
-// global block of /etc/caddy/Caddyfile, which `lens update` never touches,
-// so a box bootstrapped before either existed lacks it until an operator
-// runs the remedy (bootstrap's helper, then a restart: with the admin API
-// off there is no `caddy reload`):
+// global block of /etc/caddy/Caddyfile, and `lens update` adds on its next
+// run, so a box bootstrapped before either existed lacks it until it is
+// updated or an operator runs the remedy (bootstrap's helper, then a
+// restart: with the admin API off there is no `caddy reload`):
 //
 //   - caddy-http3: HTTP/3 on means Caddy advertises it (Alt-Svc h3) on UDP
 //     443, which bootstrap's firewall (the https service: TCP 443) never

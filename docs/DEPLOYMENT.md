@@ -362,8 +362,9 @@ fresh visit. The admin API is off because Caddy otherwise serves it on
 configuration for anything on the box that can be made to send it a request.
 Nothing in Lens uses it; the cost is that there is no live `caddy reload`, so
 bootstrap and `lens tls reload` apply a changed Caddyfile by restarting Caddy.
-`lens update` does not touch Caddy, so a box bootstrapped before these changes
-keeps HTTP/3 or the admin API on until the operator runs (as root) the command
+`lens update` applies the same global options (step 2 of
+[Updating](#updating-and-rolling-back)), so a box bootstrapped before these changes gets them
+on its next update. To apply them without updating, run (as root) the command
 `lens doctor` prints for `caddy-http3` or `caddy-admin`:
 
 ```bash
@@ -572,7 +573,19 @@ build cannot take down a working install:
 2. **Heal.** Ensure `AUTH_SIGNING_PUBKEY` is present (prompting when
    interactive) — without it every request redirects in a loop. Then ensure
    the rootless-podman prerequisites and the pre-pulled Chrome image, which
-   fixes hosts bootstrapped before deep-scrape support existed.
+   fixes hosts bootstrapped before deep-scrape support existed. Then, when
+   `/etc/caddy/Caddyfile` exists and Caddy is installed, apply bootstrap's
+   Caddy global options (`admin off`, HTTP/1.1 + HTTP/2 only; see
+   [Caddy](#caddy-recommended-and-what-bootstrap-installs)). The options are
+   added to a copy beside the Caddyfile; only when that changes anything is
+   the copy validated, renamed over the Caddyfile and a running Caddy
+   restarted (a stopped one stays stopped). An edit that does not validate,
+   a checksum or Caddy state `systemctl` cannot give, or a Caddy that does
+   not stay up on the new file stops the update with the previous Caddyfile
+   in place and the live install untouched, and an update interrupted
+   between the rename and a Caddy seen running puts the previous file back,
+   so the retry applies it again (`LENS_UPDATE_SKIP_CADDY=1` skips this
+   step).
 3. **Stage.** By default, verify the release's keyless Sigstore OIDC bundle
    (`release.json` and `SHA256SUMS`) with the `cosign` binary pinned in
    `scripts/cosign.lock`, download and verify `lens-linux-${arch}`, and stage
@@ -608,7 +621,8 @@ build cannot take down a working install:
    backups. Power loss/SIGKILL requires manual recovery.
 
 Update environment variables: `LENS_UPDATE_YES`, `LENS_UPDATE_NO_PULL`,
-`LENS_UPDATE_BRANCH`, `LENS_UPDATE_SKIP_DEEP`, `LENS_KEEP_ROLLBACKS`.
+`LENS_UPDATE_BRANCH`, `LENS_UPDATE_SKIP_DEEP`, `LENS_UPDATE_SKIP_CADDY`,
+`LENS_KEEP_ROLLBACKS`.
 The build honours `GOTOOLCHAIN` (default `auto`), `GOPROXY`, `GOSUMDB` and
 `LENS_BUILD_CACHE` (default `/var/cache/lens-build`) from the environment.
 
