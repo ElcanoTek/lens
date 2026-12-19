@@ -88,8 +88,22 @@ func quickCheck(ctx context.Context, db *sql.DB, what string) error {
 	return nil
 }
 
-func validateDatabase(ctx context.Context, path string) error {
-	dsn, err := sqliteDSN(path, "mode=ro")
+// readOnlyParams are the SQLite URI parameters for opening a database to
+// read it. Root (on a box not yet on the new layout) opens the service's
+// databases read-only, so it never writes to them by name. The service
+// account, which owns them and runs this step through the runner on the new
+// layout, opens them read-write like lens serve does: a read-only
+// connection cannot always build the -shm a leftover -wal needs (agy
+// finding F2 on #110).
+func readOnlyParams(asOwner bool) []string {
+	if asOwner {
+		return nil
+	}
+	return []string{"mode=ro"}
+}
+
+func validateDatabase(ctx context.Context, path string, asOwner bool) error {
+	dsn, err := sqliteDSN(path, readOnlyParams(asOwner)...)
 	if err != nil {
 		return err
 	}
@@ -105,10 +119,11 @@ type backupConn interface {
 	NewBackup(dstURI string) (*sqlite.Backup, error)
 }
 
-// backupDatabase copies the SQLite database at source (opened read-only) into
-// destination with SQLite's online backup API, then checks the copy.
-func backupDatabase(ctx context.Context, source, destination string) error {
-	sourceDSN, err := sqliteDSN(source, "mode=ro")
+// backupDatabase copies the SQLite database at source (opened read-only
+// unless asOwner) into destination with SQLite's online backup API, then
+// checks the copy.
+func backupDatabase(ctx context.Context, source, destination string, asOwner bool) error {
+	sourceDSN, err := sqliteDSN(source, readOnlyParams(asOwner)...)
 	if err != nil {
 		return err
 	}
@@ -162,7 +177,12 @@ func backupDatabase(ctx context.Context, source, destination string) error {
 // target, never replacing an existing target. It returns true when it
 // created target. An existing target is validated and re-owned/re-moded
 // instead; a missing legacy database is not an error.
+//
+// Run as uid itself (the service, through the runner), it opens both
+// databases read-write, as their owner; run by anyone else (root on a box
+// not yet on the new layout) it opens them read-only.
 func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid int) (bool, error) {
+	asOwner := os.Geteuid() == uid
 	if err := ensureStateDirectory(filepath.Dir(target), uid, gid); err != nil {
 		return false, err
 	}
@@ -173,7 +193,7 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 		if !info.Mode().IsRegular() {
 			return false, fmt.Errorf("access database target is not a regular file: %s", target)
 		}
-		if err := validateDatabase(ctx, target); err != nil {
+		if err := validateDatabase(ctx, target, asOwner); err != nil {
 			return false, err
 		}
 		if err := ensureOwner(target, uid, gid); err != nil {
@@ -182,10 +202,18 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 		return false, os.Chmod(target, 0o600)
 	}
 	info, err := os.Lstat(legacy)
-	if err == nil && info.Mode()&fs.ModeSymlink != 0 {
+	switch {
+	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+		// No legacy database: nothing to carry over.
+		return false, nil
+	case err != nil:
+		// One that may exist but cannot be checked (the service cannot
+		// enter data/, say) is an error, never "none": the caller would
+		// point LENS_ACCESS_DB at an empty new database.
+		return false, fmt.Errorf("cannot check the legacy access database %s: %w", legacy, err)
+	case info.Mode()&fs.ModeSymlink != 0:
 		return false, fmt.Errorf("refusing symlink at legacy access database path: %s", legacy)
-	}
-	if err != nil || !info.Mode().IsRegular() {
+	case !info.Mode().IsRegular():
 		return false, nil
 	}
 
@@ -197,7 +225,7 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 	_ = temp.Close()
 	defer func() { _ = os.Remove(tempPath) }()
 
-	if err := backupDatabase(ctx, legacy, tempPath); err != nil {
+	if err := backupDatabase(ctx, legacy, tempPath, asOwner); err != nil {
 		return false, err
 	}
 	if err := os.Chmod(tempPath, 0o600); err != nil {
@@ -387,22 +415,34 @@ func pyPath(p string) string {
 }
 
 // MigrateAccessDBMain is `lens migrate-access-db --legacy PATH --target PATH
-// --env-file PATH --owner USER`, run by bootstrap.sh and update.sh with the
-// service stopped: it safely moves Lens's persistent access database out of
-// the release tree. Idempotent: an existing target is only validated and
-// re-owned; a custom LENS_ACCESS_DB is never moved or rewritten.
+// --env-file PATH --owner USER [--keep-env]`, run by bootstrap.sh and
+// update.sh with the service stopped: it safely moves Lens's persistent
+// access database out of the release tree. Idempotent: an existing target is
+// only validated and re-owned; a custom LENS_ACCESS_DB is never moved or
+// rewritten.
+//
+// On the new layout it runs as the service, through the runner, with
+// --keep-env: .env is root's there (root:lens 0640), and root rewrites the
+// legacy default itself afterwards (`lens internal migrate-access-db`).
 func MigrateAccessDBMain(args []string) int {
 	return migrateMain(context.Background(), args, os.Stdout, os.Stderr)
 }
 
 func migrateMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	const usage = "usage: lens migrate-access-db [-h] --legacy LEGACY --target TARGET --env-file ENV_FILE --owner OWNER\n"
+	const usage = "usage: lens migrate-access-db [-h] --legacy LEGACY --target TARGET --env-file ENV_FILE --owner OWNER [--keep-env]\n"
 	values := map[string]string{}
+	keepEnv := false
 	for rest := args; len(rest) > 0; {
 		arg := rest[0]
 		rest = rest[1:]
 		name, value, hasValue := strings.Cut(arg, "=")
 		switch name {
+		case "--keep-env":
+			if hasValue {
+				_, _ = fmt.Fprintf(stderr, "%slens migrate-access-db: error: argument --keep-env: ignored explicit argument\n", usage)
+				return 2
+			}
+			keepEnv = true
 		case "-h", "--help":
 			_, _ = fmt.Fprint(stdout, usage+"\nSafely move Lens's persistent access database out of the release tree.\n")
 			return 0
@@ -460,9 +500,11 @@ func migrateMain(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if err != nil {
 		return fail(err)
 	}
-	rewritten, err := RewriteLegacyEnvPath(envFile, legacy, target)
-	if err != nil {
-		return fail(err)
+	rewritten := false
+	if !keepEnv {
+		if rewritten, err = RewriteLegacyEnvPath(envFile, legacy, target); err != nil {
+			return fail(err)
+		}
 	}
 	switch {
 	case migrated:

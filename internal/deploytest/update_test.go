@@ -4,6 +4,8 @@
 package deploytest
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
@@ -13,11 +15,24 @@ import (
 )
 
 // fakeLens stands in for bin/lens: it reports the revision the Makefile
-// stamped and records migrate-access-db calls.
+// stamped, records migrate-access-db and env set calls, and answers the
+// root-trusted check as FAKE_TRUSTED says (a box under the test's temp dir is
+// never root-trusted, so the default is the old layout).
 const fakeLens = `#!/bin/sh
 case "$1" in
   --version) echo "lens test (@COMMIT@)" ;;
   migrate-access-db) shift; echo "$*" >> "$MIGRATE_LOG" ;;
+  internal) shift
+    case "$1" in
+      check-trusted) [ "${FAKE_TRUSTED:-0}" = 1 ] ;;
+      migrate-access-db) shift; echo "internal $*" >> "$MIGRATE_LOG" ;;
+      *) exit 2 ;;
+    esac ;;
+  env) shift
+    case "$1" in
+      dump0) ;;
+      set) shift; echo "env set $* $AUTH_SIGNING_PUBKEY" >> "$MIGRATE_LOG" ;;
+    esac ;;
 esac
 `
 
@@ -40,8 +55,118 @@ type updateBox struct {
 // when it re-execs the new one.
 func newUpdateBox(t *testing.T) updateBox {
 	t.Helper()
-	requireTools(t, "git", "rsync", "make", "sed")
+	return newUpdateBoxIn(t, scratchDir(t))
+}
+
+// scratchDir is a fresh temp dir. As root it and its parent are made 0755,
+// so the non-root service account root's cases run as (serviceUser) can
+// enter it, as it can enter /opt/lens.
+func scratchDir(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
+	if os.Geteuid() == 0 {
+		for _, d := range []string{dir, filepath.Dir(dir)} {
+			if err := os.Chmod(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return dir
+}
+
+// serviceUser is the service account update.sh is given: the test user, or
+// under root a non-root system account, so a root run never makes root its
+// own service account (on the new layout every service-side step refuses a
+// uid-0 account). The scripts chown to "$APP_USER:$APP_USER", as bootstrap's
+// useradd makes lens:lens, so the account needs a group of its own name:
+// nobody on Fedora and RHEL, daemon on Ubuntu (whose nobody is in nogroup).
+func serviceUser(t *testing.T) string {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		name, err := pickServiceUser(user.Lookup, user.LookupGroup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "" {
+			t.Skip("no non-root account with a group of its own name")
+		}
+		return name
+	}
+	u, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.Username
+}
+
+// pickServiceUser returns the first of nobody, daemon and bin that is not
+// root and has a group of its own name, or "" when none does. A candidate is
+// passed over only when its account or group does not exist; any other
+// lookup error is returned.
+func pickServiceUser(lookup func(string) (*user.User, error), lookupGroup func(string) (*user.Group, error)) (string, error) {
+	for _, name := range []string{"nobody", "daemon", "bin"} {
+		u, err := lookup(name)
+		var noUser user.UnknownUserError
+		if errors.As(err, &noUser) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("looking up account %s: %w", name, err)
+		}
+		if u.Uid == "0" {
+			continue
+		}
+		g, err := lookupGroup(name)
+		var noGroup user.UnknownGroupError
+		if errors.As(err, &noGroup) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("looking up group %s: %w", name, err)
+		}
+		if g.Gid == u.Gid {
+			return name, nil
+		}
+	}
+	return "", nil
+}
+
+func TestPickServiceUserSkipsOnlyAbsentAccounts(t *testing.T) {
+	users := map[string]*user.User{"nobody": {Uid: "65534", Gid: "65534"}, "daemon": {Uid: "1", Gid: "1"}}
+	groups := map[string]*user.Group{"nogroup": {Gid: "65534"}, "daemon": {Gid: "1"}}
+	lookup := func(n string) (*user.User, error) {
+		if u, ok := users[n]; ok {
+			return u, nil
+		}
+		return nil, user.UnknownUserError(n)
+	}
+	lookupGroup := func(n string) (*user.Group, error) {
+		if g, ok := groups[n]; ok {
+			return g, nil
+		}
+		return nil, user.UnknownGroupError(n)
+	}
+	// Ubuntu: nobody is in nogroup, so daemon.
+	if name, err := pickServiceUser(lookup, lookupGroup); err != nil || name != "daemon" {
+		t.Fatalf("got %q, %v; want daemon", name, err)
+	}
+	// None suitable: "" without an error, which serviceUser turns into a skip.
+	if name, err := pickServiceUser(func(n string) (*user.User, error) { return nil, user.UnknownUserError(n) }, lookupGroup); err != nil || name != "" {
+		t.Fatalf("got %q, %v; want none", name, err)
+	}
+	// Any other failure is an error, never a skip.
+	broken := errors.New("nss: connection refused")
+	if _, err := pickServiceUser(func(string) (*user.User, error) { return nil, broken }, lookupGroup); !errors.Is(err, broken) {
+		t.Fatalf("account lookup failure: err = %v", err)
+	}
+	if _, err := pickServiceUser(lookup, func(string) (*user.Group, error) { return nil, broken }); !errors.Is(err, broken) {
+		t.Fatalf("group lookup failure: err = %v", err)
+	}
+}
+
+func newUpdateBoxIn(t *testing.T, dir string) updateBox {
+	t.Helper()
+	requireTools(t, "git", "rsync", "make", "sed")
 	b := updateBox{dir: dir, src: filepath.Join(dir, "lens-src"), app: filepath.Join(dir, "lens"),
 		unit: filepath.Join(dir, "units"), cli: filepath.Join(dir, "cli"), stubs: filepath.Join(dir, "stubs"),
 		systemctlLog: filepath.Join(dir, "systemctl.log"), migrateLog: filepath.Join(dir, "migrate.log"),
@@ -50,7 +175,7 @@ func newUpdateBox(t *testing.T) updateBox {
 	// Source checkout: the real deploy scripts + unit, a fake build.
 	for _, rel := range []string{
 		"scripts/update.sh", "scripts/lib/deploy.sh", "scripts/lib/release.sh", "scripts/lib/caddy-site.sh",
-		"scripts/version.sh", "scripts/cosign.lock", "deploy/lens.service", "deploy/motd",
+		"scripts/version.sh", "scripts/cosign.lock", "deploy/lens.service", "deploy/lens-layout2.service", "deploy/motd",
 	} {
 		write(t, filepath.Join(b.src, rel), read(t, rel), 0o755)
 	}
@@ -150,11 +275,12 @@ func (b updateBox) env(t *testing.T, kv ...string) []string {
 	return append([]string{
 		"PATH=" + b.stubs + ":" + os.Getenv("PATH"),
 		// What the Python-era update.sh passes when it re-execs this one,
-		// inside the deploy lock it holds. Existing source-build tests run with
+		// inside the deploy lock it holds (its own, in /run/lock: this script
+		// still takes its lock in LENS_DEPLOY_TMP). Existing source-build tests run with
 		// LENS_FROM_SOURCE=1; signed-release tests override with LENS_FROM_SOURCE=0.
 		"LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1", "LENS_UPDATE_BASE_SHA=0123456789ab", "LENS_DEPLOY_LOCKED=1",
 		"LENS_FROM_SOURCE=1",
-		"SRC_DIR=" + b.src, "APP_DIR=" + b.app, "APP_USER=" + u.Username, "LENS_BIN_OWNER=" + u.Username,
+		"SRC_DIR=" + b.src, "APP_DIR=" + b.app, "APP_USER=" + serviceUser(t), "LENS_BIN_OWNER=" + u.Username,
 		"LENS_UNIT_DIR=" + b.unit, "LENS_CLI_TARGET=" + b.cli, "LENS_STATE_DIR=" + filepath.Join(b.dir, "state"),
 		"LENS_MOTD_FILE=" + filepath.Join(b.dir, "motd"), "LENS_BUILD_CACHE=" + filepath.Join(b.dir, "cache"),
 		"LENS_CADDYFILE=" + b.caddyfile(), "LENS_CADDY_SETTLE_SECONDS=0",

@@ -36,6 +36,8 @@ import (
 	"syscall"
 
 	"github.com/ElcanoTek/lens/internal/doctor"
+	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/trust"
 )
 
 // Service is the systemd unit the operator commands drive.
@@ -77,6 +79,15 @@ type CLI struct {
 	Chown    func(path string, uid, gid int) error
 	Chmod    func(path string, mode os.FileMode) error
 	Doctor   func(args []string) int
+	// Trusted is the root-trusted path check (trust.Check); a Lens home it
+	// passes is on the new layout.
+	Trusted func(path string) error
+	// Fchown changes an open file's owner (root's configuration writes).
+	Fchown func(f *os.File, uid, gid int) error
+	// RunAsService runs a step as the service account (the runner, R6).
+	RunAsService func(ctx context.Context, spec runner.Spec) (int, error)
+	// DeployTmp is root's private temp directory (/run/lens-deploy).
+	DeployTmp string
 	// Root prefixes fixed host paths (/etc/caddy/...) for tests.
 	Root string
 
@@ -98,11 +109,15 @@ func New() *CLI {
 		Chown:      os.Chown,
 		Chmod:      os.Chmod,
 		Doctor:     doctor.Main,
+		Trusted:    trust.Check,
+		Fchown:     func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) },
+		DeployTmp:  "/run/lens-deploy",
 		Stdin:      os.Stdin,
 		Stdout:     os.Stdout,
 		Stderr:     os.Stderr,
 	}
 	c.Run = c.runChild
+	c.RunAsService = c.runAsService
 	return c
 }
 

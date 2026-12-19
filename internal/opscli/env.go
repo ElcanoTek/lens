@@ -67,7 +67,15 @@ func (c *CLI) missingEnv() int {
 }
 
 func (c *CLI) envShow() int {
-	raw, err := os.ReadFile(c.envFile())
+	var raw []byte
+	var err error
+	if c.newLayout() {
+		// Root's file on the new layout: read it without following a link
+		// or blocking on a FIFO all the same.
+		raw, err = readConfig(c.envFile(), false)
+	} else {
+		raw, err = os.ReadFile(c.envFile())
+	}
 	if err != nil {
 		return c.missingEnv()
 	}
@@ -107,6 +115,9 @@ func RedactEnv(w io.Writer, r io.Reader) error {
 }
 
 func (c *CLI) envEdit() int {
+	if c.newLayout() {
+		return c.envEditRoot()
+	}
 	// bootstrap.sh / update.sh point operators here to paste
 	// AUTH_SIGNING_PUBKEY or the OpenRouter key.
 	// The editor is a child, not an exec: a rewrite (vim, most GUI editors)
@@ -140,6 +151,60 @@ func (c *CLI) envEdit() int {
 	return status
 }
 
+// envTemplate starts a new .env on the new layout when there is none.
+const envTemplate = "# Lens settings, one KEY=value per line (see .env.example). Apply with: lens restart\n"
+
+// envEditRoot is `lens env edit` on the new layout. .env is root's there
+// (root:lens 0640), so the editor never opens it: it edits a copy in root's
+// private deploy directory, and the result is written back the one way root
+// writes configuration (writeRootConfig). A missing .env starts from a
+// template. An editor that fails leaves .env as it was.
+func (c *CLI) envEditRoot() int {
+	path := c.envFile()
+	current, err := readConfig(path, true)
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
+		return 1
+	}
+	if current == nil {
+		current = []byte(envTemplate)
+	}
+	gid, err := c.serviceGID()
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
+		return 1
+	}
+	tmp, err := c.deployTmpFile("env-edit-*")
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
+		return 1
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	_, err = tmp.Write(current)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
+		return 1
+	}
+	editor := firstNonEmpty(c.Getenv("EDITOR"), "vi")
+	if status := c.Run(context.Background(), append(strings.Fields(editor), tmp.Name())); status != 0 {
+		fmt.Fprintf(c.Stderr, "lens env edit: the editor exited %d; %s left unchanged\n", status, path)
+		return status
+	}
+	edited, err := readConfig(tmp.Name(), false)
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
+		return 1
+	}
+	if err := c.writeRootConfig(path, edited, gid); err != nil {
+		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func (c *CLI) envDump0(path string) int {
 	pairs, err := dotenv.ValuesFile(path, false)
 	if err != nil {
@@ -170,11 +235,39 @@ func (c *CLI) envSet(path string, keys []string) int {
 		}
 		values = append(values, [2]string{k, v})
 	}
+	if c.Trusted(filepath.Dir(path)) == nil {
+		return c.envSetRoot(path, values)
+	}
 	for _, kv := range values {
 		if err := SetKey(path, kv[0], kv[1]); err != nil {
 			fmt.Fprintf(c.Stderr, "lens env set: %v\n", err)
 			return 1
 		}
+	}
+	return 0
+}
+
+// envSetRoot is `lens env set` into a root-trusted directory (the new
+// layout): the merged file is written once, the way root writes
+// configuration (writeRootConfig), root:<service group> 0640.
+func (c *CLI) envSetRoot(path string, values [][2]string) int {
+	raw, err := readConfig(path, true)
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env set: %v\n", err)
+		return 1
+	}
+	gid, err := c.serviceGID()
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env set: %v\n", err)
+		return 1
+	}
+	text := string(raw)
+	for _, kv := range values {
+		text = setKeyContent(text, kv[0], kv[1])
+	}
+	if err := c.writeRootConfig(path, []byte(text), gid); err != nil {
+		fmt.Fprintf(c.Stderr, "lens env set: %v\n", err)
+		return 1
 	}
 	return 0
 }
@@ -191,6 +284,28 @@ func SetKey(path, key, value string) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	content := setKeyContent(string(raw), key, value)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".env.tmp.*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// setKeyContent is SetKey's rewrite of a .env's text.
+func setKeyContent(raw, key, value string) string {
 	// The single-quoted dotenv value decodes \\ and \', so escape the
 	// backslashes first, then the quotes; otherwise "a\\b" or a trailing "\"
 	// (which would escape the closing quote) would not survive a re-read.
@@ -198,7 +313,7 @@ func SetKey(path, key, value string) error {
 	lineOut := key + "='" + escaped + "'\n"
 	var out strings.Builder
 	replaced := false
-	lines := splitKeepNewline(string(raw))
+	lines := splitKeepNewline(raw)
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
 		k, rest, ok := bindingKey(line)
@@ -223,23 +338,7 @@ func SetKey(path, key, value string) error {
 		}
 		out.WriteString(lineOut)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".env.tmp.*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.WriteString(out.String()); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return out.String()
 }
 
 func splitKeepNewline(s string) []string {

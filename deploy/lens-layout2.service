@@ -1,0 +1,44 @@
+# Lens unit for the new layout (F-127 redesign): /opt/lens is root's, and
+# only managed-files/, podman's .local/.config/.cache and /var/lib/lens are
+# the service's. update.sh and bootstrap.sh install it as lens.service on a
+# box whose Lens home is root-trusted; every other box keeps lens.service.
+[Unit]
+Description=Lens — domain/app scraper web UI
+After=network.target
+
+[Service]
+Type=simple
+User=lens
+Group=lens
+WorkingDirectory=/opt/lens
+EnvironmentFile=/opt/lens/.env
+# No StateDirectory= (nor Cache-, Logs- or ConfigurationDirectory=): systemd
+# would chown /var/lib/lens recursively as root on every start, following
+# whatever the service planted there (a hard link to a root file, a regroup
+# through podman unshare). Root makes /var/lib/lens once, empty, and leaves
+# what is inside to the service (lens internal migrate-access-db).
+# Loopback only: Caddy (or nginx) terminates TLS in front and is the only
+# client trusted for X-Forwarded-* headers. The working directory is the Lens
+# home (.env, config.json, managed-files/).
+ExecStart=/opt/lens/bin/lens serve --addr 127.0.0.1:8808
+Restart=always
+RestartSec=5
+
+# Hardening — trimmed to what rootless podman (the deep-scrape Chrome
+# container) tolerates. Verified empirically; each removed directive broke a
+# different layer of rootless podman:
+#   NoNewPrivileges=true        blocks the setuid newuidmap/newgidmap helpers
+#                               (user-namespace setup fails)
+#   ProtectControlGroups=true   blocks creating container cgroups
+#   ProtectKernelTunables=true  blocks crun writing net sysctls in the netns
+#   PrivateTmp=true             podman's pause process pins the mount ns to a
+#                               per-start /var/tmp that dies on restart
+#   ProtectHome=true            hides /run/user (rootless runtime root)
+ProtectKernelModules=true
+ProtectSystem=full
+ReadWritePaths=/opt/lens /var/lib/lens
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

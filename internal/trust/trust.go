@@ -358,6 +358,40 @@ func (c checker) verifyOwnerModeFSACL(fd int, st *unix.Stat_t) *checkError {
 	return nil
 }
 
+// UntrustedFilesystem returns a reason when fd (any descriptor, O_PATH
+// included) lies on a filesystem whose owners say nothing: FUSE, whose daemon
+// reports whatever owner it likes (and the one filesystem an unprivileged user
+// can mount on this host), or procfs, whose magic links open a file other than
+// the path they name. It returns "" for any other filesystem, and an error
+// when fstatfs fails. Other walkers (lens submit's opener) share this rule.
+func UntrustedFilesystem(fd int) (string, error) {
+	var sfs unix.Statfs_t
+	if err := unix.Fstatfs(fd, &sfs); err != nil {
+		return "", err
+	}
+	switch uint32(sfs.Type) { //nolint:gosec // f_type is a 32-bit magic number
+	case fuseSuperMagic:
+		return "is on a FUSE filesystem, whose owners its daemon makes up", nil
+	case procSuperMagic:
+		return "is on procfs, whose magic links open a file other than the path they name", nil
+	}
+	return "", nil
+}
+
+// HasACL reports whether the inode fd holds (any descriptor, O_PATH
+// included) carries a POSIX or NFSv4 ACL. An error means the answer is
+// unknown, and callers fail closed.
+func HasACL(fd int) (bool, error) {
+	proc := "/proc/self/fd/" + strconv.Itoa(fd)
+	for _, attr := range aclAttrs {
+		has, err := hasXattr(proc, attr)
+		if err != nil || has {
+			return has, err
+		}
+	}
+	return false, nil
+}
+
 // hasXattr reports whether path carries attr. A filesystem without extended
 // attributes cannot hold an ACL; any other error is returned, so the caller
 // fails closed.
