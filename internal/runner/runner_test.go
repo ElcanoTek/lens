@@ -201,8 +201,54 @@ func TestRunnerRefusesBinariesOutsideItsAllowlist(t *testing.T) {
 	}
 	// An allowed place is still refused when root does not trust it.
 	r.trusted = func(string) error { return errors.New("owned by uid 1000") }
+	if _, _, _, err := run(t, r, Spec{Binary: homeBin}); err == nil || !strings.Contains(err.Error(), "uid 1000") {
+		t.Fatalf("err = %v, want the trust check's reason", err)
+	}
 	if _, _, _, err := run(t, r, Spec{Binary: bin}); err == nil || !strings.Contains(err.Error(), "uid 1000") {
 		t.Fatalf("err = %v, want the trust check's reason", err)
+	}
+}
+
+// A home reached through a symlink (/opt/lens to /srv/lens) runs its own
+// binaries by their resolved path, which is what os.Executable reports for
+// /opt/lens/bin/lens; but only while the home itself is root-trusted.
+func TestRunnerAllowsAHomeBehindASymlinkByItsResolvedPath(t *testing.T) {
+	r, _ := testRunner(t)
+	homeDir := r.Home
+	link := filepath.Join(t.TempDir(), "lens")
+	if err := os.Symlink(homeDir, link); err != nil {
+		t.Fatal(err)
+	}
+	r.Home = link
+	bins := make([]string, 0, 2)
+	for _, rel := range []string{"bin/lens", "releases/r1/bin/lens"} {
+		bin := filepath.Join(homeDir, rel)
+		if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bin, []byte(childScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bins = append(bins, bin)
+	}
+	for _, bin := range bins {
+		if _, _, _, err := run(t, r, Spec{Binary: bin}); err != nil {
+			t.Errorf("%s: %v", bin, err)
+		}
+	}
+	// Outside the resolved home's places it is still refused.
+	if _, _, _, err := run(t, r, Spec{Binary: filepath.Join(homeDir, "x", "bin", "lens")}); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Errorf("err = %v, want refused", err)
+	}
+	// A home root does not trust is never resolved.
+	r.trusted = func(path string) error {
+		if path == link {
+			return errors.New("is a symlink owned by uid 1000, not root")
+		}
+		return nil
+	}
+	if _, _, _, err := run(t, r, Spec{Binary: bins[0]}); err == nil || !strings.Contains(err.Error(), "is not a release binary") {
+		t.Errorf("untrusted home: err = %v, want refused", err)
 	}
 }
 

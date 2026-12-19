@@ -111,6 +111,29 @@ func TestInternalMigrateRunsAsTheServiceAndRewritesEnvItself(t *testing.T) {
 	}
 }
 
+// A state directory whose parent is reached through a symlink root owns
+// (/var/lib on other storage) is made in the link's target: the parent passed
+// the root-trusted check, which follows only root's links.
+func TestInternalMigrateMakesTheStateDirBehindARootLinkedParent(t *testing.T) {
+	h := newMigrateHarness(t, "")
+	storage := t.TempDir()
+	link := filepath.Join(t.TempDir(), "lib")
+	if err := os.Symlink(storage, link); err != nil {
+		t.Fatal(err)
+	}
+	h.state = filepath.Join(link, "lens")
+	if code := h.migrate(); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	fi, err := os.Lstat(filepath.Join(storage, "lens"))
+	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o750 {
+		t.Fatalf("state dir in the link's target: %v %v", fi, err)
+	}
+	if len(h.runs) != 1 {
+		t.Fatalf("runs %v", h.runs)
+	}
+}
+
 func TestInternalMigrateRefusals(t *testing.T) {
 	for name, tweak := range map[string]func(h *migrateHarness){
 		"not root":   func(h *migrateHarness) { h.geteuid = func() int { return 1000 } },

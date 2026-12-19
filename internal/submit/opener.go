@@ -328,14 +328,27 @@ func (o opener) inService(resolved string) string {
 	return ""
 }
 
-// serviceDirs are the service's directories (S) for the Lens home app.
+// serviceDirs are the service's directories (S) for the Lens home app. The
+// walk reports the path it resolved, so each is listed both as spelled and
+// through its parent's resolved path: a home reached through a symlink root
+// owns (/opt/lens to /srv/lens), or /var/lib on other storage, puts S at the
+// resolved spelling too.
 func serviceDirs(app string) []string {
 	names := []string{"managed-files", "data", ".local", ".config", ".cache"}
-	out := make([]string, 0, len(names)+1)
-	out = append(out, "/var/lib/lens")
-	for _, name := range names {
-		out = append(out, filepath.Join(app, name))
+	var out []string
+	add := func(parent string, names ...string) {
+		parents := []string{parent}
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil && resolved != parent {
+			parents = append(parents, resolved)
+		}
+		for _, p := range parents {
+			for _, name := range names {
+				out = append(out, filepath.Join(p, name))
+			}
+		}
 	}
+	add("/var/lib", "lens")
+	add(app, names...)
 	return out
 }
 

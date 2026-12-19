@@ -268,25 +268,40 @@ func LookupAccount(name string) (Account, error) {
 // allowed checks that binary is one of the places the runner executes from
 // and that root trusts it (nobody but root can change it): the trust check
 // covers every component, so <home>/bin/lens passes only while the home and
-// its bin are root's.
+// its bin are root's. A home reached through a symlink root owns (/opt/lens
+// to /srv/lens) also matches by its resolved path, which is what
+// os.Executable reports for /opt/lens/bin/lens; the home must pass the trust
+// check before its resolution is used.
 func (r *Runner) allowed(binary string) error {
 	if !filepath.IsAbs(binary) || filepath.Clean(binary) != binary {
 		return fmt.Errorf("%q is not a clean absolute path", binary)
-	}
-	inReleases := strings.HasPrefix(binary, r.Home+"/releases/") &&
-		strings.HasSuffix(binary, "/bin/lens") &&
-		strings.Count(strings.TrimPrefix(binary, r.Home+"/releases/"), "/") == 2
-	staged := filepath.Dir(binary) == StageDir
-	homeBin := binary == r.Home+"/bin/lens"
-	if binary != CLIPath && binary != PodmanPath && !inReleases && !homeBin && !staged {
-		return fmt.Errorf("%s is not a release binary, %s/bin/lens, %s, %s or a binary staged in %s",
-			binary, r.Home, CLIPath, PodmanPath, StageDir)
 	}
 	check := trust.Check
 	if r.trusted != nil {
 		check = r.trusted
 	}
+	staged := filepath.Dir(binary) == StageDir
+	ok := binary == CLIPath || binary == PodmanPath || staged || inHome(binary, r.Home)
+	if !ok && check(r.Home) == nil {
+		if home, err := filepath.EvalSymlinks(r.Home); err == nil && home != r.Home {
+			ok = inHome(binary, home)
+		}
+	}
+	if !ok {
+		return fmt.Errorf("%s is not a release binary, %s/bin/lens, %s, %s or a binary staged in %s",
+			binary, r.Home, CLIPath, PodmanPath, StageDir)
+	}
 	return check(binary)
+}
+
+// inHome reports whether binary is home's bin/lens or a release's
+// (home/releases/<id>/bin/lens).
+func inHome(binary, home string) bool {
+	if binary == home+"/bin/lens" {
+		return true
+	}
+	rel, found := strings.CutPrefix(binary, home+"/releases/")
+	return found && strings.HasSuffix(rel, "/bin/lens") && strings.Count(rel, "/") == 2
 }
 
 // runtime returns /run/user/<uid>, and whether it exists as the service's

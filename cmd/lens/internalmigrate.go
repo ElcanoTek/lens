@@ -133,9 +133,12 @@ func (d migrateDeps) migrate(args []string) int {
 // mkdirat in its root-trusted parent, then fchown of the new directory
 // through a descriptor opened without following links, and nothing more (the
 // service sets its mode). One that exists must be a real directory the
-// service account owns; root never goes below it (R2).
+// service account owns; root never goes below it (R2). The parent has passed
+// the root-trusted check, which follows only symlinks root owns, so its path
+// is opened following links (/var/lib may be root's link to other storage):
+// nobody but root can change where it leads.
 func makeStateDir(path string, acct runner.Account) error {
-	parent, err := unix.Open(filepath.Dir(path), unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	parent, err := unix.Open(filepath.Dir(path), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}

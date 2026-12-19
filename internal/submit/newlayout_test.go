@@ -296,6 +296,16 @@ func TestOpenerRefusesPathsIntoTheServicesDirectories(t *testing.T) {
 	o.service = serviceDirs(app)
 	wantRefused(t, o, file, "which the service account controls")
 	wantRefused(t, o, link, "which the service account controls")
+
+	// A home reached through a symlink (/opt/lens to /srv/lens): the walk
+	// resolves the path, so S is recognised by the resolved spelling too.
+	home := filepath.Join(t.TempDir(), "lens")
+	if err := os.Symlink(app, home); err != nil {
+		t.Fatal(err)
+	}
+	o.service = serviceDirs(home)
+	wantRefused(t, o, filepath.Join(home, "managed-files", "outputs", "x.csv"), "which the service account controls")
+	wantRefused(t, o, file, "which the service account controls")
 }
 
 // The stream carries both files; one that stops early queues nothing.
