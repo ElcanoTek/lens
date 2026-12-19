@@ -208,7 +208,13 @@ fi
 # verified binary confirms this first answer in step 3. Every other box keeps
 # the old path.
 NEW_LAYOUT=0
-if lens_layout2_home "$APP_DIR"; then NEW_LAYOUT=1; fi
+layout_rc=0
+lens_layout2_home "$APP_DIR" || layout_rc=$?
+case "$layout_rc" in
+  0) NEW_LAYOUT=1 ;;
+  1) ;;
+  *) die "stopping before $APP_DIR changes" ;;
+esac
 mkdir -p "$APP_DIR"
 if [[ "$NEW_LAYOUT" != 1 ]]; then chown -R "$APP_USER:$APP_USER" "$APP_DIR"; fi
 
@@ -313,6 +319,10 @@ rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \
   "$INSTALL_SRC_DIR/" "$APP_DIR/"
 if [[ "$NEW_LAYOUT" != 1 ]]; then
   chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+else
+  # rsync -a gives $APP_DIR the clone's own mode (root-only 0700 when the
+  # clone is), and the service must still enter its working directory.
+  chmod 0755 "$APP_DIR"
 fi
 # bin/ is root:root (the service only executes it). It is assembled in the
 # root-only directory and renamed into place: a rename onto anything the

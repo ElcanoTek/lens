@@ -507,6 +507,12 @@ a timeout):
   `StateDirectory=` (systemd would re-own `/var/lib/lens` recursively as root
   on every start).
 
+A `/opt/lens` that is root's and has a release installed but fails the
+root-trusted check (a directory on the way was opened to its group, say) is
+neither: `lens update` and bootstrap stop before changing anything in it, since
+the old path would hand the tree to the service. Fix the path's permissions,
+or `chown -R lens:lens /opt/lens` to keep the old layout.
+
 Every other box keeps the behaviour described above.
 
 | Command | What it does |

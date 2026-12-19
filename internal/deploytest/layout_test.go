@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/ElcanoTek/lens/internal/runner/runnertest"
+	"github.com/ElcanoTek/lens/internal/trust"
 )
 
 // The new layout's unit is lens.service without the *Directory= directives:
@@ -56,7 +57,7 @@ func TestLayout2UnitIsLensServiceWithoutStateDirectory(t *testing.T) {
 func TestRootScriptsGateTheNewLayout(t *testing.T) {
 	for script, wants := range map[string][]string{
 		"scripts/update.sh": {
-			`if lens_layout2_home "$APP_DIR"; then NEW_LAYOUT=1; fi`,
+			`lens_layout2_home "$APP_DIR" || layout_rc=$?`,
 			`if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then staged_new=1; fi`,
 			`if [[ "$NEW_LAYOUT" != 1 ]]; then ensure_auth_pubkey; fi`,
 			`AUTH_SIGNING_PUBKEY="$pubkey_in" LENS_APP_USER="$APP_USER" "$PRIV_DIR/lens" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY`,
@@ -64,7 +65,7 @@ func TestRootScriptsGateTheNewLayout(t *testing.T) {
 			`install -m 0644 "$STAGING/deploy/lens-layout2.service" "$PRIV_DIR/deploy/"`,
 		},
 		"scripts/bootstrap.sh": {
-			`if lens_layout2_home "$APP_DIR"; then NEW_LAYOUT=1; fi`,
+			`lens_layout2_home "$APP_DIR" || layout_rc=$?`,
 			`if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then built_new=1; fi`,
 			`if [[ "$NEW_LAYOUT" != 1 ]]; then chown -R "$APP_USER:$APP_USER" "$APP_DIR"; fi`,
 			`"$LENS_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir /var/lib/lens --user "$APP_USER"`,
@@ -115,7 +116,7 @@ func TestLensLockLivesInTheDeployDirectory(t *testing.T) {
 	write(t, script, `. "$LIB"; lens_lock "$@"; echo "locked $LENS_DEPLOY_LOCKED"`+"\n", 0o755)
 	deploy := filepath.Join(dir, "deploy")
 	r := runCmd(t, []string{bashPath(t), script}, extend("LIB="+lib(t), "LENS_DEPLOY_TMP="+deploy, "LENS_DEPLOY_LOCKED="))
-	if r.code != 0 || strings.TrimSpace(r.stdout) != "locked 1" {
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "locked "+filepath.Join(deploy, "deploy.lock") {
 		t.Fatalf("exit %d: %s %s", r.code, r.stdout, r.stderr)
 	}
 	if fi, err := os.Stat(filepath.Join(deploy, "deploy.lock")); err != nil || !fi.Mode().IsRegular() {
@@ -242,34 +243,172 @@ const installedLens = "#!/bin/sh\nexit 0\n"
 // the service could not start. Each script's own decision line is run.
 func TestAnEmptyRootOwnedHomeTakesTheOldPath(t *testing.T) {
 	runnertest.RequireRoot(t)
-	decision := regexp.MustCompile(`(?m)^if .*; then NEW_LAYOUT=1; fi$`)
 	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
-		line := decision.FindString(read(t, script))
-		if line == "" {
-			t.Fatalf("%s has no NEW_LAYOUT decision line", script)
-		}
-		layout := func(app string) string {
-			r := bash(t, `. "$1"; APP_DIR="$2"; NEW_LAYOUT=0; `+line+`; printf %s "$NEW_LAYOUT"`,
-				[]string{lib(t), app})
-			if r.code != 0 {
-				t.Fatalf("%s: exit %d: %s", script, r.code, r.stderr)
-			}
-			return r.stdout
-		}
 		app := trustedScratch(t)
-		if got := layout(app); got != "0" {
-			t.Errorf("%s: an empty root-owned home is NEW_LAYOUT=%s", script, got)
+		if got, r := layoutDecision(t, script, app); got != "0" {
+			t.Errorf("%s: an empty root-owned home is NEW_LAYOUT=%s (%s)", script, got, r.stderr)
 		}
 		if err := os.Mkdir(filepath.Join(app, "lost+found"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if got := layout(app); got != "0" {
-			t.Errorf("%s: a root-owned volume with only lost+found is NEW_LAYOUT=%s", script, got)
+		if got, r := layoutDecision(t, script, app); got != "0" {
+			t.Errorf("%s: a root-owned volume with only lost+found is NEW_LAYOUT=%s (%s)", script, got, r.stderr)
 		}
 		installedRelease(t, app)
-		if got := layout(app); got != "1" {
-			t.Errorf("%s: an installed root-owned home is NEW_LAYOUT=%s", script, got)
+		if got, r := layoutDecision(t, script, app); got != "1" {
+			t.Errorf("%s: an installed root-owned home is NEW_LAYOUT=%s (%s)", script, got, r.stderr)
 		}
+	}
+}
+
+// layoutDecision runs script's own NEW_LAYOUT decision for APP_DIR=app and
+// returns the answer ("" when the script stopped).
+func layoutDecision(t *testing.T, script, app string) (string, result) {
+	t.Helper()
+	block := regexp.MustCompile(`(?ms)^NEW_LAYOUT=0\nlayout_rc=0\n.*?^esac\n`).FindString(read(t, script))
+	if block == "" {
+		t.Fatalf("%s has no NEW_LAYOUT decision block", script)
+	}
+	r := bash(t, `. "$1"; die() { echo "DIE $*" >&2; exit 3; }; APP_DIR="$2"; `+block+`printf %s "$NEW_LAYOUT"`,
+		[]string{lib(t), app})
+	if r.code != 0 {
+		return "", r
+	}
+	return r.stdout, r
+}
+
+// An installed home reached through a symlink root owns is the new layout to
+// bash, as it is to the Go check, so bootstrap never hands it to the service
+// before the verified binary is asked.
+func TestAHomeBehindARootSymlinkIsTheNewLayout(t *testing.T) {
+	runnertest.RequireRoot(t)
+	base := trustedScratch(t)
+	home := filepath.Join(base, "data", "lens")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installedRelease(t, home)
+	if err := os.Mkdir(filepath.Join(base, "opt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"abs": home, "rel": "../data/lens"} {
+		app := filepath.Join(base, "opt", name)
+		if err := os.Symlink(target, app); err != nil {
+			t.Fatal(err)
+		}
+		if err := trust.Check(app); err != nil {
+			t.Fatalf("the Go check refuses %s: %v", app, err)
+		}
+		for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+			if got, r := layoutDecision(t, script, app); got != "1" {
+				t.Errorf("%s: a home behind a root symlink (%s) is NEW_LAYOUT=%q (%s)", script, target, got, r.stderr)
+			}
+		}
+	}
+	// A symlink another account owns is followed by neither check.
+	theirs := filepath.Join(base, "opt", "theirs")
+	if err := os.Symlink(home, theirs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(theirs, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if trust.Check(theirs) == nil {
+		t.Fatal("the Go check follows a symlink another account owns")
+	}
+	if r := bash(t, `. "$1"; lens_prebinary_trusted "$2"`, []string{lib(t), theirs}); r.code == 0 {
+		t.Error("lens_prebinary_trusted follows a symlink another account owns")
+	}
+}
+
+// A root-owned home with a release installed whose path is not root-trusted
+// (here a directory on the way that its group can write) is neither layout:
+// the old path would chown it to the service, so both scripts stop first.
+func TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy(t *testing.T) {
+	runnertest.RequireRoot(t)
+	base := trustedScratch(t)
+	loose := filepath.Join(base, "loose")
+	if err := os.Mkdir(loose, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(loose, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(loose, "lens")
+	if err := os.Mkdir(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installedRelease(t, app)
+	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+		got, r := layoutDecision(t, script, app)
+		if r.code != 3 || got != "" || !strings.Contains(r.stderr, "is root's and has a release installed") {
+			t.Errorf("%s: exit %d, NEW_LAYOUT=%q, stderr %s", script, r.code, got, r.stderr)
+		}
+	}
+	// The same home handed to the service is the old layout, as on every
+	// existing box.
+	if err := os.Chown(app, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+		if got, r := layoutDecision(t, script, app); got != "0" {
+			t.Errorf("%s: a service-owned home is NEW_LAYOUT=%q (%s)", script, got, r.stderr)
+		}
+	}
+}
+
+// Bootstrap's sync gives $APP_DIR the clone's own mode; on the new layout the
+// home is root's, so it must be put back to 0755 or the service cannot enter
+// its working directory (a root-only 0700 clone made it 0700).
+func TestBootstrapKeepsANewLayoutHomeEnterable(t *testing.T) {
+	requireTools(t, "rsync")
+	src, app := t.TempDir(), filepath.Join(t.TempDir(), "lens")
+	write(t, filepath.Join(src, "Makefile"), "all:\n", 0o644)
+	if err := os.Chmod(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sync := between(t, read(t, "scripts/bootstrap.sh"), `rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \`, "# bin/ is root:root")
+	r := runCmd(t, []string{bashPath(t), "-euc", `source "$1"; INSTALL_SRC_DIR="$2" APP_DIR="$3" NEW_LAYOUT=1
+` + sync, "test", lib(t), src, app})
+	if r.code != 0 {
+		t.Fatalf("sync: %+v", r)
+	}
+	if !exists(filepath.Join(app, "Makefile")) {
+		t.Fatal("the sync did not copy the clone")
+	}
+	if fi, err := os.Stat(app); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("home mode after the sync: %v %v", fi.Mode().Perm(), err)
+	}
+}
+
+// An update begun by an older update.sh holds the old lock
+// (/run/lock/lens-deploy.lock) and re-execs this one with
+// LENS_DEPLOY_LOCKED=1. That flag is not this lock: the script still takes
+// its own, so it cannot run alongside an update this script started.
+func TestLensLockIgnoresAnOlderUpdatersFlag(t *testing.T) {
+	requireTools(t, "flock")
+	dir := t.TempDir()
+	script := filepath.Join(dir, "locked.sh")
+	write(t, script, `. "$LIB"; lens_lock "$@"; echo "ran"`+"\n", 0o755)
+	deploy := filepath.Join(dir, "deploy")
+	if err := os.Mkdir(deploy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(deploy, "deploy.lock")
+	// Another update holds this script's lock.
+	r := runCmd(t, []string{bashPath(t), "-c", `exec 9>"$1"; flock -n 9 || exit 9; LENS_DEPLOY_LOCKED=1 bash "$2"`, "hold", lock, script},
+		extend("LIB="+lib(t), "LENS_DEPLOY_TMP="+deploy))
+	if r.code != 75 || strings.Contains(r.stdout, "ran") {
+		t.Fatalf("ran under an older updater's flag while the lock was held: exit %d: %s %s", r.code, r.stdout, r.stderr)
+	}
+	// The flag this script's own re-exec sets is the lock it holds.
+	r = runCmd(t, []string{bashPath(t), "-c", `exec 9>"$1"; flock -n 9 || exit 9; LENS_DEPLOY_LOCKED="$1" bash "$2"`, "hold", lock, script},
+		extend("LIB="+lib(t), "LENS_DEPLOY_TMP="+deploy))
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "ran" {
+		t.Fatalf("the re-exec'd script did not run: exit %d: %s %s", r.code, r.stdout, r.stderr)
 	}
 }
 

@@ -90,7 +90,13 @@ lens_lock "$@"
 # First answer from bash (no verified binary yet); the staged binary confirms
 # it below. Every other box keeps the old path.
 NEW_LAYOUT=0
-if lens_layout2_home "$APP_DIR"; then NEW_LAYOUT=1; fi
+layout_rc=0
+lens_layout2_home "$APP_DIR" || layout_rc=$?
+case "$layout_rc" in
+  0) NEW_LAYOUT=1 ;;
+  1) ;;
+  *) die "stopping before anything changes" ;;
+esac
 
 step "1/4  Fetching latest"
 cd "$SRC_DIR"

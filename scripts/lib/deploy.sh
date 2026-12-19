@@ -132,29 +132,52 @@ lens_mktemp() {
 
 # lens_prebinary_trusted PATH: the root-trusted check (internal/trust) in
 # bash, for the moment before a verified binary exists to ask: every
-# directory from / to PATH is a real directory (no symlink), owned by uid 0,
-# not writable by group or others, without an ACL (the "+" ls -ld prints).
-# Stricter than the Go check (a root symlink fails here), and only ever a
-# first answer: the scripts confirm it with `lens internal check-trusted`
-# once they have a binary, and stop when the two disagree.
+# directory from / to PATH is a directory owned by uid 0, not writable by
+# group or others, without an ACL (the "+" ls -ld prints). A symlink on the
+# way is followed, as the Go check follows it, only when root owns it, and
+# its target is checked the same way. Only ever a first answer: the scripts
+# confirm it with `lens internal check-trusted` once they have a binary, and
+# stop when the two disagree.
 lens_prebinary_trusted() {
-  local path dir owner perm cur="" part
+  local path cur="" part next target links=0
+  local -a parts tparts
   path="$(lens_clean_dir "$1")"
   [[ "$path" == /* ]] || return 1
-  local -a parts dirs=(/)
+  lens_trusted_dir / || return 1
   IFS=/ read -r -a parts <<<"${path#/}"
-  for part in "${parts[@]}"; do
-    [[ -n "$part" ]] || continue
-    cur+="/$part"
-    dirs+=("$cur")
+  while ((${#parts[@]})); do
+    part="${parts[0]}"
+    parts=("${parts[@]:1}")
+    case "$part" in
+      "" | .) continue ;;
+      # cur is a resolved directory, so its parent is a lexical step.
+      ..) cur="${cur%/*}"; continue ;;
+    esac
+    next="$cur/$part"
+    if [[ -L "$next" ]]; then
+      ((++links <= 40)) || return 1
+      [[ "$(stat -c %u -- "$next")" == 0 ]] || return 1
+      target="$(readlink -- "$next")" || return 1
+      [[ -n "$target" && "$target" != *$'\n'* ]] || return 1
+      [[ "$target" == /* ]] && cur=""
+      IFS=/ read -r -a tparts <<<"${target#/}"
+      parts=("${tparts[@]}" "${parts[@]}")
+      continue
+    fi
+    lens_trusted_dir "$next" || return 1
+    cur="$next"
   done
-  for dir in "${dirs[@]}"; do
-    [[ -d "$dir" && ! -L "$dir" ]] || return 1
-    read -r owner perm < <(stat -c '%u %a' -- "$dir") || return 1
-    [[ "$owner" == 0 ]] || return 1
-    (( (8#$perm & 8#022) == 0 )) || return 1
-    [[ "$(ls -ld -- "$dir" | cut -c11)" != "+" ]] || return 1
-  done
+}
+
+# lens_trusted_dir DIR: DIR itself (not a symlink) is a directory owned by
+# uid 0, not writable by group or others, without an ACL.
+lens_trusted_dir() {
+  local owner perm
+  [[ -d "$1" && ! -L "$1" ]] || return 1
+  read -r owner perm < <(stat -c '%u %a' -- "$1") || return 1
+  [[ "$owner" == 0 ]] || return 1
+  (( (8#$perm & 8#022) == 0 )) || return 1
+  [[ "$(ls -ld -- "$1" | cut -c11)" != "+" ]]
 }
 
 # lens_home_installed APP_DIR: whether a Lens release is installed in
@@ -168,9 +191,21 @@ lens_home_installed() {
 
 # lens_layout2_home APP_DIR: bash's answer, before a verified binary exists,
 # to whether APP_DIR is on the new layout (F-127 redesign: root's home,
-# root-trusted, with a release installed).
+# root-trusted, with a release installed). Exit 0 for the new layout, 1 for
+# the old, and 2, with the reason on stderr, for a home that is neither:
+# root's, with a release installed, on a path that is not root-trusted (a
+# new-layout home whose path was loosened, or reached through a link root
+# does not own). The old path would hand that tree to the service (chown -R
+# before any binary is asked), so the scripts stop there.
 lens_layout2_home() {
-  lens_prebinary_trusted "$1" && lens_home_installed "$1"
+  lens_home_installed "$1" || return 1
+  lens_prebinary_trusted "$1" && return 0
+  [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] || return 1
+  echo "$1 is root's and has a release installed, but its path is not root-trusted" \
+    "(every directory on the way must be root's, without group or other write" \
+    "or an ACL, and every symlink on the way root's); fix the path, or give the" \
+    "home to the service account (chown -R) to keep the old layout" >&2
+  return 2
 }
 
 # lens_new_layout BIN APP_DIR: the same question asked of the verified binary
@@ -217,11 +252,16 @@ lens_lock() {
   # descriptor leaks into systemd or long-lived child processes. The lock
   # lives in root's own 0700 deploy directory: in /run/lock (world-writable
   # on some distributions) another account could create the lock file first,
-  # or hold it, and so block every update.
-  if [[ "${LENS_DEPLOY_LOCKED:-0}" != 1 ]]; then
+  # or hold it, and so block every update. LENS_DEPLOY_LOCKED names the lock
+  # file held, and only this one counts: an update started by an older
+  # update.sh holds its lock in /run/lock and re-execs this script with
+  # LENS_DEPLOY_LOCKED=1, which must still take this lock, or a second update
+  # started meanwhile by this script could take it and run alongside.
+  local lock="$LENS_DEPLOY_TMP/deploy.lock"
+  if [[ "${LENS_DEPLOY_LOCKED:-}" != "$lock" ]]; then
     lens_deploy_dir || exit 1
-    exec flock --nonblock --conflict-exit-code 75 --close "$LENS_DEPLOY_TMP/deploy.lock" \
-      env LENS_DEPLOY_LOCKED=1 bash "$0" "$@"
+    exec flock --nonblock --conflict-exit-code 75 --close "$lock" \
+      env LENS_DEPLOY_LOCKED="$lock" bash "$0" "$@"
   fi
 }
 
