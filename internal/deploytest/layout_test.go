@@ -370,9 +370,8 @@ func TestBootstrapKeepsANewLayoutHomeEnterable(t *testing.T) {
 	if err := os.Mkdir(app, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	sync := between(t, read(t, "scripts/bootstrap.sh"), `rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \`, "# bin/ is root:root")
 	r := runCmd(t, []string{bashPath(t), "-euc", `source "$1"; INSTALL_SRC_DIR="$2" APP_DIR="$3" NEW_LAYOUT=1
-` + sync, "test", lib(t), src, app})
+` + bootstrapSync(t), "test", lib(t), src, app})
 	if r.code != 0 {
 		t.Fatalf("sync: %+v", r)
 	}
@@ -381,6 +380,56 @@ func TestBootstrapKeepsANewLayoutHomeEnterable(t *testing.T) {
 	}
 	if fi, err := os.Stat(app); err != nil || fi.Mode().Perm() != 0o755 {
 		t.Fatalf("home mode after the sync: %v %v", fi.Mode().Perm(), err)
+	}
+}
+
+// bootstrapSync is bootstrap's sync of the clone into $APP_DIR and the
+// ownership and mode steps after it.
+func bootstrapSync(t *testing.T) string {
+	t.Helper()
+	return between(t, read(t, "scripts/bootstrap.sh"), "SYNC_OWNERSHIP=()", "# bin/ is root:root")
+}
+
+// A bootstrap re-run with --from-source from an operator's own checkout
+// copies that checkout's owner, and its group-write bits (umask 0002), into
+// the clone. On the new layout the sync must still leave the home root's and
+// closed, or the next root step refuses it as untrusted after the service
+// has been stopped.
+func TestBootstrapKeepsANewLayoutHomeRoots(t *testing.T) {
+	runnertest.RequireRoot(t)
+	requireTools(t, "rsync")
+	src := t.TempDir()
+	write(t, filepath.Join(src, "Makefile"), "all:\n", 0o664)
+	write(t, filepath.Join(src, "scripts", "update.sh"), "#!/bin/sh\n", 0o775)
+	for _, p := range []string{src, filepath.Join(src, "Makefile"), filepath.Join(src, "scripts"), filepath.Join(src, "scripts", "update.sh")} {
+		if err := os.Chown(p, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(src, "scripts"), 0o775); err != nil {
+		t.Fatal(err)
+	}
+	app := trustedScratch(t)
+	if err := os.Chmod(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installedRelease(t, app)
+	r := runCmd(t, []string{bashPath(t), "-euc", `source "$1"; INSTALL_SRC_DIR="$2" APP_DIR="$3" NEW_LAYOUT=1
+` + bootstrapSync(t), "test", lib(t), src, app})
+	if r.code != 0 {
+		t.Fatalf("sync: %+v", r)
+	}
+	for _, rel := range []string{".", "Makefile", "scripts", "scripts/update.sh"} {
+		var st syscall.Stat_t
+		if err := syscall.Lstat(filepath.Join(app, rel), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Uid != 0 || st.Gid != 0 || st.Mode&0o022 != 0 {
+			t.Errorf("%s: uid %d gid %d mode %o after the sync", rel, st.Uid, st.Gid, st.Mode&0o7777)
+		}
+	}
+	if err := trust.Check(app); err != nil {
+		t.Errorf("the home is not root-trusted after the sync: %v", err)
 	}
 }
 

@@ -184,9 +184,10 @@ func (r *Runner) operator(args []string) int {
 		return 2
 	}
 	file := args[0]
-	if r.NewLayout != nil && r.NewLayout() {
+	if r.NewLayout != nil && r.NewLayout() && !r.callerIsService() {
 		// Root never looks at FILE on the new layout: the opener reads it
-		// as the caller (R11).
+		// as the caller (R11). The service account itself needs no root:
+		// it reads FILE and writes its own spool entry below, as before.
 		opts, rest, err := parseFlags(args[1:], r.Stderr, false)
 		if err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -282,6 +283,17 @@ func (r *Runner) operator(args []string) int {
 		_ = os.RemoveAll(entry)
 	}
 	return code
+}
+
+// callerIsService reports whether lens submit runs as the service account
+// itself (not root), which writes its own spool entry on either layout.
+func (r *Runner) callerIsService() bool {
+	euid := r.Geteuid()
+	if euid == 0 {
+		return false
+	}
+	uid, _, err := r.LookupUser(r.ServiceUser)
+	return err == nil && euid == uid
 }
 
 // sudo re-runs the whole command as root, as the bash CLI ran its spool

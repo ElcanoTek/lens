@@ -252,6 +252,47 @@ func TestRunnerAllowsAHomeBehindASymlinkByItsResolvedPath(t *testing.T) {
 	}
 }
 
+// The installed CLI reached through a symlink root owns (/usr/local to
+// /srv/local) runs by its resolved path, which is what os.Executable reports;
+// but only while the CLI's own path is root-trusted.
+func TestRunnerAllowsTheCLIBehindASymlinkByItsResolvedPath(t *testing.T) {
+	r, _ := testRunner(t)
+	storage := t.TempDir()
+	cli := filepath.Join(storage, "bin", "lens")
+	if err := os.MkdirAll(filepath.Dir(cli), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cli, []byte(childScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(t.TempDir(), "local")
+	if err := os.Symlink(storage, local); err != nil {
+		t.Fatal(err)
+	}
+	r.cliPath = filepath.Join(local, "bin", "lens")
+	if _, _, _, err := run(t, r, Spec{Binary: cli}); err != nil {
+		t.Fatalf("%s: %v", cli, err)
+	}
+	// Another binary beside it is not the CLI.
+	other := filepath.Join(storage, "bin", "other")
+	if err := os.WriteFile(other, []byte(childScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := run(t, r, Spec{Binary: other}); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Errorf("err = %v, want refused", err)
+	}
+	// A CLI path root does not trust is never resolved.
+	r.trusted = func(path string) error {
+		if path == r.cliPath {
+			return errors.New("is a symlink owned by uid 1000, not root")
+		}
+		return nil
+	}
+	if _, _, _, err := run(t, r, Spec{Binary: cli}); err == nil || !strings.Contains(err.Error(), "is not a release binary") {
+		t.Errorf("untrusted CLI path: err = %v, want refused", err)
+	}
+}
+
 func TestRunnerNeedsRoot(t *testing.T) {
 	r, bin := testRunner(t)
 	r.asSelf = false

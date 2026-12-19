@@ -415,3 +415,54 @@ func TestMigrationCommandKeepEnvLeavesTheEnvFileAlone(t *testing.T) {
 		t.Fatalf("output %q", out.String())
 	}
 }
+
+// A legacy database that may exist but cannot be checked is an error, never
+// "no database": the command would otherwise point LENS_ACCESS_DB at a new,
+// empty database and every user and session would be lost. Here data/ is a
+// symlink loop (ELOOP, for any caller) and, for a non-root caller, a
+// directory it cannot enter (EACCES, the service on a box whose data/ it
+// cannot traverse).
+func TestMigrationFailsWhenTheLegacyDatabaseCannotBeChecked(t *testing.T) {
+	check := func(name, legacy, target string) {
+		t.Helper()
+		envFile := filepath.Join(t.TempDir(), ".env")
+		body := `LENS_ACCESS_DB="` + legacy + "\"\n"
+		if err := os.WriteFile(envFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if migrated, err := MigrateAccessDatabase(context.Background(), legacy, target, os.Getuid(), os.Getgid()); err == nil || migrated {
+			t.Errorf("%s: migrated %v, err %v; want an error", name, migrated, err)
+		}
+		var out, errOut bytes.Buffer
+		code := migrateMain(context.Background(), []string{"--legacy", legacy, "--target", target, "--env-file", envFile, "--owner", currentUserName(t)}, &out, &errOut)
+		if code == 0 {
+			t.Errorf("%s: command exit 0: %s", name, out.String())
+		}
+		if data, _ := os.ReadFile(envFile); string(data) != body {
+			t.Errorf("%s: .env rewritten: %q", name, data)
+		}
+		if _, err := os.Lstat(target); err == nil {
+			t.Errorf("%s: a target database was created", name)
+		}
+	}
+
+	legacy, target := migratePaths(t)
+	data := filepath.Dir(legacy)
+	if err := os.MkdirAll(filepath.Dir(data), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("data", data); err != nil {
+		t.Fatal(err)
+	}
+	check("looping data/", legacy, target)
+
+	if os.Geteuid() != 0 {
+		legacy, target := migratePaths(t)
+		createMarkerDB(t, legacy, "unreachable")
+		if err := os.Chmod(filepath.Dir(legacy), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Dir(legacy), 0o755) })
+		check("data/ the caller cannot enter", legacy, target)
+	}
+}

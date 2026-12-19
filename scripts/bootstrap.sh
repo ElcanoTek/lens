@@ -315,7 +315,13 @@ if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then built_new=1; fi
 UNIT_SRC=lens.service
 if [[ "$NEW_LAYOUT" == 1 ]]; then UNIT_SRC=lens-layout2.service; fi
 [[ -f "$PRIV_DIR/tree/deploy/$UNIT_SRC" ]] || die "this release has no deploy/$UNIT_SRC for this layout"
-rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \
+# On the new layout the home stays root's and closed (root-trusted): rsync -a
+# would carry the clone's owner (an operator's, after a --from-source run from
+# their own checkout) and group-write bits into it, so the sync makes every
+# file it writes or keeps root's and drops group and other write.
+SYNC_OWNERSHIP=()
+if [[ "$NEW_LAYOUT" == 1 ]]; then SYNC_OWNERSHIP=(--chown=root:root --chmod=go-w); fi
+rsync -a --delete "${SYNC_OWNERSHIP[@]}" "${LENS_STATE_EXCLUDES[@]}" \
   "$INSTALL_SRC_DIR/" "$APP_DIR/"
 if [[ "$NEW_LAYOUT" != 1 ]]; then
   chown -R "$APP_USER:$APP_USER" "$APP_DIR"

@@ -202,10 +202,18 @@ func MigrateAccessDatabase(ctx context.Context, legacy, target string, uid, gid 
 		return false, os.Chmod(target, 0o600)
 	}
 	info, err := os.Lstat(legacy)
-	if err == nil && info.Mode()&fs.ModeSymlink != 0 {
+	switch {
+	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+		// No legacy database: nothing to carry over.
+		return false, nil
+	case err != nil:
+		// One that may exist but cannot be checked (the service cannot
+		// enter data/, say) is an error, never "none": the caller would
+		// point LENS_ACCESS_DB at an empty new database.
+		return false, fmt.Errorf("cannot check the legacy access database %s: %w", legacy, err)
+	case info.Mode()&fs.ModeSymlink != 0:
 		return false, fmt.Errorf("refusing symlink at legacy access database path: %s", legacy)
-	}
-	if err != nil || !info.Mode().IsRegular() {
+	case !info.Mode().IsRegular():
 		return false, nil
 	}
 

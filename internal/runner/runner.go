@@ -105,6 +105,8 @@ type Runner struct {
 	trusted    func(path string) error
 	geteuid    func() int
 	runtimeDir func(uid uint32) string
+	// cliPath stands in for CLIPath.
+	cliPath string
 	// asSelf runs the child without switching credentials (tests run as
 	// an unprivileged user, who cannot call setgroups).
 	asSelf bool
@@ -268,10 +270,10 @@ func LookupAccount(name string) (Account, error) {
 // allowed checks that binary is one of the places the runner executes from
 // and that root trusts it (nobody but root can change it): the trust check
 // covers every component, so <home>/bin/lens passes only while the home and
-// its bin are root's. A home reached through a symlink root owns (/opt/lens
-// to /srv/lens) also matches by its resolved path, which is what
-// os.Executable reports for /opt/lens/bin/lens; the home must pass the trust
-// check before its resolution is used.
+// its bin are root's. os.Executable reports a binary by its resolved path,
+// so a place reached through symlinks root owns (/opt/lens to /srv/lens,
+// /usr/local to /srv/local) also matches by its resolved spelling; a place
+// must pass the trust check before its resolution is used.
 func (r *Runner) allowed(binary string) error {
 	if !filepath.IsAbs(binary) || filepath.Clean(binary) != binary {
 		return fmt.Errorf("%q is not a clean absolute path", binary)
@@ -280,10 +282,26 @@ func (r *Runner) allowed(binary string) error {
 	if r.trusted != nil {
 		check = r.trusted
 	}
+	cliPath := CLIPath
+	if r.cliPath != "" {
+		cliPath = r.cliPath
+	}
 	staged := filepath.Dir(binary) == StageDir
-	ok := binary == CLIPath || binary == PodmanPath || staged || inHome(binary, r.Home)
-	if !ok && check(r.Home) == nil {
-		if home, err := filepath.EvalSymlinks(r.Home); err == nil && home != r.Home {
+	ok := binary == cliPath || binary == PodmanPath || staged || inHome(binary, r.Home)
+	resolved := func(path string) (string, bool) {
+		if check(path) != nil {
+			return "", false
+		}
+		target, err := filepath.EvalSymlinks(path)
+		return target, err == nil && target != path
+	}
+	if !ok {
+		if cli, found := resolved(cliPath); found {
+			ok = binary == cli
+		}
+	}
+	if !ok {
+		if home, found := resolved(r.Home); found {
 			ok = inHome(binary, home)
 		}
 	}

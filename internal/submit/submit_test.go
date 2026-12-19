@@ -271,20 +271,29 @@ func TestOperatorReRunsUnderSudo(t *testing.T) {
 	}
 }
 
+// The service account submits in process on either layout: it writes its own
+// spool entry, so it needs neither root nor sudo (it has no sudo rights).
 func TestOperatorAsTheServiceUserRunsInProcess(t *testing.T) {
-	r, out, _ := testRunner(t)
-	spool := filepath.Join(r.AppDir, "managed-files", "spool")
-	_ = os.MkdirAll(spool, 0o700)
-	r.Geteuid = func() int { return 990 }
-	t.Setenv("LENS_PUBLIC_URL", "")
-	r.Sleep = func(time.Duration) {
-		entries, _ := os.ReadDir(spool)
-		_ = os.WriteFile(filepath.Join(spool, entries[0].Name(), "result.json"), []byte(`{"job_id": "J2", "input_file": "sites.csv"}`), 0o600)
-	}
-	file := filepath.Join(t.TempDir(), "sites.csv")
-	_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
-	if code := r.Main([]string{file}); code != 0 || out.String() != "Queued sites.csv as job J2\n" {
-		t.Fatalf("code %d %q", code, out)
+	for _, newLayout := range []bool{false, true} {
+		r, out, _ := testRunner(t)
+		spool := filepath.Join(r.AppDir, "managed-files", "spool")
+		_ = os.MkdirAll(spool, 0o700)
+		r.Geteuid = func() int { return 990 }
+		r.NewLayout = func() bool { return newLayout }
+		r.Exec = func(argv, _ []string) error {
+			t.Fatalf("new layout %v: re-ran %v", newLayout, argv)
+			return nil
+		}
+		t.Setenv("LENS_PUBLIC_URL", "")
+		r.Sleep = func(time.Duration) {
+			entries, _ := os.ReadDir(spool)
+			_ = os.WriteFile(filepath.Join(spool, entries[0].Name(), "result.json"), []byte(`{"job_id": "J2", "input_file": "sites.csv"}`), 0o600)
+		}
+		file := filepath.Join(t.TempDir(), "sites.csv")
+		_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
+		if code := r.Main([]string{file}); code != 0 || out.String() != "Queued sites.csv as job J2\n" {
+			t.Fatalf("new layout %v: code %d %q", newLayout, code, out)
+		}
 	}
 }
 
