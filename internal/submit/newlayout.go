@@ -42,36 +42,80 @@ type Caller struct {
 	Groups   []uint32
 }
 
+// sudoContext is what callerOf reads about how this process was started:
+// the environment sudo set, the directory it runs in, the root-trusted path
+// check (trust.Check) and the caller's account.
+type sudoContext struct {
+	getenv  func(string) string
+	getwd   func() (string, error)
+	trusted func(path string) error
+	lookup  func(uid string) (runner.Account, error)
+}
+
 // callerOf decides whose files a root `lens submit` reads. It is SUDO_UID's
-// account only when this very command was run through sudo (SUDO_COMMAND
-// names the lens binary): in a root shell opened with `sudo -i` or `sudo -s`,
-// SUDO_UID still names the operator, but the command is root's own, so the
-// caller is root, and a root-shell `lens submit /tmp/sites.csv` reads a
-// root-owned file.
-func callerOf(getenv func(string) string, exe string, lookup func(uid string) (runner.Account, error)) (Caller, error) {
-	uid := getenv("SUDO_UID")
-	fields := strings.Fields(getenv("SUDO_COMMAND"))
-	if uid == "" || len(fields) == 0 || !namesBinary(fields[0], exe) {
+// account when this very command was run through sudo (SUDO_COMMAND names
+// the lens binary), and root only when SUDO_COMMAND names some other program
+// that nobody but root can change: in a root shell opened with `sudo -i` or
+// `sudo -s`, SUDO_UID still names the operator, but the command is root's
+// own, so the caller is root, and a root-shell `lens submit /tmp/sites.csv`
+// reads a root-owned file. Anything else is refused: root reading FILE is
+// never the fallback for a command that could not be matched.
+func callerOf(s sudoContext, exe string) (Caller, error) {
+	uid := s.getenv("SUDO_UID")
+	if uid == "" {
 		return Caller{}, nil
 	}
 	if _, err := strconv.ParseUint(uid, 10, 32); err != nil {
 		return Caller{}, fmt.Errorf("SUDO_UID %q is not a uid", uid)
 	}
-	acct, err := lookup(uid)
+	fields := strings.Fields(s.getenv("SUDO_COMMAND"))
+	if len(fields) == 0 {
+		return Caller{}, errors.New("SUDO_UID is set but SUDO_COMMAND is not; cannot tell whose file this is")
+	}
+	cmd := fields[0]
+	if !filepath.IsAbs(cmd) {
+		// sudo keeps a command path with a slash as typed (./bin/lens), and
+		// the command runs in the directory sudo ran in.
+		wd, err := s.getwd()
+		if err != nil {
+			return Caller{}, fmt.Errorf("cannot resolve SUDO_COMMAND %q: %w", cmd, err)
+		}
+		cmd = wd + "/" + cmd
+	}
+	if cmd == exe || cmd == runner.CLIPath {
+		return lookupCaller(s, uid)
+	}
+	ran, err := os.Stat(cmd)
+	if err != nil {
+		return Caller{}, fmt.Errorf("cannot tell whether sudo ran this binary (SUDO_COMMAND %q): %w; run `sudo %s submit ...` or submit from a root shell", fields[0], err, runner.CLIPath)
+	}
+	if !sameFile(ran, exe) {
+		// Another program ran lens (a root shell, su). It counts as root's
+		// own only when nobody but root could have changed what its path
+		// names since sudo started it: a path through a directory the
+		// operator controls could have been swapped from lens to a shell.
+		if err := s.trusted(cmd); err != nil {
+			return Caller{}, fmt.Errorf("cannot tell whether sudo ran this binary (SUDO_COMMAND %q is not it): %w; run `sudo %s submit ...` or submit from a root shell", fields[0], err, runner.CLIPath)
+		}
+		return Caller{}, nil
+	}
+	return lookupCaller(s, uid)
+}
+
+// lookupCaller is SUDO_UID's account.
+func lookupCaller(s sudoContext, uid string) (Caller, error) {
+	acct, err := s.lookup(uid)
 	if err != nil {
 		return Caller{}, fmt.Errorf("sudo caller uid %s: %w", uid, err)
 	}
 	return Caller{UID: acct.UID, GID: acct.GID, Groups: acct.Groups}, nil
 }
 
-// namesBinary reports whether the command sudo ran is exe (sudo records the
-// path it resolved, which may be the CLI's own path or a link to it).
-func namesBinary(cmd, exe string) bool {
-	if cmd == exe || cmd == runner.CLIPath {
-		return true
-	}
-	resolved, err := filepath.EvalSymlinks(cmd)
-	return err == nil && resolved == exe
+// sameFile reports whether the command sudo ran (which stats as ran) is the
+// file exe: a link to it, or a relative path sudo kept as typed.
+func sameFile(ran os.FileInfo, exe string) bool {
+	self, err := os.Stat(exe)
+	return err == nil && os.SameFile(ran, self)
 }
 
 // lookupUID is the production caller lookup.
@@ -107,7 +151,7 @@ func (r *Runner) operatorNewLayout(file string, opts *options) int {
 		fmt.Fprintf(r.Stderr, "lens: cannot locate this binary: %v\n", err)
 		return 1
 	}
-	caller, err := callerOf(r.Getenv, exe, r.LookupUID)
+	caller, err := callerOf(sudoContext{getenv: r.Getenv, getwd: r.Getwd, trusted: r.Trusted, lookup: r.LookupUID}, exe)
 	if err != nil {
 		fmt.Fprintf(r.Stderr, "lens submit: %v\n", err)
 		return 1

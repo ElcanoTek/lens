@@ -189,16 +189,39 @@ lens_home_installed() {
   [[ -f "$1/bin/lens" && -x "$1/bin/lens" ]]
 }
 
+# lens_home_holds_files APP_DIR: whether APP_DIR has anything in it besides
+# the lost+found a fresh filesystem carries. -H follows APP_DIR itself when it
+# is a symlink (/opt/lens -> /srv/lens, which the layout check follows too),
+# so the home's own entries are listed, not the link's.
+lens_home_holds_files() {
+  [[ -n "$(find -H "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit 2>/dev/null)" ]]
+}
+
 # lens_layout2_home APP_DIR: bash's answer, before a verified binary exists,
 # to whether APP_DIR is on the new layout (F-127 redesign: root's home,
 # root-trusted, with a release installed). Exit 0 for the new layout, 1 for
 # the old, and 2, with the reason on stderr, for a home that is neither:
-# root's, with a release installed, on a path that is not root-trusted (a
-# new-layout home whose path was loosened, or reached through a link root
-# does not own). The old path would hand that tree to the service (chown -R
+#   - root's, with a release installed, on a path that is not root-trusted
+#     (a new-layout home whose path was loosened, or reached through a link
+#     root does not own);
+#   - root's, holding files but no bin/lens, on any path: a new-layout home
+#     whose release went missing (an install stopped part way, or bin/lens
+#     was deleted), not an empty directory made by hand. An old-layout home
+#     is the service's from bootstrap's first step on, so it never looks
+#     like this.
+# The old path would hand that tree, .env included, to the service (chown -R
 # before any binary is asked), so the scripts stop there.
 lens_layout2_home() {
-  lens_home_installed "$1" || return 1
+  if ! lens_home_installed "$1"; then
+    [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] && lens_home_holds_files "$1" || return 1
+    echo "$1 is root's and holds files but no bin/lens: a new-layout home whose" \
+      "release is missing (an install that stopped part way). Put the release" \
+      "back (install -D -o root -g root -m 0755 /usr/local/bin/lens $1/bin/lens)," \
+      "make sure every directory on its path is root's without group or other" \
+      "write, and re-run; or give the home to the service account (chown -R) to" \
+      "keep the old layout" >&2
+    return 2
+  fi
   lens_prebinary_trusted "$1" && return 0
   [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] || return 1
   echo "$1 is root's and has a release installed, but its path is not root-trusted" \
@@ -207,6 +230,16 @@ lens_layout2_home() {
     "home to the service account (chown -R) to keep the old layout" >&2
   return 2
 }
+
+# LENS_LAYOUT2_MODES: the rsync option every copy root makes of a release
+# tree on the new layout carries (bootstrap's seed of the source clone and
+# its sync into the home; update's staging copy and its swap into the home).
+# An operator's checkout built under umask 0002 has group-write directories
+# and files (bin/ 0775), and rsync -a keeps them; the runner refuses a
+# bin/lens on a path its group can write, and every root-trusted check
+# refuses the rest.
+# shellcheck disable=SC2034  # used by bootstrap.sh and update.sh
+LENS_LAYOUT2_MODES=(--chmod=go-w)
 
 # lens_new_layout BIN APP_DIR: the same question asked of the verified binary
 # BIN. A binary that predates the check exits 2, which reads as the old

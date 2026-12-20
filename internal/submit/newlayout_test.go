@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/trust"
 )
 
 func TestCallerIsTheSudoUserOnlyWhenSudoRanLensSubmit(t *testing.T) {
@@ -49,22 +50,28 @@ func TestCallerIsTheSudoUserOnlyWhenSudoRanLensSubmit(t *testing.T) {
 		{"SUDO_COMMAND without SUDO_UID", map[string]string{"SUDO_COMMAND": exe + " submit x"}, 0},
 	} {
 		getenv := func(k string) string { return tc.env[k] }
-		got, err := callerOf(getenv, exe, lookup)
+		got, err := callerOf(realSudo(getenv, lookup), exe)
 		if err != nil || got.UID != tc.uid {
 			t.Errorf("%s: caller %+v, err %v, want uid %d", tc.name, got, err, tc.uid)
 		}
 	}
 	// A path that resolves to the binary counts as the binary.
-	if got, err := callerOf(func(k string) string {
+	if got, err := callerOf(realSudo(func(k string) string {
 		return map[string]string{"SUDO_UID": "1000", "SUDO_COMMAND": link + " submit x"}[k]
-	}, exe, lookup); err != nil || got.UID != 1000 || !slices.Equal(got.Groups, []uint32{1000, 10}) {
+	}, lookup), exe); err != nil || got.UID != 1000 || !slices.Equal(got.Groups, []uint32{1000, 10}) {
 		t.Errorf("via a link: %+v %v", got, err)
 	}
-	if _, err := callerOf(func(k string) string {
+	if _, err := callerOf(realSudo(func(k string) string {
 		return map[string]string{"SUDO_UID": "4242", "SUDO_COMMAND": exe + " submit x"}[k]
-	}, exe, lookup); err == nil {
+	}, lookup), exe); err == nil {
 		t.Error("an unknown sudo uid was accepted")
 	}
+}
+
+// realSudo is callerOf's view of this machine (its working directory and
+// the real root-trusted check) with env and lookup standing in for sudo.
+func realSudo(getenv func(string) string, lookup func(string) (runner.Account, error)) sudoContext {
+	return sudoContext{getenv: getenv, getwd: os.Getwd, trusted: trust.Check, lookup: lookup}
 }
 
 // selfOpener is the opener for the test user, with the real filesystem and
@@ -556,4 +563,104 @@ func TestOpenerRefusesALeafOthersCanWrite(t *testing.T) {
 		return false, nil
 	}
 	wantRefused(t, o, file, "cannot be read")
+}
+
+// sudo records a command path that contains a slash as it was typed, so
+// `sudo ./bin/lens submit FILE` from /opt/lens puts ./bin/lens in
+// SUDO_COMMAND. A relative path is resolved against the directory sudo ran
+// in, and when the command cannot be matched to this binary (nor shown to be
+// a program only root can change, such as a root shell), the caller is
+// refused rather than taken to be root: root reading FILE is the one outcome
+// that must never be a fallback.
+func TestCallerResolvesARelativeSudoCommandAndFailsClosed(t *testing.T) {
+	home := t.TempDir()
+	exe := filepath.Join(home, "bin", "lens")
+	mustWrite(t, exe, "binary", 0o755)
+	lookup := func(string) (runner.Account, error) {
+		return runner.Account{Name: "op", UID: 1000, GID: 1000}, nil
+	}
+	trustedPaths := map[string]bool{"/usr/bin/bash": true, "/bin/bash": true}
+	trusted := func(p string) error {
+		if trustedPaths[p] {
+			return nil
+		}
+		return errors.New(p + " is not root-trusted (test)")
+	}
+	ctx := func(cmd, wd string) sudoContext {
+		return sudoContext{
+			getenv:  func(k string) string { return map[string]string{"SUDO_UID": "1000", "SUDO_COMMAND": cmd}[k] },
+			getwd:   func() (string, error) { return wd, nil },
+			trusted: trusted,
+			lookup:  lookup,
+		}
+	}
+	for _, tc := range []struct{ name, cmd, wd string }{
+		{"./bin/lens from the home", "./bin/lens submit sites.csv", home},
+		{"bin/lens from the home", "bin/lens submit sites.csv", home},
+		{"../lens from bin", "../bin/lens submit sites.csv", filepath.Join(home, "bin")},
+	} {
+		got, err := callerOf(ctx(tc.cmd, tc.wd), exe)
+		if err != nil || got.UID != 1000 {
+			t.Errorf("%s: caller %+v, err %v; want the sudo user", tc.name, got, err)
+		}
+	}
+	// A relative command that does not resolve to this binary from where
+	// lens runs (sudo was told another directory, or it was renamed) is
+	// refused, not read as root.
+	elsewhere := t.TempDir()
+	for _, tc := range []struct{ name, cmd, wd string }{
+		{"relative path that resolves to nothing", "./bin/lens submit sites.csv", elsewhere},
+		{"a program someone else could have swapped", filepath.Join(elsewhere, "lens") + " submit x", home},
+	} {
+		if got, err := callerOf(ctx(tc.cmd, tc.wd), exe); err == nil {
+			t.Errorf("%s: caller %+v, want refused", tc.name, got)
+		}
+	}
+	other := filepath.Join(elsewhere, "lens")
+	mustWrite(t, other, "another program", 0o755)
+	if got, err := callerOf(ctx(other+" submit x", home), exe); err == nil {
+		t.Errorf("a program in a directory others control: caller %+v, want refused", got)
+	}
+	// A root shell (`sudo -i`, `sudo -s`) is a root-trusted program that is
+	// not this binary: the caller is root, as documented.
+	for _, cmd := range []string{"/usr/bin/bash", "/usr/bin/bash -c lens submit x"} {
+		if got, err := callerOf(ctx(cmd, home), exe); err != nil || got.UID != 0 {
+			t.Errorf("%s: caller %+v, err %v; want root", cmd, got, err)
+		}
+	}
+	// No SUDO_COMMAND under sudo: refused, not root.
+	if got, err := callerOf(ctx("", home), exe); err == nil {
+		t.Errorf("SUDO_UID without SUDO_COMMAND: caller %+v, want refused", got)
+	}
+}
+
+// A non-root operator's FILE crosses the sudo re-run as typed, made absolute
+// but not cleaned: filepath.Abs would turn missing/../sites.csv into
+// sites.csv, and the opener would then stream a file the path never named
+// (the old layout refuses it before sudo, as the kernel does). The same holds
+// for --categories.
+func TestNewLayoutSudoKeepsTheOperatorsPathUncleaned(t *testing.T) {
+	r, _, _ := testRunner(t)
+	r.NewLayout = func() bool { return true }
+	dir := t.TempDir()
+	t.Chdir(dir)
+	mustWrite(t, filepath.Join(dir, "sites.csv"), "Domain\nexample.com\n", 0o600)
+	mustWrite(t, filepath.Join(dir, "cats.json"), "[]", 0o600)
+	var argv []string
+	r.Exec = func(a, _ []string) error { argv = a; return nil }
+	if code := r.Main([]string{"missing/../sites.csv", "--categories", "gone/../cats.json"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if len(argv) < 5 || argv[4] != dir+"/missing/../sites.csv" {
+		t.Fatalf("FILE handed to sudo: %v", argv)
+	}
+	if i := slices.Index(argv, "--categories"); i < 0 || i+1 >= len(argv) || argv[i+1] != dir+"/gone/../cats.json" {
+		t.Fatalf("--categories handed to sudo: %v", argv)
+	}
+	// The opener, which reads that path as the caller, refuses it.
+	f, err := selfOpener(t).open(argv[4])
+	if err == nil {
+		_ = f.Close()
+		t.Fatal("the opener read a path through a missing directory")
+	}
 }

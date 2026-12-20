@@ -262,9 +262,15 @@ if [[ ! -d "$INSTALL_SRC_DIR/.git" || "$PINNED_SRC_CHECKOUT" == "1" || "$FROM_SO
   [[ -d "$SRC_DIR/.git" ]] || die "bootstrap must run from a git checkout (no .git at $SRC_DIR)"
   mkdir -p "$INSTALL_SRC_DIR"
   if [[ "$(cd "$SRC_DIR" && pwd -P)" != "$(cd "$INSTALL_SRC_DIR" && pwd -P)" ]]; then
-    rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$INSTALL_SRC_DIR/"
+    # On the new layout the clone is root's and closed to group and other
+    # write, as every tree root copies there is (LENS_LAYOUT2_MODES): root
+    # runs scripts/update.sh and git from it, and rsync -a as root would
+    # keep the owner of an operator's checkout.
+    SEED_MODES=()
+    if [[ "${NEW_LAYOUT:-0}" == 1 ]]; then SEED_MODES=(--chown=root:root "${LENS_LAYOUT2_MODES[@]}"); fi
+    rsync -a --delete "${SEED_MODES[@]}" "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$INSTALL_SRC_DIR/"
     # .git is needed for subsequent updates, but local instance data is not.
-    rsync -a --delete "$SRC_DIR/.git/" "$INSTALL_SRC_DIR/.git/"
+    rsync -a --delete "${SEED_MODES[@]}" "$SRC_DIR/.git/" "$INSTALL_SRC_DIR/.git/"
   fi
 fi
 
@@ -318,10 +324,13 @@ if [[ "$NEW_LAYOUT" == 1 ]]; then UNIT_SRC=lens-layout2.service; fi
 # On the new layout the home stays root's and closed (root-trusted): rsync -a
 # would carry the clone's owner (an operator's, after a --from-source run from
 # their own checkout) and group-write bits into it, so the sync makes every
-# file it writes or keeps root's and drops group and other write.
-SYNC_OWNERSHIP=()
-if [[ "$NEW_LAYOUT" == 1 ]]; then SYNC_OWNERSHIP=(--chown=root:root --chmod=go-w); fi
-rsync -a --delete "${SYNC_OWNERSHIP[@]}" "${LENS_STATE_EXCLUDES[@]}" \
+# file it writes or keeps root's and drops group and other write. It also
+# leaves bin/ alone (a clone that holds one, from a build in it, does not
+# replace it): the release stays installed at every moment, since a home
+# without bin/lens is not a new-layout home to the next run's layout check.
+SYNC_OPTS=()
+if [[ "$NEW_LAYOUT" == 1 ]]; then SYNC_OPTS=(--chown=root:root "${LENS_LAYOUT2_MODES[@]}" --exclude=/bin); fi
+rsync -a --delete "${SYNC_OPTS[@]}" "${LENS_STATE_EXCLUDES[@]}" \
   "$INSTALL_SRC_DIR/" "$APP_DIR/"
 if [[ "$NEW_LAYOUT" != 1 ]]; then
   chown -R "$APP_USER:$APP_USER" "$APP_DIR"
@@ -330,13 +339,23 @@ else
   # clone is), and the service must still enter its working directory.
   chmod 0755 "$APP_DIR"
 fi
-# bin/ is root:root (the service only executes it). It is assembled in the
-# root-only directory and renamed into place: a rename onto anything the
-# service user planted at that name fails instead of writing through it.
-install -d -o root -g root -m 0755 "$PRIV_DIR/bin"
-install -o root -g root -m 0755 "$PRIV_DIR/lens" "$PRIV_DIR/bin/lens"
-rm -rf "${APP_DIR:?}/bin"
-mv -T "$PRIV_DIR/bin" "$APP_DIR/bin" || die "could not install $APP_DIR/bin"
+# bin/ is root:root (the service only executes it).
+if [[ "$NEW_LAYOUT" == 1 ]]; then
+  # The home is root's, so nobody else can plant anything at bin/: the new
+  # binary is written beside the old one and renamed over it, and bin/lens
+  # is never missing, even when bootstrap is stopped part way.
+  install -d -o root -g root -m 0755 "$APP_DIR/bin"
+  install -o root -g root -m 0755 "$PRIV_DIR/lens" "$APP_DIR/bin/.lens.new"
+  mv -fT "$APP_DIR/bin/.lens.new" "$APP_DIR/bin/lens" || die "could not install $APP_DIR/bin/lens"
+else
+  # The home is the service user's: bin/ is assembled in the root-only
+  # directory and renamed into place, and a rename onto anything the
+  # service user planted at that name fails instead of writing through it.
+  install -d -o root -g root -m 0755 "$PRIV_DIR/bin"
+  install -o root -g root -m 0755 "$PRIV_DIR/lens" "$PRIV_DIR/bin/lens"
+  rm -rf "${APP_DIR:?}/bin"
+  mv -T "$PRIV_DIR/bin" "$APP_DIR/bin" || die "could not install $APP_DIR/bin"
+fi
 if command -v restorecon >/dev/null 2>&1; then
   restorecon -RF "$APP_DIR/bin" || warn "restorecon failed for $APP_DIR/bin"
 fi

@@ -511,7 +511,18 @@ A `/opt/lens` that is root's and has a release installed but fails the
 root-trusted check (a directory on the way was opened to its group, say) is
 neither: `lens update` and bootstrap stop before changing anything in it, since
 the old path would hand the tree to the service. Fix the path's permissions,
-or `chown -R lens:lens /opt/lens` to keep the old layout.
+or `chown -R lens:lens /opt/lens` to keep the old layout. So is a root-owned
+`/opt/lens` that holds files but no `bin/lens` (an install that stopped part
+way): put the release back with
+`install -D -o root -g root -m 0755 /usr/local/bin/lens /opt/lens/bin/lens` and
+re-run. Bootstrap itself never leaves that state: on the new layout it replaces
+`bin/lens` by a rename, so the release is never missing. Every release file
+bootstrap and `lens update` install there is root's and closed to group and
+other write, whatever modes the checkout had (one built under umask 0002), so
+the runner's check of `bin/lens` holds after an update.
+
+`lens token` and `lens access` refuse a service account that is root
+(`LENS_APP_USER=root`, which the sudo re-run carries), as the runner does.
 
 Every other box keeps the behaviour described above.
 
@@ -569,7 +580,9 @@ The hand-off goes through `/opt/lens/managed-files/spool/` (mode 0700, owned by
 the service user): the CLI copies the file in as root, then validation and the
 request run as the service user. On the new layout (above) root never
 copies the file: the CLI reads it as the account that ran `sudo lens submit`
-(root from a root shell such as `sudo -i`), refusing FUSE mounts, paths into
+(by any path to the binary, `sudo ./bin/lens submit` included; root from a root
+shell such as `sudo -i`; refused when it cannot tell which), the path as typed
+(`missing/../sites.csv` is refused, not read as `sites.csv`), refusing FUSE mounts, paths into
 the service's directories and symlinks in directories someone else can write,
 and streams it to the service, which writes the spool entry itself. The
 service checks the spool every two seconds and applies the same file checks

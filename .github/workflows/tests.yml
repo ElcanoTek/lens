@@ -102,7 +102,7 @@ jobs:
           done
           (cd cmd/lens && sudo "$RUNNER_TEMP/lens.test" -test.count=1 -test.v)
           (cd internal/deploytest && sudo "$RUNNER_TEMP/deploytest.test" -test.count=1 -test.v \
-            -test.run 'TestUpdateOnTheNewLayout|TestUpdateStopsWhenTheLayoutChecksDisagree|TestUpdateHonoursLensAppUser|TestAnEmptyRootOwnedHomeTakesTheOldPath|TestAHomeBehindARootSymlinkIsTheNewLayout|TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy|TestLensPrebinaryTrusted|TestBootstrapKeepsANewLayoutHomeRoots')
+            -test.run 'TestUpdateOnTheNewLayout|TestUpdateStopsWhenTheLayoutChecksDisagree|TestUpdateHonoursLensAppUser|TestAnEmptyRootOwnedHomeTakesTheOldPath|TestAHomeBehindARootSymlinkIsTheNewLayout|TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy|TestLensPrebinaryTrusted|TestBootstrapKeepsANewLayoutHomeRoots|TestAnInterruptedBootstrapLeavesTheNewLayoutRecognised|TestARootHomeWithFilesButNoReleaseStopsTheDeploy|TestBootstrapSeedsTheCloneAsRootsOnTheNewLayout')
 
       # The T check's cases that need files another uid owns (a non-root
       # symlink or directory, a root:<group> 0775 parent) can only be built

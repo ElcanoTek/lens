@@ -279,3 +279,26 @@ func TestRootEnvWritesUseTheSelectedServiceAccount(t *testing.T) {
 		t.Fatalf("an unknown account: %v", err)
 	}
 }
+
+// LENS_APP_USER survives the sudo re-run, so it can name root. Root is never
+// the service account on the new layout: root's `lens token` / `lens access`
+// must not take the service account's in-process path because the account it
+// was given is uid 0 (the runner refuses a uid-0 account the same way).
+func TestNewLayoutRefusesARootServiceAccount(t *testing.T) {
+	h := newHarness(t, 0, map[string]string{"LENS_APP_USER": "root"})
+	h.LookupUser = func(name string) (int, int, error) {
+		if name == "root" {
+			return 0, 0, nil
+		}
+		return 0, 0, errors.New("unknown user")
+	}
+	h.trusted["/opt/lens"] = true
+	inProcess := false
+	done, code := h.ServiceCommand("token", []string{"create", "--label", "x"}, func() int { inProcess = true; return 0 })
+	if !done || code == 0 || inProcess || len(h.services) != 0 || len(h.execs) != 0 {
+		t.Fatalf("done %v code %d inProcess %v services %v execs %v", done, code, inProcess, h.services, h.execs)
+	}
+	if !strings.Contains(h.stderr.String(), "root") {
+		t.Fatalf("stderr does not say why: %q", h.stderr.String())
+	}
+}
