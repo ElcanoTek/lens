@@ -154,7 +154,8 @@ func (c *CLI) deployTmpFile(pattern string) (*os.File, error) {
 // lens access) on the new layout: a caller who is neither root nor the
 // service re-runs `lens cmd args...` under sudo, root runs
 // `lens internal cmd args...` as the service through the runner (R6), and the
-// service account itself runs inProcess. It returns (false, 0) on a box not
+// service account itself runs inProcess. A service account that is root is
+// refused, whoever runs it. It returns (false, 0) on a box not
 // on the new layout, which keeps the old path.
 func ServiceCommand(cmd string, args []string, inProcess func() int) (bool, int) {
 	return New().ServiceCommand(cmd, args, inProcess)
@@ -171,10 +172,16 @@ func (c *CLI) ServiceCommand(cmd string, args []string, inProcess func() int) (b
 		fmt.Fprintf(c.Stderr, "lens: service account %q missing; run bootstrap.sh\n", name)
 		return true, 1
 	}
-	switch c.Geteuid() {
-	case uid:
+	// Root first: LENS_APP_USER crosses the sudo re-run, so the account
+	// named may be root itself, and root is never the service account here
+	// (the runner refuses a uid-0 account for the same reason).
+	switch euid := c.Geteuid(); {
+	case uid == 0:
+		fmt.Fprintf(c.Stderr, "lens %s: the service account %q is root; set LENS_APP_USER to the service account\n", cmd, name)
+		return true, 1
+	case euid == 0:
+	case euid == uid:
 		return true, inProcess()
-	case 0:
 	default:
 		return true, c.reexecAsRoot(cmd, args)
 	}

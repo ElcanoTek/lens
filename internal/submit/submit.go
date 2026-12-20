@@ -38,6 +38,7 @@ import (
 	"github.com/ElcanoTek/lens/internal/categories"
 	"github.com/ElcanoTek/lens/internal/opscli"
 	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/trust"
 )
 
 const usage = "usage: lens submit FILE [--name NAME] [--categories JSON] [--ctv] [--decision-model M]\n" +
@@ -68,6 +69,10 @@ type Runner struct {
 	NewLayout func() bool
 	Getenv    func(string) string
 	LookupUID func(uid string) (runner.Account, error)
+	// Getwd and Trusted (trust.Check) let callerOf resolve the command sudo
+	// ran.
+	Getwd   func() (string, error)
+	Trusted func(path string) error
 	// StartOpener starts the opener as the caller with stdout to w and
 	// returns its wait function.
 	StartOpener func(ctx context.Context, exe string, args []string, caller Caller, w *os.File, stderr io.Writer) (func() error, error)
@@ -85,6 +90,7 @@ func NewRunner() *Runner {
 		Exec: execReplace, AsServiceUser: opscli.AsServiceUser,
 		AppDir: opscli.AppDir(), ServiceUser: opscli.ServiceUser(),
 		NewLayout: opscli.NewLayout, Getenv: os.Getenv, LookupUID: lookupUID, StartOpener: startOpener,
+		Getwd: os.Getwd, Trusted: trust.Check,
 		RunAsService: func(ctx context.Context, spec runner.Spec) (int, error) {
 			return runner.New(opscli.ServiceUser(), opscli.AppDir()).Run(ctx, spec)
 		},
@@ -297,18 +303,21 @@ func (r *Runner) callerIsService() bool {
 }
 
 // sudo re-runs the whole command as root, as the bash CLI ran its spool
-// steps through sudo. Paths are made absolute first.
+// steps through sudo. Paths are made absolute first, but not cleaned: the
+// path the root half opens (as the caller, on the new layout) must be the
+// one the operator typed, and filepath.Abs would turn missing/../sites.csv
+// into sites.csv.
 func (r *Runner) sudo(file string, opts *options) int {
 	exe, err := r.Executable()
 	if err != nil {
 		fmt.Fprintf(r.Stderr, "lens: cannot locate this binary: %v\n", err)
 		return 1
 	}
-	if abs, err := filepath.Abs(file); err == nil {
+	if abs, err := absolute(file); err == nil {
 		file = abs
 	}
 	if opts.categories != "" {
-		if abs, err := filepath.Abs(opts.categories); err == nil {
+		if abs, err := absolute(opts.categories); err == nil {
 			opts.categories = abs
 		}
 	}

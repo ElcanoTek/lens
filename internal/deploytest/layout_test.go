@@ -387,7 +387,7 @@ func TestBootstrapKeepsANewLayoutHomeEnterable(t *testing.T) {
 // ownership and mode steps after it.
 func bootstrapSync(t *testing.T) string {
 	t.Helper()
-	return between(t, read(t, "scripts/bootstrap.sh"), "SYNC_OWNERSHIP=()", "# bin/ is root:root")
+	return between(t, read(t, "scripts/bootstrap.sh"), "SYNC_OPTS=()", "# bin/ is root:root")
 }
 
 // A bootstrap re-run with --from-source from an operator's own checkout
@@ -478,5 +478,170 @@ func TestLensNewLayoutNeedsAnInstalledRelease(t *testing.T) {
 	installedRelease(t, app)
 	if check() != 0 {
 		t.Error("an installed home the binary trusts is not the new layout")
+	}
+}
+
+// An operator's checkout built under umask 0002 has group-write directories
+// and files (bin/ 0775 among them), and bootstrap seeds /opt/lens-src from it
+// with rsync -a. On the new layout update.sh must still leave every release
+// file it installs in the home closed to group and other write: the runner
+// refuses a bin/lens on a path its group can write, so lens token, access and
+// submit would fail after an update that passed its health check.
+func TestUpdateOnTheNewLayoutClosesGroupWritableReleaseFiles(t *testing.T) {
+	runnertest.RequireRoot(t)
+	b := newUpdateBoxIn(t, trustedScratch(t))
+	if err := os.Chmod(b.app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installedRelease(t, b.app)
+	// umask 0002 modes; git tracks none of them (an empty bin/ is not
+	// tracked either), so the checkout stays clean.
+	if err := os.Mkdir(filepath.Join(b.src, "bin"), 0o775); err != nil {
+		t.Fatal(err)
+	}
+	for path, mode := range map[string]os.FileMode{
+		"bin": 0o775, "deploy": 0o775, "scripts": 0o775, "scripts/lib": 0o775,
+		"Makefile": 0o664, "deploy/motd": 0o775, "scripts/update.sh": 0o775,
+	} {
+		if err := os.Chmod(filepath.Join(b.src, path), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := b.run(t, "FAKE_TRUSTED=1")
+	if r.code != 0 {
+		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	for _, rel := range []string{".", "bin", "bin/lens", "deploy", "deploy/motd", "scripts", "scripts/lib",
+		"scripts/update.sh", "Makefile"} {
+		var st syscall.Stat_t
+		if err := syscall.Lstat(filepath.Join(b.app, rel), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Uid != 0 || st.Mode&0o022 != 0 {
+			t.Errorf("%s: uid %d mode %o after the update", rel, st.Uid, st.Mode&0o7777)
+		}
+	}
+	if err := trust.Check(filepath.Join(b.app, "bin", "lens")); err != nil {
+		t.Errorf("the runner would refuse bin/lens: %v", err)
+	}
+	b.assertState(t)
+}
+
+// bootstrapInstall is bootstrap's step 3 from the sync of the clone into
+// $APP_DIR through bin/lens's install.
+func bootstrapInstall(t *testing.T) string {
+	t.Helper()
+	return between(t, read(t, "scripts/bootstrap.sh"), "SYNC_OPTS=()", `LENS_BIN="$PRIV_DIR/lens"`)
+}
+
+// A bootstrap re-run on a new-layout home that is stopped at any point of
+// its install step (a dropped SSH session, a full disk) leaves a home the
+// next run still reads as the new layout: bin/lens is never missing, so a
+// retried bootstrap never takes the old path, which would hand the tree and
+// .env to the service and install the old unit. Each run stops before the
+// next command the step runs, until one runs to the end.
+func TestAnInterruptedBootstrapLeavesTheNewLayoutRecognised(t *testing.T) {
+	runnertest.RequireRoot(t)
+	requireTools(t, "rsync")
+	// Every command the step runs counts; the one numbered STOP_AT exits
+	// the script (42) before it runs.
+	prelude := `n=0
+for c in rsync install mv rm chmod chown restorecon; do
+  eval "$c() { n=\$((n + 1)); if [[ \$n == \$STOP_AT ]]; then exit 42; fi; command $c \"\$@\"; }"
+done
+die() { echo "DIE $*" >&2; exit 3; }
+warn() { :; }
+`
+	for stop := 1; ; stop++ {
+		if stop > 40 {
+			t.Fatal("the install step never ran to the end")
+		}
+		src := t.TempDir()
+		write(t, filepath.Join(src, "Makefile"), "all:\n", 0o644)
+		app := trustedScratch(t)
+		if err := os.Chmod(app, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		installedRelease(t, app)
+		write(t, filepath.Join(app, ".env"), "AUTH_SIGNING_PUBKEY=abc\n", 0o640)
+		priv := t.TempDir()
+		write(t, filepath.Join(priv, "lens"), "#!/bin/sh\necho new\n", 0o755)
+		r := runCmd(t, []string{bashPath(t), "-euc", `source "$1"; INSTALL_SRC_DIR="$2" APP_DIR="$3" PRIV_DIR="$4" NEW_LAYOUT=1 APP_USER=nobody
+` + prelude + bootstrapInstall(t), "test", lib(t), src, app, priv}, extend(fmt.Sprintf("STOP_AT=%d", stop)))
+		if r.code != 0 && r.code != 42 {
+			t.Fatalf("stop %d: exit %d: %s", stop, r.code, r.stderr)
+		}
+		if got, d := layoutDecision(t, "scripts/bootstrap.sh", app); got != "1" {
+			t.Fatalf("stopped before command %d: the next run reads NEW_LAYOUT=%q (%s)", stop, got, d.stderr)
+		}
+		if ownerOf(t, filepath.Join(app, ".env")) != 0 {
+			t.Fatalf("stopped before command %d: .env was handed over", stop)
+		}
+		if r.code == 0 {
+			if got := readFile(t, filepath.Join(app, "bin", "lens")); got != "#!/bin/sh\necho new\n" {
+				t.Fatalf("bin/lens after the install: %q", got)
+			}
+			if !exists(filepath.Join(app, "Makefile")) {
+				t.Fatal("the clone was not synced")
+			}
+			return
+		}
+	}
+}
+
+// A root-trusted home that holds files but no bin/lens is a new-layout home
+// whose release went missing, not an empty directory made by hand: both
+// scripts stop instead of taking the old path. An empty home, or one with
+// only lost+found, still takes the old path
+// (TestAnEmptyRootOwnedHomeTakesTheOldPath).
+func TestARootHomeWithFilesButNoReleaseStopsTheDeploy(t *testing.T) {
+	runnertest.RequireRoot(t)
+	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+		app := trustedScratch(t)
+		write(t, filepath.Join(app, "Makefile"), "all:\n", 0o644)
+		write(t, filepath.Join(app, ".env"), "AUTH_SIGNING_PUBKEY=abc\n", 0o640)
+		got, r := layoutDecision(t, script, app)
+		if r.code != 3 || got != "" || !strings.Contains(r.stderr, "holds files but no bin/lens") {
+			t.Errorf("%s: exit %d, NEW_LAYOUT=%q, stderr %s", script, r.code, got, r.stderr)
+		}
+	}
+}
+
+// On the new layout bootstrap seeds the root-only clone closed to group and
+// other write, whatever modes the operator's checkout has.
+func TestBootstrapSeedsTheCloneClosedOnTheNewLayout(t *testing.T) {
+	requireTools(t, "rsync")
+	seed := between(t, read(t, "scripts/bootstrap.sh"), `  if [[ "$(cd "$SRC_DIR" && pwd -P)" != "$(cd "$INSTALL_SRC_DIR" && pwd -P)" ]]; then`,
+		"\nfi\n")
+	for _, layout := range []string{"0", "1"} {
+		src, clone := t.TempDir(), filepath.Join(t.TempDir(), "lens-src")
+		write(t, filepath.Join(src, "scripts", "update.sh"), "#!/bin/sh\n", 0o775)
+		write(t, filepath.Join(src, ".git", "HEAD"), "ref: refs/heads/main\n", 0o664)
+		for rel, mode := range map[string]os.FileMode{"scripts": 0o775, ".git": 0o775, "scripts/update.sh": 0o775, ".git/HEAD": 0o664} {
+			if err := os.Chmod(filepath.Join(src, rel), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Mkdir(clone, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r := runCmd(t, []string{bashPath(t), "-euc", `source "$1"; SRC_DIR="$2" INSTALL_SRC_DIR="$3" NEW_LAYOUT="$4"
+` + seed, "test", lib(t), src, clone, layout})
+		if r.code != 0 {
+			t.Fatalf("seed: %+v", r)
+		}
+		for _, rel := range []string{"scripts", "scripts/update.sh", ".git", ".git/HEAD"} {
+			fi, err := os.Lstat(filepath.Join(clone, rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := fi.Mode().Perm()&0o022 == 0
+			if layout == "1" && !closed {
+				t.Errorf("new layout: %s is %v in the clone", rel, fi.Mode().Perm())
+			}
+			if layout == "0" && closed {
+				t.Errorf("old layout: %s is %v in the clone; the old layout's seed changed", rel, fi.Mode().Perm())
+			}
+		}
 	}
 }

@@ -157,9 +157,9 @@ func TestOpenerAcceptsARootShellTmpFile(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	file := filepath.Join(dir, "sites.csv")
 	mustWrite(t, file, "Domain\n", 0o600)
-	caller, err := callerOf(func(k string) string {
+	caller, err := callerOf(realSudo(func(k string) string {
 		return map[string]string{"SUDO_UID": "1000", "SUDO_COMMAND": "/bin/bash"}[k]
-	}, "/usr/local/bin/lens", func(string) (runner.Account, error) { return runner.Account{UID: 1000}, nil })
+	}, func(string) (runner.Account, error) { return runner.Account{UID: 1000}, nil }), "/usr/local/bin/lens")
 	if err != nil || caller.UID != 0 {
 		t.Fatalf("sudo -i caller %+v %v", caller, err)
 	}

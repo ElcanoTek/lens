@@ -541,7 +541,11 @@ STAGING="$(mktemp -d "${APP_DIR}.staging.XXXXXX")"
 # copy of the new binary that root executes and installs as the CLI.
 PRIV_DIR="$(mktemp -d "${APP_DIR}.deploybin.XXXXXX")"
 trap 'rm -rf "$STAGING" "$PRIV_DIR"' EXIT
-rsync -a "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$STAGING/"
+# On the new layout every release file is closed to group and other write
+# (LENS_LAYOUT2_MODES): the checkout may have been built under umask 0002.
+STAGE_MODES=()
+if [[ "$NEW_LAYOUT" == 1 ]]; then STAGE_MODES=("${LENS_LAYOUT2_MODES[@]}"); fi
+rsync -a "${STAGE_MODES[@]}" "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$STAGING/"
 if [[ "$FROM_SOURCE" == "1" ]]; then
   # go + make from dnf when missing (a first Go migration of a Python box has
   # neither). GOTOOLCHAIN=auto then fetches go.mod's pinned release into the
@@ -683,7 +687,7 @@ fi
 # (data), rootless podman's storage/config under the service user's home
 # (.local/.config/.cache hold the pre-seeded Chrome image) and a Python-era
 # .venv, which stays until the new release is healthy.
-rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \
+rsync -a --delete "${STAGE_MODES[@]}" "${LENS_STATE_EXCLUDES[@]}" \
   "$STAGING/" "$APP_DIR/"
 chown -R "$BIN_OWNER" "$APP_DIR/bin"
 if command -v restorecon >/dev/null 2>&1; then
