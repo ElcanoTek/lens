@@ -194,9 +194,10 @@ func (c *CLI) Main(cmd string, args []string) int {
 	case "host":
 		return c.execAsRoot(append([]string{"bash", filepath.Join(c.srcDir(), "scripts", "host.sh")}, args...)...)
 	case "doctor":
-		// Doctor reads root-only state (sshd -T, .env, the auth databases)
-		// and probes podman as the service user, so it runs as root like the
-		// bash CLI's `sudo scripts/doctor.sh`.
+		// Doctor's root half reads root-only state (sshd -T, root's
+		// configuration on the new layout), and only root can start its
+		// service half as the service through the runner, so it runs as
+		// root like the bash CLI's `sudo scripts/doctor.sh`.
 		if c.Geteuid() != 0 {
 			return c.reexecAsRoot("doctor", args)
 		}

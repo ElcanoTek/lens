@@ -243,12 +243,22 @@ func Load(path string) *Config {
 	case err != nil:
 		cfg.warnf("Could not load config file %s: %v", path, err)
 	default:
-		if err := cfg.apply(raw); err != nil {
-			cfg = Default()
-			cfg.warnf("Could not load config file %s: %v", path, err)
-		}
+		cfg = Parse(raw, path)
 	}
 	cfg.OpenRouterAPIKey = strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
+	return cfg
+}
+
+// Parse returns the defaults overlaid with raw, a config.json document the
+// caller read itself (name only labels warnings). A malformed document is
+// reported in Warnings and otherwise ignored, as Load does. It does not read
+// the environment.
+func Parse(raw []byte, name string) *Config {
+	cfg := Default()
+	if err := cfg.apply(raw); err != nil {
+		cfg = Default()
+		cfg.warnf("Could not load config file %s: %v", name, err)
+	}
 	return cfg
 }
 

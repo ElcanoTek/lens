@@ -16,9 +16,30 @@
 //   - No secret values. .env is parsed (never sourced as shell), and only key
 //     names and booleans leave this package.
 //
+// Doctor has two halves (F-127 redesign, R10). Root and the lens service
+// account do not share a tree: root's set T is every path root alone can
+// change (internal/trust), and the service's set S is managed-files/,
+// podman's .local/, .config/ and .cache/, data/ and /var/lib/lens.
+//
+//   - The root half (Diagnose) checks the host and T only: it executes
+//     nothing the service can change, never runs git, and on a box whose
+//     Lens home is not root-trusted (the old layout, where the service owns
+//     the whole home) it does not open, run or name anything in the home.
+//   - The service half (ServiceMain, `lens internal doctor-service`) checks
+//     S as the service, started through the runner (internal/runner, R6),
+//     so the kernel applies the service's own rights. It never follows a
+//     symlink or opens a FIFO in S; it reports them. What it prints is data
+//     (R7): root accepts only the check names and statuses it expects and
+//     strips every control character before echoing a detail.
+//
+// No remedy is a root command on a path in S, and no remedy names a path in
+// S at all: they name S files relative to the Lens home. On the old layout
+// no check names a path under the Lens home or the source checkout.
+//
 // Every host dependency (command runner, PATH lookup, euid, account lookup,
-// stat, filesystem root for fixed host paths) is injectable through Host so
-// the checks are testable without root, systemd or podman.
+// stat, the trust check, the service half, filesystem root for fixed host
+// paths) is injectable through Host so the checks are testable without
+// root, systemd or podman.
 package doctor
 
 import (
@@ -37,7 +58,6 @@ import (
 	"time"
 
 	lens "github.com/ElcanoTek/lens"
-	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/dotenv"
 )
 
@@ -63,42 +83,67 @@ type Check struct {
 // Options says which install to diagnose.
 type Options struct {
 	App       string // the Lens home, /opt/lens
-	Src       string // the git checkout updates build from, /opt/lens-src
 	User      string // the service account, lens
 	PublicURL string // optional https:// origin to probe /health on
+	// Image overrides the Chrome image the service half probes for
+	// (LENS_DEEP_SCRAPE_IMAGE in the operator's environment).
+	Image string
 }
 
-// Diagnose runs every check and returns them in report order.
+// Diagnose runs every check and returns them in report order. It is the
+// root half; the service half's checks are merged in where they belong.
 func Diagnose(ctx context.Context, opts Options, h Host) []Check {
 	h = h.withDefaults()
 	d := &diagnosis{ctx: ctx, opts: opts, h: h}
+	d.newLayout = h.Trusted(opts.App) == nil
+	mainPID := d.mainPID()
+	d.svc = d.serviceHalf(mainPID)
+
 	d.tools()
-	d.binary()
+	d.layout()
+	if d.newLayout {
+		d.binary()
+	} else {
+		d.fromService("binary")
+	}
 	d.assets()
-	d.pythonLeftovers()
-	env := d.configuration()
-	d.authDatabases(env)
-	d.service()
-	d.release()
-	d.disk()
+	d.fromService("python-venv")
+	if d.newLayout {
+		d.rootConfigFile("env-permissions", ".env", true)
+	} else {
+		d.fromService("env-permissions")
+	}
+	d.fromService("env-readable", "configuration")
+	if d.newLayout {
+		d.rootConfigFile("config-permissions", "config.json", false)
+	}
+	d.fromService("config-readable")
+	d.serviceAccount()
+	d.fromService("access-db", "token-db")
+	d.service(mainPID)
+	d.fromService("disk")
 	d.osSupport()
-	d.podman()
+	d.fromService("podman")
+	d.podmanPrerequisites()
+	d.fromService("chrome-image")
 	d.firecrawl()
 	d.sshd()
 	d.cockpit()
 	d.caddy()
 	d.publicTLS()
-	d.managedFiles()
-	d.jobs()
+	d.fromService("managed-files", "jobs")
+	d.serviceHalfStatus()
 	d.optionalTools()
 	return d.checks
 }
 
 type diagnosis struct {
-	ctx    context.Context
-	opts   Options
-	h      Host
-	checks []Check
+	ctx       context.Context
+	opts      Options
+	h         Host
+	newLayout bool
+	svc       serviceResult
+	checks    []Check
 }
 
 // add records a check: detail when good, remedy otherwise; a bad check is a
@@ -139,33 +184,60 @@ func (d *diagnosis) tools() {
 		"Optional Go toolchain is broken; lens host tools reinstalls golang", true)
 }
 
-func (d *diagnosis) deployedRevision() string {
-	raw, err := os.ReadFile(d.app(".deployed-revision"))
-	if err != nil {
-		return ""
+// layout says which side of the F-127 redesign the box is on. On the old
+// layout the service account owns the whole Lens home, so root checks none
+// of it: the service half does, as the service.
+func (d *diagnosis) layout() {
+	d.add("layout", d.newLayout, "the Lens home is root's (new layout)",
+		"old layout: the Lens home belongs to the service account, so doctor checks it only as "+d.opts.User+
+			" and root runs nothing from it; migration to the new layout comes in a later release", true)
+}
+
+// readRootFile reads a file in T: only when the trust check passes, without
+// following a symlink or blocking on a FIFO. Anything else reads as missing.
+func (d *diagnosis) readRootFile(path string, limit int64) (string, bool) {
+	if d.h.Trusted(path) != nil {
+		return "", false
 	}
-	return strings.TrimSpace(string(raw))
+	raw, err := readRegular(path, limit)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(raw)), true
 }
 
 // binary replaces the Python release's interpreter + `uv pip check` checks:
 // the release is the binary, so it must exist, run, and identify itself as
-// the revision update.sh stamped into .deployed-revision.
+// the revision update.sh stamped into .deployed-revision. Root runs it only
+// on the new layout, where it is root's (R5); on the old layout the service
+// half runs it as the service.
 func (d *diagnosis) binary() {
 	bin := d.app("bin", "lens")
-	fi, err := d.h.Stat(bin)
-	if err != nil || fi.IsDir || fi.Mode&0o111 == 0 {
-		d.add("binary", false, "", "Run lens rebuild; "+bin+" is missing or not executable", false)
+	if err := d.h.Trusted(bin); err != nil {
+		d.add("binary", false, "", "Run lens rebuild; bin/lens is not a binary only root can change ("+err.Error()+")", false)
 		return
 	}
-	code, out := d.run(bin, "--version")
-	deployed := d.deployedRevision()
-	good := code == 0 && deployed != "" && strings.Contains(out, deployed)
-	remedy := "Run lens rebuild; " + bin + " does not run"
+	deployed, _ := d.readRootFile(d.app(".deployed-revision"), 4096)
+	d.checks = append(d.checks, binaryCheck(d.ctx, d.h, bin, deployed))
+}
+
+// binaryCheck runs bin --version and compares it with the deployed
+// revision. Both halves use it, each on a binary it may run.
+func binaryCheck(ctx context.Context, h Host, bin, deployed string) Check {
+	fi, err := h.Stat(bin)
+	if err != nil || fi.IsDir || fi.Mode&0o111 == 0 {
+		return Check{"binary", StatusFail, "Run lens rebuild; bin/lens is missing or not executable"}
+	}
+	code, out := h.Run(ctx, RunOptions{Timeout: defaultCommandTimeout, Dir: filepath.Dir(filepath.Dir(bin))}, bin, "--version")
+	if code == 0 && deployed != "" && strings.Contains(out, deployed) {
+		return Check{"binary", StatusOK, firstLine(out)}
+	}
+	remedy := "Run lens rebuild; bin/lens does not run"
 	if code == 0 {
 		remedy = fmt.Sprintf("Run lens rebuild; bin/lens reports %q but .deployed-revision is %q",
 			firstLine(out), short(deployed))
 	}
-	d.add("binary", good, firstLine(out), remedy, false)
+	return Check{"binary", StatusFail, remedy}
 }
 
 // assets proves this binary carries the dashboard it serves. A build from a
@@ -193,21 +265,6 @@ func (d *diagnosis) assets() {
 		"This lens binary lacks embedded assets ("+strings.Join(missing, ", ")+"); run lens rebuild", false)
 }
 
-// pythonLeftovers flags the venv a Python release left behind. update.sh
-// retires it after the first healthy Go start, so one that survives means the
-// migration never completed (or a bootstrap re-run predates the Go release).
-func (d *diagnosis) pythonLeftovers() {
-	var found []string
-	for _, name := range []string{".venv", ".venv.old"} {
-		if fi, err := d.h.Stat(d.app(name)); err == nil && fi.IsDir {
-			found = append(found, d.app(name))
-		}
-	}
-	d.add("python-venv", len(found) == 0, "no retired Python virtualenv",
-		"Retired Python virtualenv still present ("+strings.Join(found, ", ")+
-			"); the next successful lens update or lens rebuild removes it", true)
-}
-
 // envReport is what doctor learns from .env: key names and booleans only.
 type envReport struct {
 	Missing   []string
@@ -223,7 +280,15 @@ type envReport struct {
 // booleans; values never leave this function except the two database paths,
 // which are locations, not secrets.
 func inspectEnv(path string) (*envReport, error) {
-	pairs, err := dotenv.ValuesFile(path, false)
+	raw, err := readRegular(path, maxConfigBytes)
+	if err != nil {
+		return nil, err
+	}
+	return inspectEnvBytes(raw)
+}
+
+func inspectEnvBytes(raw []byte) (*envReport, error) {
+	pairs, err := dotenv.Values(strings.NewReader(string(raw)), false)
 	if err != nil {
 		return nil, err
 	}
@@ -261,159 +326,84 @@ func inspectEnv(path string) (*envReport, error) {
 	return r, nil
 }
 
-// ServiceUserCanRead reports whether acct can open a file with fi's owner,
-// group and mode, using the owner → group → other precedence the kernel
-// applies.
-//
-// Doctor runs as root, so a mode of 0600 is not enough. systemd reads
-// EnvironmentFile as root and the dashboard stays up, while each job
-// subprocess runs as the service user and opens .env itself.
-func ServiceUserCanRead(fi FileInfo, acct Account) bool {
-	if fi.UID == acct.UID {
-		return fi.Mode&0o400 != 0
+// rootConfigFile checks one of root's configuration files on the new
+// layout (R9): a regular file in T, owned by root, group the service's
+// primary group, mode 0640, so the service reads it and nobody else does.
+// The service half checks that the service can in fact read it.
+func (d *diagnosis) rootConfigFile(check, name string, required bool) {
+	path := d.app(name)
+	remake := "sudo lens env edit rewrites it root:" + d.opts.User + " 0640"
+	if name != ".env" {
+		remake = "write a fresh one as root, owned root:" + d.opts.User + ", mode 0640"
 	}
-	if fi.GID == acct.GID || containsInt(acct.Groups, fi.GID) {
-		return fi.Mode&0o040 != 0
+	fi, err := d.h.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) && !required {
+		d.add(check, true, name+" not present (defaults)", "", false)
+		return
 	}
-	return fi.Mode&0o004 != 0
-}
-
-func (d *diagnosis) configuration() *envReport {
-	envFile := d.app(".env")
-	fi, err := d.h.Stat(envFile)
 	if err != nil {
-		d.add("configuration", false, "", "Cannot read configuration; run doctor with sudo or restore .env", false)
-		return nil
+		d.add(check, false, "", name+" is missing or unreadable; "+remake, false)
+		return
 	}
-	perm := fi.Mode.Perm()
-	d.add("env-permissions", perm == 0o600 || perm == 0o640, "private", "chmod 600 "+envFile, false)
-	// Mode 0600 owned by root still looks "private" and still crashes every
-	// job: the web process gets the variables from EnvironmentFile, and the
-	// analyzer opens the file as the service user.
+	if err := d.h.Trusted(path); err != nil || fi.IsDir || fi.Mode&fs.ModeType != 0 || fi.UID != 0 {
+		d.add(check, false, "", name+" is not a regular file only root can change; root never takes over a file "+
+			"another account made: move it aside (sudo mv "+path+" "+path+".untrusted), then "+remake, false)
+		return
+	}
 	acct, aerr := d.h.LookupUser(d.opts.User)
-	d.add("env-readable", aerr == nil && ServiceUserCanRead(fi, acct),
-		d.opts.User+" can read .env",
-		fmt.Sprintf("chown %[1]s:%[1]s %[2]s && chmod 600 %[2]s. "+
-			"Jobs run as the service user and load .env themselves. "+
-			"A root-owned 0600 file passes the mode check and crashes every run.", d.opts.User, envFile), false)
-	env, err := inspectEnv(envFile)
-	if err != nil {
-		d.add("configuration", false, "", "Cannot read configuration; run doctor with sudo or restore .env", false)
-		return nil
-	}
-	good := len(env.Missing) == 0 && env.KeyOK && env.ModeOK && env.SessionOK
-	remedy := "lens env edit: check auth mode, signing key, session secret and required credentials"
-	if len(env.Missing) > 0 {
-		remedy += "; missing: " + strings.Join(env.Missing, ", ")
-	}
-	d.add("configuration", good, "auth and API credentials configured", remedy, false)
-	return env
+	d.add(check, aerr == nil && fi.GID == acct.GID && fi.Mode.Perm() == 0o640,
+		"root:"+d.opts.User+" 0640",
+		fmt.Sprintf("%s must be root:%s 0640 (it is gid %d, mode %04o); %s", name, d.opts.User, fi.GID, fi.Mode.Perm(), remake), false)
 }
 
-// authDatabases checks the SQLite files under /var/lib/lens that outlive
-// every release: central auth's allowlist + sessions, and the API tokens.
-// Both hold credentials, so they must belong to the service user and stay
-// private to it.
-func (d *diagnosis) authDatabases(env *envReport) {
-	acct, err := d.h.LookupUser(d.opts.User)
-	if err != nil {
+func (d *diagnosis) serviceAccount() {
+	if _, err := d.h.LookupUser(d.opts.User); err != nil {
 		d.add("service-account", false, "", "Lens service account "+d.opts.User+" missing; rerun bootstrap", false)
-		return
 	}
-	accessDB, tokenDB := d.h.path("/var/lib/lens/access.db"), d.h.path("/var/lib/lens/api_tokens.db")
-	central := false
-	if env != nil {
-		central = env.Central
-		if env.AccessDB != "" {
-			accessDB = env.AccessDB
-		}
-		if env.TokenDB != "" {
-			tokenDB = env.TokenDB
-		}
-	}
-	fi, err := d.h.Stat(accessDB)
-	switch {
-	case err != nil && central:
-		d.add("access-db", false, "",
-			"Central-auth access database missing at "+accessDB+"; lens update (migrate-access-db) creates it", false)
-	case err != nil:
-		d.add("access-db", true, "not used (elcano mode)", "", false)
-	default:
-		d.dbPerms("access-db", accessDB, fi, acct)
-	}
-	fi, err = d.h.Stat(tokenDB)
-	if err != nil {
-		d.add("token-db", true, "no API tokens minted yet", "", false)
-		return
-	}
-	d.dbPerms("token-db", tokenDB, fi, acct)
 }
 
-func (d *diagnosis) dbPerms(name, path string, fi FileInfo, acct Account) {
-	if fi.UID != acct.UID || fi.Mode&0o600 != 0o600 {
-		d.add(name, false, "", fmt.Sprintf("chown %[1]s:%[1]s %[2]s && chmod 600 %[2]s; the service must read and write it", d.opts.User, path), false)
-		return
+// mainPID is lens.service's main process, or 0.
+func (d *diagnosis) mainPID() int {
+	code, pid := d.run("systemctl", "show", "--property=MainPID", "--value", "lens.service")
+	if n, err := strconv.Atoi(pid); code == 0 && err == nil && n > 0 {
+		return n
 	}
-	d.add(name, fi.Mode&0o077 == 0, "owned by "+d.opts.User+", private",
-		"chmod 600 "+path+"; it holds credentials and is readable by other accounts", true)
+	return 0
 }
 
-func (d *diagnosis) service() {
+func (d *diagnosis) service(mainPID int) {
 	code, _ := d.run("systemctl", "is-active", "--quiet", "lens.service")
 	d.add("service", code == 0, "lens.service active", "Inspect lens logs; then lens restart", false)
 	code, status := d.run("curl", "-sS", "--connect-timeout", "2", "--max-time", "5",
 		"-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:8808/health")
 	// Only 200: a 302 to a login page is a live proxy, not a ready Lens.
 	d.add("readiness", code == 0 && status == "200", "/health returns 200", "Readiness failed; inspect lens logs", false)
-	code, pid := d.run("systemctl", "show", "--property=MainPID", "--value", "lens.service")
-	if n, err := strconv.Atoi(pid); code == 0 && err == nil && n > 0 {
-		same := d.h.SameFile(d.h.path("/proc/"+pid+"/exe"), d.app("bin", "lens"))
-		d.add("running-binary", same, "running process is the installed bin/lens",
-			"Run lens restart; the running process is not the installed bin/lens (stale after an update, or still the Python release)", false)
-	}
-}
-
-func (d *diagnosis) release() {
-	src := realDir(d.opts.Src)
-	// Root runs git in the checkout with its hooks and fsmonitor off
-	// (scripts/lib/deploy.sh sets the same for the deploy scripts). That
-	// does not stop every program a checkout's config can name (a filter
-	// driver still runs on `git status`), so on a checkout the service can
-	// write this is no boundary; the fix is a doctor that runs no git.
-	git := []string{"-c", "safe.directory=" + src, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", src}
-	code, head := d.run("git", append(git, "rev-parse", "HEAD")...)
-	deployed := d.deployedRevision()
-	d.add("release", code == 0 && head == deployed, "deployed "+short(head),
-		"Run lens rebuild; source and deployed revision differ or stamp is missing", false)
-	code, dirty := d.run("git", append(git, "status", "--porcelain")...)
-	d.add("checkout", code == 0 && dirty == "", "clean", "Resolve local source changes before lens update", false)
-}
-
-// realDir names dir as git's ownership check sees it: absolute, with every
-// symlink resolved (git compares safe.directory with the checkout's real
-// path, and git before 2.46 literally), as lens_git and version.sh do with
-// cd -P. A dir that cannot be resolved is returned as given, and git then
-// reports it.
-func realDir(dir string) string {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return dir
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return dir
-	}
-	return resolved
-}
-
-func (d *diagnosis) disk() {
-	free, err := d.h.DiskFree(d.opts.App)
-	if err != nil {
-		d.add("disk", false, "", "Application directory is missing or inaccessible", false)
+	if mainPID == 0 {
 		return
 	}
-	d.add("disk", free >= 2<<30, fmt.Sprintf("%.1f GiB available", float64(free)/(1<<30)),
-		"Less than 2 GiB free; inspect run outputs and Podman storage", false)
+	if !d.newLayout {
+		d.fromService("running-binary")
+		return
+	}
+	bin := d.app("bin", "lens")
+	if err := d.h.Trusted(bin); err != nil {
+		// Never stat a bin/lens another account can change: a link to the
+		// running process would pass, and one into a hung mount would
+		// block root.
+		d.add("running-binary", false, "", "Cannot compare the running process with bin/lens: it is not a binary only root can change ("+
+			err.Error()+"); run lens rebuild", false)
+		return
+	}
+	d.checks = append(d.checks, runningBinaryCheck(d.h, mainPID, bin))
+}
+
+// runningBinaryCheck compares the service's running process with bin.
+func runningBinaryCheck(h Host, pid int, bin string) Check {
+	if h.SameFile(h.path("/proc/"+strconv.Itoa(pid)+"/exe"), bin) {
+		return Check{"running-binary", StatusOK, "running process is the installed bin/lens"}
+	}
+	return Check{"running-binary", StatusFail,
+		"Run lens restart; the running process is not the installed bin/lens (stale after an update, or still the Python release)"}
 }
 
 func (d *diagnosis) osSupport() {
@@ -438,36 +428,15 @@ func (d *diagnosis) osSupport() {
 	d.add("os-support", days >= 30, "support ends "+end, "OS support ends "+end+"; plan lens host upgrade", true)
 }
 
-// podman probes rootless Podman exactly as a deep scrape uses it: as the
-// service user, with its HOME and runtime dir, from a directory it can read
-// (runuser keeps the caller's cwd, and root's home is unreadable to lens).
-func (d *diagnosis) podman() {
+// podmanPrerequisites checks what update.sh heals for rootless Podman, in
+// root's own system files: subordinate id ranges (image unpack fails with
+// "insufficient UIDs or GIDs" without them) and lingering (keeps
+// /run/user/<uid>, podman's runtime root, alive for the service). The
+// service half probes Podman itself.
+func (d *diagnosis) podmanPrerequisites() {
 	if !d.h.LookPath("podman") {
-		d.add("podman", false, "", "Optional container scraping unavailable; install Podman with bootstrap", true)
 		return
 	}
-	acct, err := d.h.LookupUser(d.opts.User)
-	if err != nil {
-		d.add("podman", false, "", "Lens service account missing; rerun bootstrap", false)
-		return
-	}
-	podman := func(timeout time.Duration, args ...string) int {
-		var argv []string
-		if d.h.Geteuid() == 0 {
-			argv = append(argv, "runuser", "-u", d.opts.User, "--")
-		}
-		argv = append(argv, "env", "HOME="+d.opts.App, "XDG_RUNTIME_DIR=/run/user/"+strconv.Itoa(acct.UID), "podman")
-		argv = append(argv, args...)
-		code, _ := d.h.Run(d.ctx, RunOptions{Timeout: timeout, Dir: d.opts.App}, argv[0], argv[1:]...)
-		return code
-	}
-	works := podman(20*time.Second, "info") == 0
-	d.add("podman", works, "service-user rootless Podman works",
-		"Check subuid/subgid, lingering and lens user's Podman; rerun bootstrap", true)
-
-	// The prerequisites update.sh heals: subordinate id ranges (image unpack
-	// fails with "insufficient UIDs or GIDs" without them) and lingering
-	// (keeps /run/user/<uid>, podman's runtime root, alive for the service).
 	var missing []string
 	for _, f := range []string{"/etc/subuid", "/etc/subgid"} {
 		if !hasUserEntry(d.h.path(f), d.opts.User) {
@@ -479,16 +448,6 @@ func (d *diagnosis) podman() {
 	}
 	d.add("podman-rootless", len(missing) == 0, "subuid/subgid ranges and lingering configured",
 		"Rootless Podman prerequisites missing ("+strings.Join(missing, ", ")+"); lens update adds them", true)
-	if !works {
-		return
-	}
-	image := strings.TrimSpace(os.Getenv("LENS_DEEP_SCRAPE_IMAGE"))
-	if image == "" {
-		image = config.Load(d.app("config.json")).DeepScrapeImage
-	}
-	d.add("chrome-image", podman(defaultCommandTimeout, "image", "exists", image) == 0,
-		image+" present",
-		image+" is not pre-pulled; the first deep scrape downloads it (~1 GB). lens update pre-pulls it", true)
 }
 
 func (d *diagnosis) firecrawl() {
@@ -537,11 +496,29 @@ func (d *diagnosis) caddy() {
 	d.caddyGlobalOptions()
 }
 
+// caddyRemedy is how to apply bootstrap's Caddy global options now: run
+// bootstrap's helper from the current release and restart Caddy (with the
+// admin API off there is no `caddy reload`). Root sources the helper only
+// from a release only root can change (R5), so on a box without one (the
+// old layout, where the checkout and the home are the service's) the remedy
+// is the update that applies the same options, and no command at all.
+//
+// The helper exits 3 when the global block has a hand-written `servers`
+// option without `protocols` (it leaves that alone but still writes
+// `admin off`), so the command carries on to the restart on 3 as well.
+func (d *diagnosis) caddyRemedy() string {
+	helper := d.app("current", "scripts", "lib", "caddy-site.sh")
+	if !d.newLayout || d.h.Trusted(helper) != nil {
+		return "run lens update, which applies bootstrap's global options and restarts Caddy"
+	}
+	return "run: bash -c '. " + helper +
+		" && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart"
+}
+
 // caddyGlobalOptions checks the two options bootstrap writes into the
 // global block of /etc/caddy/Caddyfile, and `lens update` adds on its next
 // run, so a box bootstrapped before either existed lacks it until it is
-// updated or an operator runs the remedy (bootstrap's helper, then a
-// restart: with the admin API off there is no `caddy reload`):
+// updated or an operator runs the remedy (caddyRemedy):
 //
 //   - caddy-http3: HTTP/3 on means Caddy advertises it (Alt-Svc h3) on UDP
 //     443, which bootstrap's firewall (the https service: TCP 443) never
@@ -552,17 +529,12 @@ func (d *diagnosis) caddy() {
 //     Caddyfile saying `admin off` is not enough: the Caddy that is running
 //     read its config before the edit until it is restarted, so the check
 //     also asks whether anything still answers on localhost:2019.
-//
-// The helper exits 3 when the global block has a hand-written `servers`
-// option without `protocols` (it leaves that alone but still writes
-// `admin off`), so the remedy carries on to the restart on 3 as well.
 func (d *diagnosis) caddyGlobalOptions() {
 	raw, err := os.ReadFile(d.h.path("/etc/caddy/Caddyfile"))
 	if err != nil {
 		return
 	}
-	remedy := "run: bash -c '. " + filepath.Join(d.opts.Src, "scripts/lib/caddy-site.sh") +
-		" && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart"
+	remedy := d.caddyRemedy()
 	protocols, ok := caddyGlobalOption(string(raw), "protocols")
 	good := ok && !strings.Contains(" "+protocols+" ", " h3 ")
 	d.add("caddy-http3", good, "HTTP/3 off (protocols "+protocols+")",
@@ -622,69 +594,6 @@ func (d *diagnosis) publicTLS() {
 	d.add("public-tls", code == 0 && status == "200", "HTTPS readiness and certificate valid", "Check DNS, Caddy and public TLS", false)
 }
 
-// managedFiles checks the upload/output/spool tree the service writes. A
-// root-owned directory (an operator's manual copy) makes every upload or job
-// fail while the dashboard itself looks healthy.
-func (d *diagnosis) managedFiles() {
-	acct, err := d.h.LookupUser(d.opts.User)
-	if err != nil {
-		return
-	}
-	var missing, foreign []string
-	for _, sub := range []string{"", "inputs", "outputs", "spool"} {
-		p := d.app("managed-files", sub)
-		fi, err := d.h.Stat(p)
-		switch {
-		case err != nil:
-			missing = append(missing, p)
-		case !fi.IsDir || fi.UID != acct.UID:
-			foreign = append(foreign, p)
-		}
-	}
-	if len(foreign) > 0 {
-		d.add("managed-files", false, "",
-			fmt.Sprintf("chown -R %[1]s:%[1]s %[2]s; not owned by %[1]s: %[3]s", d.opts.User, d.app("managed-files"), strings.Join(foreign, ", ")), false)
-		return
-	}
-	d.add("managed-files", len(missing) == 0, "inputs, outputs and spool owned by "+d.opts.User,
-		"Missing "+strings.Join(missing, ", ")+"; the service creates them on start (lens restart)", true)
-}
-
-// jobs reports the dashboard queue, the idle check before an update or
-// restart (production-support: no running/queued jobs in _jobs.json). Active
-// jobs are not a fault, so this stays ok and says what is in flight.
-func (d *diagnosis) jobs() {
-	raw, err := os.ReadFile(d.app("managed-files", "outputs", "_jobs.json"))
-	if errors.Is(err, fs.ErrNotExist) {
-		d.add("jobs", true, "idle (no job state yet)", "", false)
-		return
-	}
-	var state struct {
-		Jobs []struct {
-			Status string `json:"status"`
-		} `json:"jobs"`
-	}
-	if err != nil || json.Unmarshal(raw, &state) != nil {
-		d.add("jobs", false, "", "managed-files/outputs/_jobs.json is unreadable or corrupt; the dashboard will start with an empty queue", true)
-		return
-	}
-	counts := map[string]int{}
-	for _, j := range state.Jobs {
-		s := strings.ToLower(strings.TrimSpace(j.Status))
-		if s == "" {
-			s = "queued"
-		}
-		counts[s]++
-	}
-	active := counts["running"] + counts["cancelling"] + counts["queued"]
-	detail := "idle (no running or queued jobs)"
-	if active > 0 {
-		detail = fmt.Sprintf("active: %d running, %d queued (pauses and resumes across lens update/restart)",
-			counts["running"]+counts["cancelling"], counts["queued"])
-	}
-	d.add("jobs", true, detail, "", false)
-}
-
 func (d *diagnosis) optionalTools() {
 	for _, name := range []string{"node", "npm"} {
 		if d.h.LookPath(name) {
@@ -730,13 +639,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		return 2
 	}
 	opts := Options{
-		// Cleaned as opscli and the deploy scripts do, so the paths in
-		// remedies never carry a trailing slash (which makes chown -R and
-		// rsync follow a symlink at the end).
+		// Cleaned as opscli and the deploy scripts do. Doctor no longer
+		// reads LENS_SRC_DIR: it never runs git or names the checkout.
 		App:       filepath.Clean(firstNonEmpty(getenv("LENS_APP_DIR"), "/opt/lens")),
-		Src:       filepath.Clean(firstNonEmpty(getenv("LENS_SRC_DIR"), "/opt/lens-src")),
 		User:      firstNonEmpty(getenv("APP_USER"), getenv("LENS_APP_USER"), "lens"),
 		PublicURL: *publicURL,
+		Image:     strings.TrimSpace(getenv("LENS_DEEP_SCRAPE_IMAGE")),
 	}
 	checks := diagnose(ctx, opts, h)
 	failed := false
@@ -783,15 +691,6 @@ func short(rev string) string {
 		return rev[:12]
 	}
 	return rev
-}
-
-func containsInt(list []int, v int) bool {
-	for _, x := range list {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }
 
 // hasUserEntry reports whether an /etc/subuid-style file has a line for user.

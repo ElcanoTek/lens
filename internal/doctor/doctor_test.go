@@ -19,7 +19,9 @@ import (
 	"time"
 )
 
-// fakeHost is a machine where nothing exists unless a test says so.
+// fakeHost is a machine where nothing exists unless a test says so. Its
+// Lens home is on the old layout unless trusted says otherwise, and its
+// service half runs in-process (serviceMain), as the test's own user.
 type fakeHost struct {
 	mu    sync.Mutex
 	calls [][]string
@@ -28,10 +30,21 @@ type fakeHost struct {
 	look  map[string]bool
 	euid  int
 	acct  *Account
+	// trusted stands in for trust.Check; nil trusts nothing.
+	trusted func(path string) error
+	// lstat overrides Lstat for the paths it lists.
+	lstat map[string]FileInfo
+	// svcUID is the service half's uid (default: the test's own).
+	svcUID *int
+	// runtime is XDG_RUNTIME_DIR as the runner would give the service half.
+	runtime string
+	// service replaces the in-process service half.
+	service     func(args []string) ([]byte, error)
+	serviceArgs []string
 }
 
 func (f *fakeHost) host(root string) Host {
-	return Host{
+	h := Host{
 		Run: func(_ context.Context, opts RunOptions, name string, args ...string) (int, string) {
 			argv := append([]string{name}, args...)
 			f.mu.Lock()
@@ -51,9 +64,60 @@ func (f *fakeHost) host(root string) Host {
 			}
 			return *f.acct, nil
 		},
+		Lstat: func(path string) (FileInfo, error) {
+			if fi, ok := f.lstat[path]; ok {
+				return fi, nil
+			}
+			return lstatFile(path)
+		},
+		Trusted: func(path string) error {
+			if f.trusted != nil {
+				return f.trusted(path)
+			}
+			return errors.New("not root's")
+		},
 		DiskFree: func(string) (uint64, error) { return 100 << 30, nil },
 		Now:      func() time.Time { return time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC) },
 		Root:     root,
+	}
+	svc := h
+	svc.Geteuid = func() int {
+		if f.svcUID != nil {
+			return *f.svcUID
+		}
+		return os.Geteuid()
+	}
+	h.Service = func(ctx context.Context, _ Options, args []string) ([]byte, error) {
+		f.mu.Lock()
+		f.serviceArgs = args
+		f.mu.Unlock()
+		if f.service != nil {
+			return f.service(args)
+		}
+		var out, stderr bytes.Buffer
+		getenv := func(k string) string {
+			if k == "XDG_RUNTIME_DIR" {
+				return f.runtime
+			}
+			return ""
+		}
+		if code := serviceMain(ctx, args, getenv, &out, &stderr, svc); code != 0 {
+			return nil, fmt.Errorf("exit %d: %s", code, stderr.String())
+		}
+		return out.Bytes(), nil
+	}
+	return h
+}
+
+// trustUnder makes every existing path under dir root-trusted: the Lens home
+// on the new layout.
+func trustUnder(dir string) func(string) error {
+	return func(path string) error {
+		if path != dir && !strings.HasPrefix(path, dir+"/") {
+			return errors.New("not root's")
+		}
+		_, err := os.Lstat(path)
+		return err
 	}
 }
 
@@ -107,7 +171,7 @@ func TestInspectEnvNeverExecutesOrDisclosesValues(t *testing.T) {
 	f := &fakeHost{acct: selfAccount()}
 	var out bytes.Buffer
 	code := run(context.Background(), []string{"--json"}, &out, &bytes.Buffer{},
-		mapEnv(map[string]string{"LENS_APP_DIR": dir, "LENS_SRC_DIR": dir}), f.host(t.TempDir()), Diagnose)
+		mapEnv(map[string]string{"LENS_APP_DIR": dir}), f.host(t.TempDir()), Diagnose)
 	if code != 1 {
 		t.Fatalf("exit = %d, want 1 (broken install)", code)
 	}
@@ -145,12 +209,30 @@ func TestInspectEnvModes(t *testing.T) {
 	}
 }
 
+func diagnose(f *fakeHost, app, root string) map[string]Check {
+	return byName(Diagnose(context.Background(), Options{App: app, User: "lens"}, f.host(root)))
+}
+
 func TestBrokenInstallReportsWithoutCrashingOrRepairs(t *testing.T) {
 	f := &fakeHost{}
 	dir := t.TempDir()
-	checks := byName(Diagnose(context.Background(),
-		Options{App: filepath.Join(dir, "missing"), Src: filepath.Join(dir, "src"), User: "lens"}, f.host(dir)))
-	for _, name := range []string{"readiness", "configuration", "binary", "release"} {
+	checks := diagnose(f, filepath.Join(dir, "missing"), dir)
+	for _, name := range []string{"readiness", "service-checks"} {
+		if checks[name].Status != StatusFail {
+			t.Errorf("%s = %+v, want fail", name, checks[name])
+		}
+	}
+	// The service half starts in the home, so a missing one is reported as
+	// such instead of as a service half that would not start.
+	if c := checks["service-checks"]; !strings.Contains(c.Detail, "the Lens home is missing; rerun bootstrap") {
+		t.Errorf("service-checks = %+v", c)
+	}
+	if f.serviceArgs != nil {
+		t.Errorf("the service half was started without a home: %v", f.serviceArgs)
+	}
+	// With a home, the release and configuration checks run and fail.
+	checks = diagnose(f, dir, dir)
+	for _, name := range []string{"configuration", "binary", "env-readable"} {
 		if checks[name].Status != StatusFail {
 			t.Errorf("%s = %+v, want fail", name, checks[name])
 		}
@@ -179,43 +261,52 @@ func TestExecRunnerTimeoutIsAFailure(t *testing.T) {
 	}
 }
 
-func TestPodmanProbeUsesServiceHomeNotRootCwd(t *testing.T) {
+// The podman probe is the service half's: podman itself, as the service
+// (the runner already switched to it, so no runuser), from the Lens home,
+// and never without the service's runtime directory.
+func TestPodmanProbeRunsInTheServiceHalfFromItsHome(t *testing.T) {
 	app := t.TempDir()
-	f := &fakeHost{euid: 0, acct: selfAccount(), look: map[string]bool{"podman": true}}
+	f := &fakeHost{euid: 0, acct: selfAccount(), look: map[string]bool{"podman": true}, runtime: "/run/user/990"}
 	f.run = func(opts RunOptions, argv []string) (int, string) {
-		if contains(argv, "podman") && opts.Dir == app {
+		if argv[0] == "podman" && opts.Dir == app {
 			return 0, ""
-		}
-		if contains(argv, "podman") {
-			return 125, ""
 		}
 		return 127, ""
 	}
-	checks := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))
+	checks := diagnose(f, app, t.TempDir())
 	if checks["podman"].Status != StatusOK {
 		t.Fatalf("podman = %+v", checks["podman"])
 	}
-	var probe []string
 	for _, argv := range f.calls {
-		if contains(argv, "podman") {
-			probe = argv
-			break
+		if contains(argv, "runuser") || (contains(argv, "podman") && argv[0] != "podman") {
+			t.Fatalf("podman probed through %v", argv)
 		}
-	}
-	if strings.Join(probe[:4], " ") != "runuser -u lens --" {
-		t.Fatalf("probe = %v", probe)
 	}
 	// The image probe runs only once podman works, and the same way.
 	if checks["chrome-image"].Status != StatusOK || !strings.Contains(checks["chrome-image"].Detail, "standalone-chrome") {
 		t.Fatalf("chrome-image = %+v", checks["chrome-image"])
+	}
+
+	// Without /run/user/<uid> podman would record a /tmp run root that
+	// breaks every later call: it is not started at all.
+	f = &fakeHost{euid: 0, acct: selfAccount(), look: map[string]bool{"podman": true}}
+	f.run = func(RunOptions, []string) (int, string) { return 0, "" }
+	checks = diagnose(f, app, t.TempDir())
+	if c := checks["podman"]; c.Status != StatusWarn || !strings.Contains(c.Detail, "runtime directory") {
+		t.Fatalf("podman without a runtime dir = %+v", c)
+	}
+	for _, argv := range f.calls {
+		if argv[0] == "podman" {
+			t.Fatalf("podman ran without a runtime directory: %v", argv)
+		}
 	}
 }
 
 func TestPodmanRootlessPrerequisites(t *testing.T) {
 	root := t.TempDir()
 	app := t.TempDir()
-	f := &fakeHost{euid: 1000, acct: selfAccount(), look: map[string]bool{"podman": true}}
-	checks := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(root)))
+	f := &fakeHost{euid: 1000, acct: selfAccount(), look: map[string]bool{"podman": true}, runtime: "/run/user/990"}
+	checks := diagnose(f, app, root)
 	if c := checks["podman-rootless"]; c.Status != StatusWarn || !strings.Contains(c.Detail, "/etc/subuid") {
 		t.Fatalf("podman-rootless = %+v", c)
 	}
@@ -225,8 +316,7 @@ func TestPodmanRootlessPrerequisites(t *testing.T) {
 	writeFile(t, filepath.Join(root, "etc/subuid"), "lens:200000:65536\n", 0o644)
 	writeFile(t, filepath.Join(root, "etc/subgid"), "lens:200000:65536\n", 0o644)
 	writeFile(t, filepath.Join(root, "var/lib/systemd/linger/lens"), "", 0o644)
-	checks = byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(root)))
-	if c := checks["podman-rootless"]; c.Status != StatusOK {
+	if c := diagnose(f, app, root)["podman-rootless"]; c.Status != StatusOK {
 		t.Fatalf("podman-rootless = %+v", c)
 	}
 }
@@ -286,7 +376,7 @@ func TestLoginRedirectIsNotReadiness(t *testing.T) {
 	}
 	dir := t.TempDir()
 	checks := byName(Diagnose(context.Background(),
-		Options{App: dir, Src: dir, User: "lens", PublicURL: "https://lens.example.com"}, f.host(dir)))
+		Options{App: dir, User: "lens", PublicURL: "https://lens.example.com"}, f.host(dir)))
 	for _, name := range []string{"readiness", "public-tls"} {
 		if checks[name].Status != StatusFail {
 			t.Errorf("%s = %+v, want fail", name, checks[name])
@@ -294,39 +384,25 @@ func TestLoginRedirectIsNotReadiness(t *testing.T) {
 	}
 }
 
-func TestServiceUserCanRead(t *testing.T) {
-	lensAcct := Account{UID: 987, GID: 987}
-	cases := []struct {
-		name string
-		fi   FileInfo
-		acct Account
-		want bool
-	}{
-		{"root-owned private", FileInfo{Mode: 0o600, UID: 0, GID: 0}, lensAcct, false},
-		{"owned private", FileInfo{Mode: 0o600, UID: 987, GID: 987}, lensAcct, true},
-		{"root owner, lens group 0640", FileInfo{Mode: 0o640, UID: 0, GID: 987}, lensAcct, true},
-		{"owner without read bit", FileInfo{Mode: 0o044, UID: 987, GID: 987}, lensAcct, false},
-		{"supplementary group", FileInfo{Mode: 0o640, UID: 0, GID: 50}, Account{UID: 987, GID: 987, Groups: []int{50}}, true},
-		{"world readable", FileInfo{Mode: 0o604, UID: 0, GID: 0}, lensAcct, true},
-	}
-	for _, tc := range cases {
-		if got := ServiceUserCanRead(tc.fi, tc.acct); got != tc.want {
-			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
+// The service reads .env itself: a file it cannot open fails env-readable
+// even when the mode looks private, and the remedy is not a root chown.
 func TestFlagsEnvTheServiceUserCannotRead(t *testing.T) {
 	dir := t.TempDir()
-	env := filepath.Join(dir, ".env")
-	writeFile(t, env, "OPENROUTER_API_KEY=x\n", 0o600)
-	f := &fakeHost{acct: &Account{UID: os.Getuid() + 1, GID: os.Getgid() + 1}}
-	checks := byName(Diagnose(context.Background(), Options{App: dir, Src: dir, User: "lens"}, f.host(dir)))
-	if c := checks["env-readable"]; c.Status != StatusFail || !strings.Contains(c.Detail, "chown lens:lens "+env) {
-		t.Fatalf("env-readable = %+v", c)
+	writeFile(t, filepath.Join(dir, ".env"), "OPENROUTER_API_KEY=x\n", 0o600)
+	if err := os.Chmod(filepath.Join(dir, ".env"), 0); err != nil {
+		t.Fatal(err)
 	}
-	if checks["env-permissions"].Status != StatusOK {
-		t.Fatalf("env-permissions = %+v", checks["env-permissions"])
+	checks := diagnose(&fakeHost{acct: selfAccount()}, dir, dir)
+	// The mode check holds whoever runs the test.
+	if c := checks["env-permissions"]; c.Status != StatusFail {
+		t.Fatalf("env-permissions (mode 0000 on the old layout) = %+v", c)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode-0000 file, so env-readable passes as root")
+	}
+	if c := checks["env-readable"]; c.Status != StatusFail || !strings.Contains(c.Detail, "permission denied") ||
+		!strings.Contains(c.Detail, "sudo lens env edit") || strings.Contains(c.Detail, "chown") {
+		t.Fatalf("env-readable = %+v", c)
 	}
 }
 
@@ -347,7 +423,7 @@ func TestSSHDPasswordWarning(t *testing.T) {
 			return 127, ""
 		}
 		dir := t.TempDir()
-		c := byName(Diagnose(context.Background(), Options{App: dir, Src: dir, User: "lens"}, f.host(dir)))["sshd-passwords"]
+		c := diagnose(f, dir, dir)["sshd-passwords"]
 		if c.Status != tc.status {
 			t.Fatalf("%q: %+v", tc.effective, c)
 		}
@@ -361,7 +437,7 @@ func TestSSHDCheckSkippedWhenNotRoot(t *testing.T) {
 	f := &fakeHost{euid: 1000, look: map[string]bool{"sshd": true}}
 	f.run = func(RunOptions, []string) (int, string) { return 0, "passwordauthentication yes" }
 	dir := t.TempDir()
-	if _, ok := byName(Diagnose(context.Background(), Options{App: dir, Src: dir, User: "lens"}, f.host(dir)))["sshd-passwords"]; ok {
+	if _, ok := diagnose(f, dir, dir)["sshd-passwords"]; ok {
 		t.Fatal("sshd-passwords reported without root")
 	}
 }
@@ -373,75 +449,91 @@ func goRelease(t *testing.T, app, rev string) {
 	writeFile(t, filepath.Join(app, ".deployed-revision"), rev+"\n", 0o644)
 }
 
+// The release binary must run and report the deployed revision. On the new
+// layout root runs it (it is root's); on the old layout only the service
+// half does, as the service.
 func TestBinaryMatchesDeployedRevision(t *testing.T) {
 	rev := strings.Repeat("ab", 20)
-	for _, tc := range []struct {
-		name, version, status string
-	}{
-		{"match", "lens v1 (" + rev + ")", StatusOK},
-		{"stale", "lens v0 (" + strings.Repeat("cd", 20) + ")", StatusFail},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			app := t.TempDir()
-			goRelease(t, app, rev)
-			f := &fakeHost{}
-			f.run = func(_ RunOptions, argv []string) (int, string) {
-				if argv[0] == filepath.Join(app, "bin/lens") && argv[1] == "--version" {
-					return 0, tc.version
+	for _, layout := range []string{"old", "new"} {
+		for _, tc := range []struct {
+			name, version, status string
+		}{
+			{"match", "lens v1 (" + rev + ")", StatusOK},
+			{"stale", "lens v0 (" + strings.Repeat("cd", 20) + ")", StatusFail},
+		} {
+			t.Run(layout+"/"+tc.name, func(t *testing.T) {
+				app := t.TempDir()
+				goRelease(t, app, rev)
+				f := &fakeHost{}
+				if layout == "new" {
+					f.trusted = trustUnder(app)
 				}
-				if argv[0] == "git" && contains(argv, "rev-parse") {
-					return 0, rev
+				f.run = func(_ RunOptions, argv []string) (int, string) {
+					if argv[0] == filepath.Join(app, "bin/lens") && argv[1] == "--version" {
+						return 0, tc.version
+					}
+					return 127, ""
 				}
-				return 127, ""
-			}
-			checks := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))
-			if checks["binary"].Status != tc.status {
-				t.Fatalf("binary = %+v", checks["binary"])
-			}
-			if checks["release"].Status != StatusOK {
-				t.Fatalf("release = %+v", checks["release"])
-			}
-		})
+				checks := diagnose(f, app, t.TempDir())
+				if checks["binary"].Status != tc.status {
+					t.Fatalf("binary = %+v", checks["binary"])
+				}
+				if _, ok := checks["release"]; ok {
+					t.Fatal("doctor still reports a git release check")
+				}
+			})
+		}
 	}
 }
 
 func TestRunningBinaryAndAssets(t *testing.T) {
-	app := t.TempDir()
-	root := t.TempDir()
-	goRelease(t, app, "rev")
-	if err := os.MkdirAll(filepath.Join(root, "proc/42"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(app, "bin/lens"), filepath.Join(root, "proc/42/exe")); err != nil {
-		t.Fatal(err)
-	}
-	f := &fakeHost{}
-	f.run = func(_ RunOptions, argv []string) (int, string) {
-		if argv[0] == "systemctl" && contains(argv, "--property=MainPID") {
-			return 0, "42"
-		}
-		return 127, ""
-	}
-	checks := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(root)))
-	if checks["running-binary"].Status != StatusOK {
-		t.Fatalf("running-binary = %+v", checks["running-binary"])
-	}
-	if checks["assets"].Status != StatusOK {
-		t.Fatalf("assets = %+v", checks["assets"])
+	for _, layout := range []string{"old", "new"} {
+		t.Run(layout, func(t *testing.T) {
+			app := t.TempDir()
+			root := t.TempDir()
+			goRelease(t, app, "rev")
+			if err := os.MkdirAll(filepath.Join(root, "proc/42"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(app, "bin/lens"), filepath.Join(root, "proc/42/exe")); err != nil {
+				t.Fatal(err)
+			}
+			f := &fakeHost{}
+			if layout == "new" {
+				f.trusted = trustUnder(app)
+			}
+			f.run = func(_ RunOptions, argv []string) (int, string) {
+				if argv[0] == "systemctl" && contains(argv, "--property=MainPID") {
+					return 0, "42"
+				}
+				return 127, ""
+			}
+			checks := diagnose(f, app, root)
+			if checks["running-binary"].Status != StatusOK {
+				t.Fatalf("running-binary = %+v", checks["running-binary"])
+			}
+			if checks["assets"].Status != StatusOK {
+				t.Fatalf("assets = %+v", checks["assets"])
+			}
+			// Only the old layout hands the pid to the service half.
+			if got := contains(f.serviceArgs, "--main-pid"); got != (layout == "old") {
+				t.Fatalf("service args = %v", f.serviceArgs)
+			}
+		})
 	}
 }
 
 func TestPythonVenvLeftoverIsAdvisory(t *testing.T) {
 	app := t.TempDir()
 	f := &fakeHost{}
-	if c := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(app)))["python-venv"]; c.Status != StatusOK {
+	if c := diagnose(f, app, app)["python-venv"]; c.Status != StatusOK {
 		t.Fatalf("python-venv = %+v", c)
 	}
 	if err := os.MkdirAll(filepath.Join(app, ".venv/bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	c := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(app)))["python-venv"]
-	if c.Status != StatusWarn || !strings.Contains(c.Detail, ".venv") {
+	c := diagnose(f, app, app)["python-venv"]
+	if c.Status != StatusWarn || !strings.Contains(c.Detail, ".venv") || strings.Contains(c.Detail, app) {
 		t.Fatalf("python-venv = %+v", c)
 	}
 }
@@ -451,13 +543,11 @@ func TestAuthDatabases(t *testing.T) {
 	app := t.TempDir()
 	db := filepath.Join(t.TempDir(), "access.db")
 	writeFile(t, filepath.Join(app, ".env"), "LENS_AUTH_MODE=central\nOPENROUTER_API_KEY=a\nAUTH_SIGNING_PUBKEY="+key+
-		"\nLENS_ACCESS_DB="+db+"\n", 0o600)
+		"\nLENS_ACCESS_DB="+db+"\nLENS_API_TOKEN_DB=data/api_tokens.db\n", 0o600)
 	f := &fakeHost{acct: selfAccount()}
-	diag := func() map[string]Check {
-		return byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))
-	}
+	diag := func() map[string]Check { return diagnose(f, app, t.TempDir()) }
 	c := diag()
-	if c["access-db"].Status != StatusFail || !strings.Contains(c["access-db"].Detail, db) {
+	if c["access-db"].Status != StatusFail || !strings.Contains(c["access-db"].Detail, "missing") {
 		t.Fatalf("access-db = %+v", c["access-db"])
 	}
 	if c["token-db"].Status != StatusOK {
@@ -471,8 +561,14 @@ func TestAuthDatabases(t *testing.T) {
 	if c := diag()["access-db"]; c.Status != StatusOK {
 		t.Fatalf("private access-db = %+v", c)
 	}
-	f.acct = &Account{UID: os.Getuid() + 1}
-	if c := diag()["access-db"]; c.Status != StatusFail || !strings.Contains(c.Detail, "chown lens:lens "+db) {
+	// A relative path is the service's, resolved against the Lens home.
+	writeFile(t, filepath.Join(app, "data/api_tokens.db"), "", 0o640)
+	if c := diag()["token-db"]; c.Status != StatusWarn {
+		t.Fatalf("group-readable relative token-db = %+v", c)
+	}
+	other := os.Geteuid() + 1
+	f.svcUID = &other
+	if c := diag()["access-db"]; c.Status != StatusFail || strings.Contains(c.Detail, "chown") || strings.Contains(c.Detail, db) {
 		t.Fatalf("foreign access-db = %+v", c)
 	}
 }
@@ -480,9 +576,7 @@ func TestAuthDatabases(t *testing.T) {
 func TestManagedFilesAndJobs(t *testing.T) {
 	app := t.TempDir()
 	f := &fakeHost{acct: selfAccount()}
-	diag := func() map[string]Check {
-		return byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(t.TempDir())))
-	}
+	diag := func() map[string]Check { return diagnose(f, app, t.TempDir()) }
 	c := diag()
 	if c["managed-files"].Status != StatusWarn || c["jobs"].Status != StatusOK {
 		t.Fatalf("empty box: managed-files=%+v jobs=%+v", c["managed-files"], c["jobs"])
@@ -505,8 +599,10 @@ func TestManagedFilesAndJobs(t *testing.T) {
 	if j := diag()["jobs"]; j.Status != StatusWarn {
 		t.Fatalf("corrupt jobs = %+v", j)
 	}
-	f.acct = &Account{UID: os.Getuid() + 1}
-	if m := diag()["managed-files"]; m.Status != StatusFail || !strings.Contains(m.Detail, "chown -R lens:lens") {
+	other := os.Geteuid() + 1
+	f.svcUID = &other
+	if m := diag()["managed-files"]; m.Status != StatusFail || strings.Contains(m.Detail, "chown") ||
+		!strings.Contains(m.Detail, "managed-files is a directory owned by uid") {
 		t.Fatalf("foreign managed-files = %+v", m)
 	}
 }
@@ -525,7 +621,7 @@ func TestOSSupportAndFirecrawlAndCockpit(t *testing.T) {
 		}
 		return 127, ""
 	}
-	c := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(root)))
+	c := diagnose(f, app, root)
 	if c["os-support"].Status != StatusWarn || !strings.Contains(c["os-support"].Detail, "2026-11-01") {
 		t.Fatalf("os-support = %+v", c["os-support"])
 	}
@@ -536,7 +632,7 @@ func TestOSSupportAndFirecrawlAndCockpit(t *testing.T) {
 		t.Fatalf("cockpit = %+v", c["cockpit"])
 	}
 	writeFile(t, filepath.Join(root, "etc/os-release"), "SUPPORT_END=2027-06-01\n", 0o644)
-	if c := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(root)))["os-support"]; c.Status != StatusOK {
+	if c := diagnose(f, app, root)["os-support"]; c.Status != StatusOK {
 		t.Fatalf("os-support = %+v", c)
 	}
 }
@@ -550,7 +646,7 @@ func TestDoctorDoesNotRequireGoOrMake(t *testing.T) {
 		"dnf":       true,
 		"systemctl": true,
 	}}
-	checks := byName(Diagnose(context.Background(), Options{App: app, Src: app, User: "lens"}, f.host(app)))
+	checks := diagnose(f, app, app)
 	if _, hasMake := checks["make"]; hasMake {
 		t.Fatalf("doctor must not require make on a signed-release box: %+v", checks["make"])
 	}
@@ -572,9 +668,19 @@ func mapEnv(m map[string]string) func(string) string {
 	return func(k string) string { return m[k] }
 }
 
+// caddyHost is a new-layout box whose current release carries bootstrap's
+// Caddy helper, so the remedy can run it.
+func caddyHost(t *testing.T, caddyfile string) (*fakeHost, string, string) {
+	t.Helper()
+	root, app := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), caddyfile, 0o644)
+	writeFile(t, filepath.Join(app, "current/scripts/lib/caddy-site.sh"), "", 0o644)
+	return &fakeHost{look: map[string]bool{"caddy": true, "curl": true}, trusted: trustUnder(app)}, app, root
+}
+
 // TestCaddyHTTP3Warning — bootstrap opens only TCP 443, so a Caddyfile whose
 // global block does not limit protocols to h1 h2 is a warning whose remedy
-// runs bootstrap's helper and reloads Caddy.
+// runs bootstrap's helper from the current release and restarts Caddy.
 func TestCaddyHTTP3Warning(t *testing.T) {
 	stock := "http:// {\n\tfile_server\n}\n"
 	for _, tc := range []struct{ name, caddyfile, status string }{
@@ -585,18 +691,36 @@ func TestCaddyHTTP3Warning(t *testing.T) {
 		{"protocols outside the global block", "{\n\temail ops@example.org\n}\n\nsite {\n\tprotocols h1 h2\n}\n", StatusWarn},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), tc.caddyfile, 0o644)
-			f := &fakeHost{look: map[string]bool{"caddy": true}}
+			f, app, root := caddyHost(t, tc.caddyfile)
 			f.run = func(RunOptions, []string) (int, string) { return 0, "" }
-			c := byName(Diagnose(context.Background(), Options{App: root, Src: "/opt/lens-src", User: "lens"}, f.host(root)))["caddy-http3"]
+			c := diagnose(f, app, root)["caddy-http3"]
 			if c.Status != tc.status {
 				t.Fatalf("%+v", c)
 			}
-			if tc.status == StatusWarn && !strings.Contains(c.Detail, ". /opt/lens-src/scripts/lib/caddy-site.sh && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }") {
+			want := ". " + app + "/current/scripts/lib/caddy-site.sh && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }"
+			if tc.status == StatusWarn && !strings.Contains(c.Detail, want) {
 				t.Fatalf("remedy = %q", c.Detail)
 			}
 		})
+	}
+}
+
+// On a box with no current release root trusts (the old layout, where the
+// checkout and the home are the service's), the Caddy remedy runs nothing
+// from them: it is lens update, which applies the same options.
+func TestCaddyRemedyOnTheOldLayoutSourcesNothing(t *testing.T) {
+	root, app := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), "http:// {\n}\n", 0o644)
+	writeFile(t, filepath.Join(app, "current/scripts/lib/caddy-site.sh"), "", 0o644) // planted by the service
+	f := &fakeHost{look: map[string]bool{"caddy": true}}
+	f.run = func(RunOptions, []string) (int, string) { return 0, "" }
+	checks := diagnose(f, app, root)
+	for _, name := range []string{"caddy-http3", "caddy-admin"} {
+		c := checks[name]
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "run lens update") ||
+			strings.Contains(c.Detail, "bash -c") || strings.Contains(c.Detail, app) {
+			t.Fatalf("%s = %+v", name, c)
+		}
 	}
 }
 
@@ -623,16 +747,14 @@ func TestCaddyAdminWarning(t *testing.T) {
 		{"admin off outside the global block", "{\n\temail ops@example.org\n}\n\nsite {\n\tadmin off\n}\n", true, StatusWarn, helperRemedy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), tc.caddyfile, 0o644)
-			f := &fakeHost{look: map[string]bool{"caddy": true, "curl": true}}
+			f, app, root := caddyHost(t, tc.caddyfile)
 			f.run = func(_ RunOptions, argv []string) (int, string) {
 				if argv[0] == "curl" && argv[len(argv)-1] == "http://localhost:2019/" && !tc.apiAnswers {
 					return 7, ""
 				}
 				return 0, ""
 			}
-			c := byName(Diagnose(context.Background(), Options{App: root, Src: "/opt/lens-src", User: "lens"}, f.host(root)))["caddy-admin"]
+			c := diagnose(f, app, root)["caddy-admin"]
 			if c.Status != tc.status || !strings.Contains(c.Detail, tc.remedy) {
 				t.Fatalf("%+v", c)
 			}
@@ -644,16 +766,14 @@ func TestCaddyAdminWarning(t *testing.T) {
 // `admin off` but left a hand-written servers block alone), and must stop
 // when the helper fails.
 func TestCaddyRemedyRestartsAfterHelperExit3(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "etc/caddy/Caddyfile"), "http:// {\n}\n", 0o644)
-	f := &fakeHost{look: map[string]bool{"caddy": true}}
+	f, app, root := caddyHost(t, "http:// {\n}\n")
 	f.run = func(RunOptions, []string) (int, string) { return 0, "" }
-	remedy := byName(Diagnose(context.Background(), Options{App: root, Src: "/opt/lens-src", User: "lens"}, f.host(root)))["caddy-admin"].Detail
+	remedy := diagnose(f, app, root)["caddy-admin"].Detail
 	_, cmd, ok := strings.Cut(remedy, "run: ")
 	if !ok {
 		t.Fatalf("remedy = %q", remedy)
 	}
-	cmd = strings.Replace(cmd, ". /opt/lens-src/scripts/lib/caddy-site.sh && ", "", 1)
+	cmd = strings.Replace(cmd, ". "+app+"/current/scripts/lib/caddy-site.sh && ", "", 1)
 	for _, tc := range []struct {
 		helper  int
 		restart bool
@@ -662,71 +782,6 @@ func TestCaddyRemedyRestartsAfterHelperExit3(t *testing.T) {
 		out, _ := exec.Command("bash", "-c", script).CombinedOutput()
 		if got := strings.Contains(string(out), "RESTARTED"); got != tc.restart {
 			t.Errorf("helper exit %d: restarted %v, output %q", tc.helper, got, out)
-		}
-	}
-}
-
-// Doctor runs git as root in the source checkout with the checkout's hooks
-// and fsmonitor off, and from the cleaned LENS_SRC_DIR.
-func TestReleaseCheckRunsGitWithHooksAndFsmonitorOff(t *testing.T) {
-	f := &fakeHost{}
-	dir := t.TempDir()
-	run(context.Background(), nil, &bytes.Buffer{}, &bytes.Buffer{},
-		mapEnv(map[string]string{"LENS_APP_DIR": dir + "/", "LENS_SRC_DIR": dir + "/src/"}), f.host(dir), Diagnose)
-	var gits int
-	for _, argv := range f.calls {
-		if argv[0] != "git" {
-			continue
-		}
-		gits++
-		got := strings.Join(argv, " ")
-		for _, want := range []string{"-c core.hooksPath=/dev/null", "-c core.fsmonitor=false", "-C " + dir + "/src "} {
-			if !strings.Contains(got, want) {
-				t.Errorf("%s: missing %q", got, want)
-			}
-		}
-	}
-	if gits == 0 {
-		t.Fatal("doctor ran no git; the test checks nothing")
-	}
-}
-
-// git compares safe.directory with the checkout's real path (git before
-// 2.46 literally), so doctor names a relative or symlinked LENS_SRC_DIR
-// resolved, as lens_git and version.sh do; otherwise a checkout another
-// account owns reads as a failed release check that lens update passes.
-func TestReleaseCheckNamesTheCheckoutResolved(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "real-src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("real-src", filepath.Join(dir, "link")); err != nil {
-		t.Fatal(err)
-	}
-	want, err := filepath.EvalSymlinks(filepath.Join(dir, "real-src"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(dir)
-	for _, src := range []string{filepath.Join(dir, "link"), "link/", "real-src", "./real-src/."} {
-		f := &fakeHost{}
-		run(context.Background(), nil, &bytes.Buffer{}, &bytes.Buffer{},
-			mapEnv(map[string]string{"LENS_APP_DIR": dir, "LENS_SRC_DIR": src}), f.host(dir), Diagnose)
-		var gits int
-		for _, argv := range f.calls {
-			if argv[0] != "git" {
-				continue
-			}
-			gits++
-			got := strings.Join(argv, " ")
-			for _, w := range []string{"-c safe.directory=" + want + " ", "-C " + want + " "} {
-				if !strings.Contains(got, w) {
-					t.Errorf("LENS_SRC_DIR=%s: %s: missing %q", src, got, w)
-				}
-			}
-		}
-		if gits == 0 {
-			t.Fatalf("LENS_SRC_DIR=%s: doctor ran no git; the test checks nothing", src)
 		}
 	}
 }
