@@ -204,19 +204,22 @@ lens_home_holds_files() {
 #   - root's, with a release installed, on a path that is not root-trusted
 #     (a new-layout home whose path was loosened, or reached through a link
 #     root does not own);
-#   - root's and root-trusted, holding files but no bin/lens: a new-layout
-#     home whose release went missing (an install stopped part way, or
-#     bin/lens was deleted), not an empty directory made by hand.
+#   - root's, holding files but no bin/lens, on any path: a new-layout home
+#     whose release went missing (an install stopped part way, or bin/lens
+#     was deleted), not an empty directory made by hand. An old-layout home
+#     is the service's from bootstrap's first step on, so it never looks
+#     like this.
 # The old path would hand that tree, .env included, to the service (chown -R
 # before any binary is asked), so the scripts stop there.
 lens_layout2_home() {
   if ! lens_home_installed "$1"; then
-    lens_prebinary_trusted "$1" && lens_home_holds_files "$1" || return 1
+    [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] && lens_home_holds_files "$1" || return 1
     echo "$1 is root's and holds files but no bin/lens: a new-layout home whose" \
       "release is missing (an install that stopped part way). Put the release" \
-      "back (install -D -o root -g root -m 0755 /usr/local/bin/lens $1/bin/lens) and" \
-      "re-run, or give the home to the service account (chown -R) to keep the" \
-      "old layout" >&2
+      "back (install -D -o root -g root -m 0755 /usr/local/bin/lens $1/bin/lens)," \
+      "make sure every directory on its path is root's without group or other" \
+      "write, and re-run; or give the home to the service account (chown -R) to" \
+      "keep the old layout" >&2
     return 2
   fi
   lens_prebinary_trusted "$1" && return 0

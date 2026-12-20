@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -55,7 +56,35 @@ type updateBox struct {
 // when it re-execs the new one.
 func newUpdateBox(t *testing.T) updateBox {
 	t.Helper()
-	return newUpdateBoxIn(t, scratchDir(t))
+	b := newUpdateBoxIn(t, scratchDir(t))
+	if os.Geteuid() == 0 {
+		// As on a real box on the old layout, the live tree is the
+		// service's (bootstrap chowns it in its first step), as it already
+		// is when the tests run as that user. A root-owned home with files
+		// but no bin/lens is a new-layout home whose release went missing,
+		// and the scripts stop on it.
+		u, err := user.Lookup(serviceUser(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		uid, err := strconv.Atoi(u.Uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gid, err := strconv.Atoi(u.Gid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := filepath.Walk(b.app, func(path string, _ os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			return os.Lchown(path, uid, gid)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b
 }
 
 // scratchDir is a fresh temp dir. As root it and its parent are made 0755,

@@ -624,6 +624,37 @@ func TestARootHomeWithFilesButNoReleaseStopsTheDeploy(t *testing.T) {
 			t.Errorf("%s, behind a root symlink: exit %d, NEW_LAYOUT=%q, stderr %s", script, r.code, got, r.stderr)
 		}
 	}
+	// The same home on a path that is not root-trusted (a directory on the
+	// way its group can write): still root's, so still not the old layout,
+	// as with a release installed (TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy).
+	loose := filepath.Join(trustedScratch(t), "loose")
+	if err := os.Mkdir(loose, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(loose, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	app = filepath.Join(loose, "lens")
+	write(t, filepath.Join(app, ".env"), "AUTH_SIGNING_PUBKEY=abc\n", 0o640)
+	if err := os.Chmod(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+		got, r := layoutDecision(t, script, app)
+		if r.code != 3 || got != "" || !strings.Contains(r.stderr, "holds files but no bin/lens") {
+			t.Errorf("%s, on an untrusted path: exit %d, NEW_LAYOUT=%q, stderr %s", script, r.code, got, r.stderr)
+		}
+	}
+	// The service's own home without a release (an old-layout install that
+	// stopped part way) is the old layout, as on main.
+	if err := os.Chown(app, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+		if got, r := layoutDecision(t, script, app); got != "0" {
+			t.Errorf("%s: a service-owned home without a release is NEW_LAYOUT=%q (%s)", script, got, r.stderr)
+		}
+	}
 }
 
 // On the new layout bootstrap seeds the root-only clone closed to group and
