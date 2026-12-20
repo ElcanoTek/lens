@@ -22,22 +22,37 @@ func serviceChecksFor(t *testing.T, o serviceOptions, root string) map[string]Ch
 // cannot search, or a file where a directory should be) is never "not used"
 // or "no tokens yet": the service cannot use it either.
 func TestDatabasesTheServiceCannotReachAreNotReportedMissing(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root searches a mode-0000 directory")
-	}
-	app := t.TempDir()
-	writeFile(t, filepath.Join(app, "locked/api_tokens.db"), "", 0o600)
-	writeFile(t, filepath.Join(app, ".env"), "LENS_ACCESS_DB=.env/access.db\nLENS_API_TOKEN_DB=locked/api_tokens.db\n", 0o600)
-	if err := os.Chmod(filepath.Join(app, "locked"), 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(filepath.Join(app, "locked"), 0o700) })
-	checks := serviceChecksFor(t, serviceOptions{Home: app}, t.TempDir())
-	for name, want := range map[string]string{"token-db": "permission denied", "access-db": "not a directory"} {
-		if c := checks[name]; c.Status != StatusFail || !strings.Contains(c.Detail, "cannot be checked") || !strings.Contains(c.Detail, want) {
-			t.Errorf("%s = %+v, want a failure that says why (%s)", name, c, want)
+	expectUnreachable := func(t *testing.T, c Check, why string) {
+		t.Helper()
+		if c.Status != StatusFail || !strings.Contains(c.Detail, "cannot be checked") || !strings.Contains(c.Detail, why) {
+			t.Errorf("%s = %+v, want a failure that says why (%s)", c.Name, c, why)
 		}
 	}
+	// A file where a directory should be: ENOTDIR, for root as for anyone.
+	t.Run("not a directory on the way", func(t *testing.T) {
+		app := t.TempDir()
+		writeFile(t, filepath.Join(app, ".env"), "LENS_ACCESS_DB=.env/access.db\nLENS_API_TOKEN_DB=.env/api_tokens.db\n", 0o600)
+		checks := serviceChecksFor(t, serviceOptions{Home: app}, t.TempDir())
+		expectUnreachable(t, checks["access-db"], "not a directory")
+		expectUnreachable(t, checks["token-db"], "not a directory")
+	})
+	// A directory the service cannot search: EACCES.
+	t.Run("an unsearchable directory", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root searches a mode-0000 directory")
+		}
+		app := t.TempDir()
+		writeFile(t, filepath.Join(app, "locked/api_tokens.db"), "", 0o600)
+		writeFile(t, filepath.Join(app, "locked/access.db"), "", 0o600)
+		writeFile(t, filepath.Join(app, ".env"), "LENS_ACCESS_DB=locked/access.db\nLENS_API_TOKEN_DB=locked/api_tokens.db\n", 0o600)
+		if err := os.Chmod(filepath.Join(app, "locked"), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(app, "locked"), 0o700) })
+		checks := serviceChecksFor(t, serviceOptions{Home: app}, t.TempDir())
+		expectUnreachable(t, checks["access-db"], "permission denied")
+		expectUnreachable(t, checks["token-db"], "permission denied")
+	})
 }
 
 // A symlink anywhere in the service's part of a database path is reported,
