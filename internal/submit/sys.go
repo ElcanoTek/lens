@@ -10,6 +10,15 @@ import (
 	"syscall"
 )
 
+// lookupUserByID returns the name of the account with uid.
+func lookupUserByID(uid string) (string, error) {
+	u, err := user.LookupId(uid)
+	if err != nil {
+		return "", err
+	}
+	return u.Username, nil
+}
+
 func lookupUser(name string) (uid, gid int, err error) {
 	u, err := user.Lookup(name)
 	if err != nil {

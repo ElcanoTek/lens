@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package opscli
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/ElcanoTek/lens/internal/runner"
+)
+
+// The F-127 redesign splits /opt/lens into root's set T and the service's
+// set S. A box is on the new layout when its Lens home is root-trusted
+// (internal/trust): owned by root, closed to everyone else, from / down.
+// Only such a box takes the new paths in this file; every other box keeps
+// the old behaviour until it is migrated.
+
+// maxConfigBytes caps a configuration file root reads (.env, .env.shared,
+// config.json).
+const maxConfigBytes = 1 << 20
+
+// NewLayout reports whether the Lens home is on the new layout.
+func NewLayout() bool { return New().newLayout() }
+
+func (c *CLI) newLayout() bool { return c.Trusted(c.appDir()) == nil }
+
+// readConfig reads the configuration file at path without following a
+// symlink in its place or blocking on a FIFO, only when it is a regular file
+// no larger than maxConfigBytes. A missing file is (nil, nil) when
+// missingOK.
+func readConfig(path string, missingOK bool) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // opened without following links
+	if missingOK && errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("refusing %s: it is a symlink", path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing %s: not a regular file", path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err == nil && len(raw) > maxConfigBytes {
+		err = fmt.Errorf("refusing %s: larger than %d bytes", path, maxConfigBytes)
+	}
+	return raw, err
+}
+
+// writeRootConfig replaces the configuration file at path with data, the one
+// way root writes configuration on the new layout (R9): into an O_EXCL
+// temporary file in the same directory, then fchown root:<gid>, fchmod 0640,
+// fsync, rename over path, fsync the directory. The directory must be
+// root-trusted, so nobody else can see, swap or pre-create the temporary
+// name, and the rename replaces whatever stood at path (a symlink included)
+// without following it. The service reads the file through its group.
+func (c *CLI) writeRootConfig(path string, data []byte, gid int) error {
+	dir := filepath.Dir(path)
+	if err := c.Trusted(dir); err != nil {
+		return fmt.Errorf("refusing to write %s: %w", path, err)
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "."+filepath.Base(path)+".tmp-"+hex.EncodeToString(suffix[:]))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600) //nolint:gosec // fresh name in a root-trusted directory
+	if err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		if !done {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := c.Fchown(f, 0, gid); err != nil {
+		return err
+	}
+	if err := f.Chmod(0o640); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	done = true
+	d, err := os.Open(dir) //nolint:gosec // root-trusted directory
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
+}
+
+// serviceGID is the service account's primary group, which reads root's
+// configuration files.
+func (c *CLI) serviceGID() (int, error) {
+	name := c.serviceUser()
+	_, gid, err := c.LookupUser(name)
+	if err != nil {
+		return 0, fmt.Errorf("service account %q missing: %w", name, err)
+	}
+	return gid, nil
+}
+
+// deployTmpFile makes an empty 0600 file in root's deploy directory
+// (/run/lens-deploy, root:root 0700): the only place root keeps a temporary
+// copy, never the shared /tmp.
+func (c *CLI) deployTmpFile(pattern string) (*os.File, error) {
+	dir := c.DeployTmp
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Lstat(dir, &st); err != nil {
+		return nil, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || int(st.Uid) != os.Geteuid() {
+		return nil, fmt.Errorf("%s is not a directory this user owns", dir)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // a directory: owner-only is 0700
+		return nil, err
+	}
+	return os.CreateTemp(dir, pattern)
+}
+
+// ServiceCommand runs a command that acts on the service's files (lens token,
+// lens access) on the new layout: a caller who is neither root nor the
+// service re-runs `lens cmd args...` under sudo, root runs
+// `lens internal cmd args...` as the service through the runner (R6), and the
+// service account itself runs inProcess. It returns (false, 0) on a box not
+// on the new layout, which keeps the old path.
+func ServiceCommand(cmd string, args []string, inProcess func() int) (bool, int) {
+	return New().ServiceCommand(cmd, args, inProcess)
+}
+
+// ServiceCommand is the method form of the package-level ServiceCommand.
+func (c *CLI) ServiceCommand(cmd string, args []string, inProcess func() int) (bool, int) {
+	if !c.newLayout() {
+		return false, 0
+	}
+	name := c.serviceUser()
+	uid, _, err := c.LookupUser(name)
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens: service account %q missing; run bootstrap.sh\n", name)
+		return true, 1
+	}
+	switch c.Geteuid() {
+	case uid:
+		return true, inProcess()
+	case 0:
+	default:
+		return true, c.reexecAsRoot(cmd, args)
+	}
+	exe, err := c.Executable()
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens: cannot locate this binary: %v\n", err)
+		return true, 1
+	}
+	code, err := c.RunAsService(context.Background(), runner.Spec{
+		Binary: exe, Args: append([]string{"internal", cmd}, args...), Stdout: c.Stdout, Stderr: c.Stderr,
+	})
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens %s: %v\n", cmd, err)
+		return true, 1
+	}
+	return true, code
+}
+
+// runAsService is the production RunAsService: the runner for this install.
+func (c *CLI) runAsService(ctx context.Context, spec runner.Spec) (int, error) {
+	return runner.New(c.serviceUser(), c.appDir()).Run(ctx, spec)
+}
+
+// SetRootEnv merges key=value pairs into the .env at path, the way root
+// writes configuration on the new layout (`lens env set`'s new-layout path),
+// group-readable by the service account user (the account the caller
+// selected, as the scripts' APP_USER; empty means LENS_APP_USER, else lens).
+// path's directory must be root-trusted.
+func SetRootEnv(path, user string, values [][2]string) error {
+	return New().setRootEnvAs(path, user, values)
+}
+
+func (c *CLI) setRootEnvAs(path, user string, values [][2]string) error {
+	as := *c
+	if user != "" {
+		getenv := c.Getenv
+		as.Getenv = func(k string) string {
+			if k == "LENS_APP_USER" {
+				return user
+			}
+			return getenv(k)
+		}
+	}
+	var stderr strings.Builder
+	as.Stderr = &stderr
+	if as.envSetRoot(path, values) != 0 {
+		return errors.New(strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}

@@ -197,7 +197,8 @@ are never replaced). When no line names the FQDN, it appends both loopback lines
 install, and `lens update` never renames a box (`scripts/lib/hostname.sh`).
 
 Bootstrap, deploys and host-changing operations share a non-blocking lock
-(`/run/lock/lens-deploy.lock`); a concurrent operation exits 75. Run bootstrap
+(`/run/lens-deploy/deploy.lock`, in root's own 0700 deploy directory, so no
+other account can create or hold it); a concurrent operation exits 75. Run bootstrap
 again to fill missing configuration; use `lens env edit` to change existing values.
 
 ## Layout and identity
@@ -480,6 +481,40 @@ Commands that need root re-run themselves under `sudo`; `lens token`,
 An operator needs sudo rights but not a root shell. `lens --help` lists every
 command.
 
+### The new layout (root-owned `/opt/lens`)
+
+A box whose `/opt/lens` passes the root-trusted check (`lens internal
+check-trusted /opt/lens`: every component from `/` root's, closed to group and
+others, no ACL) and has a release installed (`bin/lens`) is on the new layout
+(a root-owned but empty `/opt/lens`, made by hand or a mounted volume, takes the
+old path, as a missing one does): `/opt/lens` is root's, and only
+`managed-files/`, `data/`, podman's `.local`, `.config` and `.cache`, and
+`/var/lib/lens` are the service's. No box is on it yet: fresh installs move to
+it in a later release, existing boxes through a migration command. On such a
+box root never works inside the service's directories itself; it runs a
+process as the service through one runner (the service's uid and groups, a
+clean environment, no terminal, piped output with control characters removed,
+a timeout):
+
+- `lens token`, `lens access`, `lens submit` (from a non-root operator they
+  re-run under sudo first, then go through the runner) and the access-database
+  migration in `lens update` and bootstrap (`lens internal migrate-access-db`,
+  which also makes `/var/lib/lens` when missing);
+- `.env` is root's (`root:lens 0640`): `lens env set`, `lens env edit` and the
+  update's `AUTH_SIGNING_PUBKEY` prompt write it as a temp file renamed into
+  place;
+- the unit installed is `deploy/lens-layout2.service`, which has no
+  `StateDirectory=` (systemd would re-own `/var/lib/lens` recursively as root
+  on every start).
+
+A `/opt/lens` that is root's and has a release installed but fails the
+root-trusted check (a directory on the way was opened to its group, say) is
+neither: `lens update` and bootstrap stop before changing anything in it, since
+the old path would hand the tree to the service. Fix the path's permissions,
+or `chown -R lens:lens /opt/lens` to keep the old layout.
+
+Every other box keeps the behaviour described above.
+
 | Command | What it does |
 |---|---|
 | `lens start` | `systemctl start lens.service` |
@@ -532,8 +567,13 @@ service has queued it.
 
 The hand-off goes through `/opt/lens/managed-files/spool/` (mode 0700, owned by
 the service user): the CLI copies the file in as root, then validation and the
-request run as the service user. The service checks the spool every two
-seconds and applies the same file checks as an upload. If the service is down,
+request run as the service user. On the new layout (above) root never
+copies the file: the CLI reads it as the account that ran `sudo lens submit`
+(root from a root shell such as `sudo -i`), refusing FUSE mounts, paths into
+the service's directories and symlinks in directories someone else can write,
+and streams it to the service, which writes the spool entry itself. The
+service checks the spool every two seconds and applies the same file checks
+as an upload. If the service is down,
 the request waits in the spool and is queued when it starts. Jobs run one at a
 time unless `LENS_MAX_PARALLEL_JOBS` allows more.
 
