@@ -217,7 +217,22 @@ func TestBrokenInstallReportsWithoutCrashingOrRepairs(t *testing.T) {
 	f := &fakeHost{}
 	dir := t.TempDir()
 	checks := diagnose(f, filepath.Join(dir, "missing"), dir)
-	for _, name := range []string{"readiness", "configuration", "binary", "env-readable"} {
+	for _, name := range []string{"readiness", "service-checks"} {
+		if checks[name].Status != StatusFail {
+			t.Errorf("%s = %+v, want fail", name, checks[name])
+		}
+	}
+	// The service half starts in the home, so a missing one is reported as
+	// such instead of as a service half that would not start.
+	if c := checks["service-checks"]; !strings.Contains(c.Detail, "the Lens home is missing; rerun bootstrap") {
+		t.Errorf("service-checks = %+v", c)
+	}
+	if f.serviceArgs != nil {
+		t.Errorf("the service half was started without a home: %v", f.serviceArgs)
+	}
+	// With a home, the release and configuration checks run and fail.
+	checks = diagnose(f, dir, dir)
+	for _, name := range []string{"configuration", "binary", "env-readable"} {
 		if checks[name].Status != StatusFail {
 			t.Errorf("%s = %+v, want fail", name, checks[name])
 		}
@@ -586,7 +601,7 @@ func TestManagedFilesAndJobs(t *testing.T) {
 	other := os.Geteuid() + 1
 	f.svcUID = &other
 	if m := diag()["managed-files"]; m.Status != StatusFail || strings.Contains(m.Detail, "chown") ||
-		!strings.Contains(m.Detail, "managed-files/inputs (owner uid") {
+		!strings.Contains(m.Detail, "managed-files is a directory owned by uid") {
 		t.Fatalf("foreign managed-files = %+v", m)
 	}
 }

@@ -385,7 +385,16 @@ func (d *diagnosis) service(mainPID int) {
 		d.fromService("running-binary")
 		return
 	}
-	d.checks = append(d.checks, runningBinaryCheck(d.h, mainPID, d.app("bin", "lens")))
+	bin := d.app("bin", "lens")
+	if err := d.h.Trusted(bin); err != nil {
+		// Never stat a bin/lens another account can change: a link to the
+		// running process would pass, and one into a hung mount would
+		// block root.
+		d.add("running-binary", false, "", "Cannot compare the running process with bin/lens: it is not a binary only root can change ("+
+			err.Error()+"); run lens rebuild", false)
+		return
+	}
+	d.checks = append(d.checks, runningBinaryCheck(d.h, mainPID, bin))
 }
 
 // runningBinaryCheck compares the service's running process with bin.

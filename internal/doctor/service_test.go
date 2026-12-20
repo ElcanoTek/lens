@@ -274,7 +274,7 @@ func TestServiceHalfReportsLinksAndFIFOsWithoutFollowing(t *testing.T) {
 		writeFile(t, filepath.Join(app, "token.env"), "", 0o600)
 		checks := byName(serviceDiagnose(context.Background(), serviceOptions{Home: app}, (&fakeHost{}).host(t.TempDir()).withDefaults()))
 		for name, want := range map[string]string{
-			"env-permissions": "symlink", "env-readable": "symlink", "managed-files": "managed-files (a symlink)",
+			"env-permissions": "symlink", "env-readable": "symlink", "managed-files": "managed-files is a symlink",
 			"jobs": "symlink",
 		} {
 			if c := checks[name]; c.Status == StatusOK || !strings.Contains(c.Detail, want) {
@@ -371,7 +371,15 @@ func TestServiceOutputIsData(t *testing.T) {
 // report, fails doctor, and the reason names no path.
 func TestServiceHalfFailureIsReported(t *testing.T) {
 	app := t.TempDir()
+	want := map[string]string{
+		"refused": "run doctor through the installed CLI: sudo lens doctor",
+		"garbage": "its output is not a doctor report",
+		"no home": "could not start in the Lens home, which the service account must be able to enter",
+	}
 	for name, svc := range map[string]func([]string) ([]byte, error){
+		"no home": func([]string) ([]byte, error) {
+			return nil, &runner.Error{Step: "lens", Reason: "could not start", Err: errors.New("chdir " + app + ": permission denied")}
+		},
 		"refused": func([]string) ([]byte, error) {
 			return nil, &runner.Error{Step: "lens", Reason: "refusing to run " + app + "/bin/lens", Err: errors.New(app + " is not root's")}
 		},
@@ -380,7 +388,7 @@ func TestServiceHalfFailureIsReported(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := &fakeHost{service: svc}
 			c := byName(Diagnose(context.Background(), Options{App: app, User: "lens"}, f.host(app)))["service-checks"]
-			if c.Status != StatusFail || strings.Contains(c.Detail, app) || !strings.Contains(c.Detail, "sudo lens doctor") {
+			if c.Status != StatusFail || strings.Contains(c.Detail, app) || !strings.Contains(c.Detail, want[name]) {
 				t.Fatalf("service-checks = %+v", c)
 			}
 		})
@@ -397,7 +405,7 @@ func TestProductionServiceHalfNeedsTheRunner(t *testing.T) {
 	h := (&fakeHost{}).host(app)
 	h.Service = nil
 	c := byName(Diagnose(context.Background(), Options{App: app, User: "lens"}, h))["service-checks"]
-	if c.Status != StatusFail || !strings.Contains(c.Detail, "needs root") {
+	if c.Status != StatusFail || !strings.Contains(c.Detail, "only root can start it") {
 		t.Fatalf("service-checks = %+v", c)
 	}
 }

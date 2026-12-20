@@ -277,36 +277,11 @@ func readRegular(path string, limit int64) ([]byte, error) {
 // directory is opened from the one before it with O_NOFOLLOW, so a
 // managed-files that is a link to somewhere else is never read through.
 func readInHome(home, rel string, limit int64) ([]byte, error) {
-	dir, err := unix.Open(home, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dir, leaf, err := openParentBeneath(home, rel)
 	if err != nil {
-		return nil, &fs.PathError{Op: "open", Path: home, Err: err}
+		return nil, err
 	}
-	parts := strings.Split(filepath.Clean(rel), "/")
-	for _, part := range parts[:len(parts)-1] {
-		// O_PATH with O_NOFOLLOW opens a symlink itself, so the fstat
-		// below tells a link from a directory.
-		next, err := unix.Openat(dir, part, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		_ = unix.Close(dir)
-		if err != nil {
-			return nil, &fs.PathError{Op: "open", Path: rel, Err: err}
-		}
-		var st unix.Stat_t
-		if err := unix.Fstat(next, &st); err != nil {
-			_ = unix.Close(next)
-			return nil, &fs.PathError{Op: "stat", Path: rel, Err: err}
-		}
-		switch st.Mode & unix.S_IFMT {
-		case unix.S_IFDIR:
-		case unix.S_IFLNK:
-			_ = unix.Close(next)
-			return nil, errSymlink
-		default:
-			_ = unix.Close(next)
-			return nil, errNotDir
-		}
-		dir = next
-	}
-	fd, err := unix.Openat(dir, parts[len(parts)-1], unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(dir, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	_ = unix.Close(dir)
 	if errors.Is(err, unix.ELOOP) {
 		return nil, errSymlink
@@ -315,6 +290,78 @@ func readInHome(home, rel string, limit int64) ([]byte, error) {
 		return nil, &fs.PathError{Op: "open", Path: rel, Err: err}
 	}
 	return readOpened(os.NewFile(uintptr(fd), rel), limit)
+}
+
+// lstatBeneath is lstat of rel below base that, like readInHome, refuses a
+// symlink in any directory between base and the last component, and does
+// not follow the last component either.
+func lstatBeneath(base, rel string) (FileInfo, error) {
+	dir, leaf, err := openParentBeneath(base, rel)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	defer func() { _ = unix.Close(dir) }()
+	var st unix.Stat_t
+	if err := unix.Fstatat(dir, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return FileInfo{}, &fs.PathError{Op: "lstat", Path: rel, Err: err}
+	}
+	return statInfo(&st), nil
+}
+
+// openParentBeneath opens base, then each directory of rel but the last
+// component from the one before it with O_NOFOLLOW, and returns the last
+// directory's descriptor (O_PATH) and the last component's name.
+func openParentBeneath(base, rel string) (int, string, error) {
+	dir, err := unix.Open(base, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, "", &fs.PathError{Op: "open", Path: base, Err: err}
+	}
+	parts := strings.Split(filepath.Clean(rel), "/")
+	for _, part := range parts[:len(parts)-1] {
+		// O_PATH with O_NOFOLLOW opens a symlink itself, so the fstat
+		// below tells a link from a directory.
+		next, err := unix.Openat(dir, part, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		_ = unix.Close(dir)
+		if err != nil {
+			return -1, "", &fs.PathError{Op: "open", Path: rel, Err: err}
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(next, &st); err != nil {
+			_ = unix.Close(next)
+			return -1, "", &fs.PathError{Op: "stat", Path: rel, Err: err}
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFDIR:
+		case unix.S_IFLNK:
+			_ = unix.Close(next)
+			return -1, "", errSymlink
+		default:
+			_ = unix.Close(next)
+			return -1, "", errNotDir
+		}
+		dir = next
+	}
+	return dir, parts[len(parts)-1], nil
+}
+
+// statInfo converts a raw stat to FileInfo.
+func statInfo(st *unix.Stat_t) FileInfo {
+	mode := fs.FileMode(st.Mode & 0o777)
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		mode |= fs.ModeDir
+	case unix.S_IFLNK:
+		mode |= fs.ModeSymlink
+	case unix.S_IFIFO:
+		mode |= fs.ModeNamedPipe
+	case unix.S_IFSOCK:
+		mode |= fs.ModeSocket
+	case unix.S_IFCHR:
+		mode |= fs.ModeDevice | fs.ModeCharDevice
+	case unix.S_IFBLK:
+		mode |= fs.ModeDevice
+	}
+	return FileInfo{Mode: mode, UID: int(st.Uid), GID: int(st.Gid), IsDir: mode.IsDir()}
 }
 
 func readOpened(f *os.File, limit int64) ([]byte, error) {

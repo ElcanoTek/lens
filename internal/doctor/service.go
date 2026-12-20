@@ -56,6 +56,9 @@ type serviceOptions struct {
 	// RuntimeDir is XDG_RUNTIME_DIR as the runner set it ("" when
 	// /run/user/<uid> does not exist).
 	RuntimeDir string
+	// User is the service account's name as the runner set it (USER),
+	// when it is a plain account name.
+	User string
 }
 
 // ServiceMain is `lens internal doctor-service`: the service half, run as
@@ -80,7 +83,7 @@ func serviceMain(ctx context.Context, args []string, getenv func(string) string,
 	}
 	checks := serviceDiagnose(ctx, serviceOptions{
 		Home: filepath.Clean(*home), NewLayout: *newLayout, MainPID: *mainPID, Image: *image,
-		RuntimeDir: getenv("XDG_RUNTIME_DIR"),
+		RuntimeDir: getenv("XDG_RUNTIME_DIR"), User: accountName(getenv("USER")),
 	}, h.withDefaults())
 	if err := json.NewEncoder(stdout).Encode(struct {
 		Checks []Check `json:"checks"`
@@ -89,6 +92,20 @@ func serviceMain(ctx context.Context, args []string, getenv func(string) string,
 		return 1
 	}
 	return 0
+}
+
+// accountName keeps name only when it is a plain account name.
+func accountName(name string) string {
+	if name == "" || len(name) > 32 {
+		return ""
+	}
+	for _, r := range name {
+		plain := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-.", r)
+		if !plain {
+			return ""
+		}
+	}
+	return name
 }
 
 type serviceDiagnosis struct {
@@ -272,22 +289,57 @@ func (s *serviceDiagnosis) authDatabases(env *envReport) {
 			tokenDB = s.resolve(env.TokenDB)
 		}
 	}
-	fi, err := s.h.Lstat(accessDB)
+	const accessDBLabel = "the access database (LENS_ACCESS_DB)"
+	fi, err := s.dbStat(accessDB)
 	switch {
-	case err != nil && central:
+	case errors.Is(err, fs.ErrNotExist) && central:
 		s.add("access-db", false, "",
 			"Central-auth access database missing; lens update (migrate-access-db) creates it", false)
-	case err != nil:
+	case errors.Is(err, fs.ErrNotExist):
 		s.add("access-db", true, "not used (elcano mode)", "", false)
+	case err != nil:
+		s.dbUnreachable("access-db", accessDBLabel, err)
 	default:
-		s.dbPerms("access-db", "the access database (LENS_ACCESS_DB)", fi)
+		s.dbPerms("access-db", accessDBLabel, fi)
 	}
-	fi, err = s.h.Lstat(tokenDB)
-	if err != nil {
+	const apiDBLabel = "the API token database (LENS_API_TOKEN_DB)"
+	fi, err = s.dbStat(tokenDB)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		s.add("token-db", true, "no API tokens minted yet", "", false)
-		return
+	case err != nil:
+		s.dbUnreachable("token-db", apiDBLabel, err)
+	default:
+		s.dbPerms("token-db", apiDBLabel, fi)
 	}
-	s.dbPerms("token-db", "the API token database (LENS_API_TOKEN_DB)", fi)
+}
+
+// dbStat looks at a database path without following a symlink anywhere in
+// the service's part of it: below the Lens home for a path there, below
+// /var/lib for one in /var/lib/lens (so /var/lib/lens itself is not
+// followed either), and from / for any other path.
+func (s *serviceDiagnosis) dbStat(path string) (FileInfo, error) {
+	varLib := s.h.path("/var/lib/lens")
+	base := "/"
+	switch {
+	case strings.HasPrefix(path, s.o.Home+"/"):
+		base = s.o.Home
+	case strings.HasPrefix(path, varLib+"/"):
+		base = filepath.Dir(varLib)
+	}
+	rel, err := filepath.Rel(base, path)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "../") {
+		return FileInfo{}, fmt.Errorf("cannot place %s", path)
+	}
+	return lstatBeneath(base, rel)
+}
+
+// dbUnreachable reports a database the service cannot even look at: a
+// directory on its path it cannot search, or one that is a symlink. That is
+// never "not used": the service cannot use it either.
+func (s *serviceDiagnosis) dbUnreachable(name, what string, err error) {
+	s.add(name, false, "", what+" cannot be checked as the service ("+reason(err)+
+		"); the service cannot use it either. Its directory must be one the service owns and can search", false)
 }
 
 func (s *serviceDiagnosis) resolve(p string) string {
@@ -361,22 +413,57 @@ func (s *serviceDiagnosis) podman() {
 
 // managedFiles checks the upload/output/spool tree the service writes. A
 // directory the service does not own (an operator's manual copy) makes every
-// upload or job fail while the dashboard itself looks healthy.
+// upload or job fail while the dashboard itself looks healthy, and lens
+// serve does not start at all when it cannot create the tree.
+//
+// Who can fix what depends on the layout. On the old layout the service owns
+// the Lens home, so it can create managed-files or move a bad one aside
+// itself. On the new layout the home is root's: the service creates and
+// replaces only what is below its own managed-files, and a missing or bad
+// managed-files needs root to make an empty one (the one thing root does to
+// a name in the service's set).
 func (s *serviceDiagnosis) managedFiles() {
+	fi, err := s.h.Lstat(s.home("managed-files"))
+	switch {
+	case errors.Is(err, fs.ErrNotExist) && s.o.NewLayout:
+		s.add("managed-files", false, "",
+			"managed-files is missing, and the service cannot create it in the root-owned Lens home, so lens serve cannot start. "+
+				"As root, make an empty managed-files directory in the Lens home, owned by "+s.account()+", mode 0750; root never changes an existing one", false)
+		return
+	case errors.Is(err, fs.ErrNotExist):
+		s.add("managed-files", false, "", "Missing managed-files; the service creates it on start (lens restart)", true)
+		return
+	case err != nil:
+		s.add("managed-files", false, "", "managed-files cannot be checked as the service ("+reason(err)+
+			"); the service cannot use it either", false)
+		return
+	case !fi.IsDir || fi.UID != s.uid:
+		what := describe(fi)
+		if fi.IsDir {
+			what = "a directory owned by uid " + strconv.Itoa(fi.UID)
+		}
+		remedy := "Move it aside as the service account (it owns the Lens home) and lens restart recreates it"
+		if s.o.NewLayout {
+			remedy = "The service cannot replace it in the root-owned Lens home: stop lens, then as root move it aside " +
+				"and make an empty managed-files directory owned by " + s.account() + ", mode 0750"
+		}
+		s.add("managed-files", false, "", "managed-files is "+what+", not a directory the service owns, so uploads and jobs fail. "+
+			remedy+"; doctor prints no command for the service's files", false)
+		return
+	}
 	var missing, foreign []string
-	for _, sub := range []string{"", "inputs", "outputs", "spool"} {
+	for _, sub := range []string{"inputs", "outputs", "spool"} {
 		rel := filepath.Join("managed-files", sub)
 		fi, err := s.h.Lstat(s.home(rel))
 		switch {
-		case err != nil:
+		case errors.Is(err, fs.ErrNotExist):
 			missing = append(missing, rel)
+		case err != nil:
+			foreign = append(foreign, rel+" (cannot be checked: "+reason(err)+")")
 		case !fi.IsDir:
 			foreign = append(foreign, rel+" ("+describe(fi)+")")
 		case fi.UID != s.uid:
 			foreign = append(foreign, rel+" (owner uid "+strconv.Itoa(fi.UID)+")")
-		}
-		if sub == "" && (err != nil || !fi.IsDir) {
-			break // nothing below a managed-files that is not a real directory is looked at
 		}
 	}
 	if len(foreign) > 0 {
@@ -387,6 +474,15 @@ func (s *serviceDiagnosis) managedFiles() {
 	}
 	s.add("managed-files", len(missing) == 0, "inputs, outputs and spool owned by the service",
 		"Missing "+strings.Join(missing, ", ")+"; the service creates them on start (lens restart)", true)
+}
+
+// account is the service account's name as the runner set it (USER), for a
+// remedy; never a path or a command.
+func (s *serviceDiagnosis) account() string {
+	if s.o.User != "" {
+		return s.o.User + ":" + s.o.User
+	}
+	return "the service account"
 }
 
 // jobs reports the dashboard queue, the idle check before an update or
@@ -450,6 +546,12 @@ func (d *diagnosis) serviceHalf(mainPID int) serviceResult {
 	if d.opts.Image != "" {
 		args = append(args, "--image="+d.opts.Image)
 	}
+	// The service half starts in the Lens home (the runner's working
+	// directory), so a missing home is reported as that, not as a failed
+	// start. Root asks only about the home itself.
+	if _, err := d.h.Lstat(d.opts.App); errors.Is(err, fs.ErrNotExist) {
+		return serviceResult{err: errHomeMissing}
+	}
 	out, err := d.h.Service(d.ctx, d.opts, args)
 	if err != nil {
 		return serviceResult{err: err}
@@ -502,12 +604,19 @@ func (d *diagnosis) fromService(names ...string) {
 	}
 }
 
-// serviceHalfStatus reports whether the service half ran.
+// errHomeMissing is a Lens home that does not exist.
+var errHomeMissing = errors.New("the Lens home is missing")
+
+// serviceHalfStatus reports whether the service half ran, and if not, what
+// to do about it.
 func (d *diagnosis) serviceHalfStatus() {
 	if d.svc.err != nil {
-		d.add("service-checks", false, "",
-			"doctor's checks of the service's files did not run as "+d.opts.User+" ("+serviceError(d.svc.err)+
-				"); run doctor as root through the installed CLI: sudo lens doctor", false)
+		missed := "configuration, databases, managed-files, jobs, Podman"
+		if !d.newLayout {
+			missed += ", the release binary"
+		}
+		d.add("service-checks", false, "", "doctor's checks of the service's files ("+missed+") did not run as "+
+			d.opts.User+": "+serviceError(d.svc.err), false)
 		return
 	}
 	detail := "ran as " + d.opts.User
@@ -517,14 +626,23 @@ func (d *diagnosis) serviceHalfStatus() {
 	d.add("service-checks", true, detail, "", false)
 }
 
-// serviceError says why the service half did not run, without echoing a
-// path: the runner's refusal names the binary, which on the old layout may
-// be inside the Lens home.
+// serviceError says why the service half did not run and what to do,
+// without echoing a path: the runner's refusal names the binary, which on
+// the old layout may be inside the Lens home.
 func serviceError(err error) string {
 	var rerr *runner.Error
-	if errors.As(err, &rerr) {
-		if strings.HasPrefix(rerr.Reason, "refusing to run") {
-			return "this lens binary is not one only root can change"
+	switch {
+	case errors.Is(err, errHomeMissing):
+		return "the Lens home is missing; rerun bootstrap"
+	case errors.As(err, &rerr):
+		switch {
+		case strings.HasPrefix(rerr.Reason, "refusing to run"):
+			return "this lens binary is not one only root can change; run doctor through the installed CLI: sudo lens doctor"
+		case rerr.Reason == "needs root":
+			return "only root can start it; run sudo lens doctor"
+		case rerr.Reason == "could not start":
+			return "it could not start in the Lens home, which the service account must be able to enter " +
+				"(a home that is not mode 0755 shuts the service out)"
 		}
 		return cleanDetail(rerr.Reason)
 	}

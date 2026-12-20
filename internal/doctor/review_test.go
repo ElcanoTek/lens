@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package doctor
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func serviceChecksFor(t *testing.T, o serviceOptions, root string) map[string]Check {
+	t.Helper()
+	h := (&fakeHost{}).host(root)
+	h.Geteuid = os.Geteuid // the service half runs as the test's own user
+	return byName(serviceDiagnose(context.Background(), o, h.withDefaults()))
+}
+
+// A database the service cannot even look at (a directory on its path it
+// cannot search, or a file where a directory should be) is never "not used"
+// or "no tokens yet": the service cannot use it either.
+func TestDatabasesTheServiceCannotReachAreNotReportedMissing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root searches a mode-0000 directory")
+	}
+	app := t.TempDir()
+	writeFile(t, filepath.Join(app, "locked/api_tokens.db"), "", 0o600)
+	writeFile(t, filepath.Join(app, ".env"), "LENS_ACCESS_DB=.env/access.db\nLENS_API_TOKEN_DB=locked/api_tokens.db\n", 0o600)
+	if err := os.Chmod(filepath.Join(app, "locked"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(app, "locked"), 0o700) })
+	checks := serviceChecksFor(t, serviceOptions{Home: app}, t.TempDir())
+	for name, want := range map[string]string{"token-db": "permission denied", "access-db": "not a directory"} {
+		if c := checks[name]; c.Status != StatusFail || !strings.Contains(c.Detail, "cannot be checked") || !strings.Contains(c.Detail, want) {
+			t.Errorf("%s = %+v, want a failure that says why (%s)", name, c, want)
+		}
+	}
+}
+
+// A symlink anywhere in the service's part of a database path is reported,
+// not followed: each link here leads to a private database the service owns,
+// which would pass if it were followed.
+func TestDatabaseLinksOnTheWayAreNotFollowed(t *testing.T) {
+	elsewhere := t.TempDir()
+	writeFile(t, filepath.Join(elsewhere, "access.db"), "", 0o600)
+	writeFile(t, filepath.Join(elsewhere, "api_tokens.db"), "", 0o600)
+
+	app, root := t.TempDir(), t.TempDir()
+	symlink(t, elsewhere, filepath.Join(app, "data"))          // LENS_ACCESS_DB=data/access.db
+	symlink(t, elsewhere, filepath.Join(root, "var/lib/lens")) // the default token database's directory
+	writeFile(t, filepath.Join(app, ".env"), "LENS_AUTH_MODE=central\nLENS_ACCESS_DB=data/access.db\n", 0o600)
+	checks := serviceChecksFor(t, serviceOptions{Home: app}, root)
+	for _, name := range []string{"access-db", "token-db"} {
+		if c := checks[name]; c.Status != StatusFail || !strings.Contains(c.Detail, "symlink") {
+			t.Errorf("%s = %+v, want the link on its path reported", name, c)
+		}
+	}
+}
+
+// managed-files: a missing one on the new layout is a failure the service
+// cannot fix (lens serve does not start without it), a bad one on the new
+// layout needs root, and a subdirectory the service cannot look at is not
+// "missing".
+func TestManagedFilesRemediesFitTheLayout(t *testing.T) {
+	t.Run("missing on the new layout", func(t *testing.T) {
+		c := serviceChecksFor(t, serviceOptions{Home: t.TempDir(), NewLayout: true, User: "lens"}, t.TempDir())["managed-files"]
+		if c.Status != StatusFail || strings.Contains(c.Detail, "lens restart") || !strings.Contains(c.Detail, "As root, make an empty managed-files") ||
+			!strings.Contains(c.Detail, "lens:lens") {
+			t.Fatalf("managed-files = %+v", c)
+		}
+	})
+	t.Run("missing on the old layout", func(t *testing.T) {
+		c := serviceChecksFor(t, serviceOptions{Home: t.TempDir()}, t.TempDir())["managed-files"]
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "lens restart") {
+			t.Fatalf("managed-files = %+v", c)
+		}
+	})
+	t.Run("a link on the new layout", func(t *testing.T) {
+		app := t.TempDir()
+		symlink(t, t.TempDir(), filepath.Join(app, "managed-files"))
+		c := serviceChecksFor(t, serviceOptions{Home: app, NewLayout: true}, t.TempDir())["managed-files"]
+		if c.Status != StatusFail || strings.Contains(c.Detail, "Move it aside as the service account") ||
+			!strings.Contains(c.Detail, "stop lens, then as root move it aside") {
+			t.Fatalf("managed-files = %+v", c)
+		}
+	})
+	t.Run("subdirectories it cannot look at", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root searches a mode-0000 directory")
+		}
+		app := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(app, "managed-files/inputs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(app, "managed-files"), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(app, "managed-files"), 0o755) })
+		c := serviceChecksFor(t, serviceOptions{Home: app}, t.TempDir())["managed-files"]
+		if c.Status != StatusFail || strings.Contains(c.Detail, "Missing") || !strings.Contains(c.Detail, "permission denied") {
+			t.Fatalf("managed-files = %+v", c)
+		}
+	})
+}
+
+// On the new layout root compares the running process with bin/lens only
+// when bin/lens is root's: a link another account made to the running
+// process would otherwise pass.
+func TestRunningBinaryNeedsARootBinary(t *testing.T) {
+	app, root := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "proc/42"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "running"), "", 0o755)
+	symlink(t, filepath.Join(root, "running"), filepath.Join(root, "proc/42/exe"))
+	symlink(t, filepath.Join(root, "proc/42/exe"), filepath.Join(app, "bin/lens")) // planted
+	trusted := trustUnder(app)
+	f := &fakeHost{trusted: func(p string) error {
+		if p == filepath.Join(app, "bin/lens") {
+			return os.ErrPermission
+		}
+		return trusted(p)
+	}}
+	f.run = func(_ RunOptions, argv []string) (int, string) {
+		if argv[0] == "systemctl" && contains(argv, "--property=MainPID") {
+			return 0, "42"
+		}
+		return 127, ""
+	}
+	if c := diagnose(f, app, root)["running-binary"]; c.Status != StatusFail || !strings.Contains(c.Detail, "not a binary only root can change") {
+		t.Fatalf("running-binary = %+v", c)
+	}
+}

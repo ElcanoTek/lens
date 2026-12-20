@@ -831,7 +831,14 @@ change:
   them (`env-readable`, `configuration`, `config-readable`), the databases,
   `managed-files/`, the job queue, disk space and Podman, and on the old
   layout the release binary, `env-permissions` and `python-venv`. It reports
-  symlinks and FIFOs instead of following or opening them. Podman is probed
+  symlinks and FIFOs instead of following or opening them, including a link
+  in a directory on the way (`data/`, `/var/lib/lens`), and a database or
+  `managed-files/` entry it cannot even look at is a failure, never "missing".
+  On the new layout the service cannot create `managed-files/` in root's home
+  (and `lens serve` does not start without it), so a missing one fails and
+  asks root for an empty directory owned by `lens`. The service half starts
+  in the Lens home, so a missing home, or one the service cannot enter, is
+  reported as such. Podman is probed
   only when the service has its runtime directory (`/run/user/<uid>`).
   `service-checks` says whether this half ran.
 
