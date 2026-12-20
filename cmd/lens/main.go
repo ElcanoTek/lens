@@ -104,7 +104,11 @@ func run(args []string) int {
 		}
 		return submit.Main(rest)
 	case "migrate-access-db":
-		if refuseBrokenHome(cmd) || refuseRootMigrate(rest) {
+		// Only root is stopped on a broken home: a caller who is not root
+		// (the service half lens internal migrate-access-db runs, or an
+		// operator outside the group of a 0750 home) acts on nothing of
+		// root's, and may not even see inside the home it would ask about.
+		if (os.Geteuid() == 0 && refuseBrokenHome(cmd)) || refuseRootMigrate(rest) {
 			return 1
 		}
 		return auth.MigrateAccessDBMain(rest)

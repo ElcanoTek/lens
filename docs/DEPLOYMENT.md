@@ -580,6 +580,12 @@ On such a box:
 - `lens update` says "nothing to update" only when the live release is
   already the target: on release folders `current` must name a release of
   that commit with `bin` going through it, not only `.deployed-revision`.
+  It compares the target, and lists incoming commits, against the commit the
+  box runs (the current release's), not the clone's `HEAD`, which a switch
+  back or `lens rollback` leaves on the release that was left.
+- `lens migrate-access-db` stops only root on a broken home; the service half
+  that `lens internal migrate-access-db` runs is not root and acts on nothing
+  of root's.
 - `lens submit` by an operator who is not root re-runs under sudo before it
   looks at a root-owned home, as the other operator commands do. The clone's own `HEAD` never
   picks the target: it is `--tag`, else the latest release, or with

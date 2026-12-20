@@ -161,7 +161,16 @@ if [[ "$NEW_LAYOUT" == 1 && "${LENS_UPDATE_NO_PULL:-0}" == "1" && -z "${LENS_UPD
   cur_rev="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)")" && [[ "$cur_rev" =~ ^[0-9a-f]{40}$ ]] \
     || die "$APP_DIR/current has no REVISION to rebuild"
   git checkout --quiet --detach "$cur_rev" || die "the current release's commit ${cur_rev:0:12} is not in $SRC_DIR"
-  before_sha="$cur_rev"
+fi
+if [[ "$NEW_LAYOUT" == 1 && -z "${LENS_UPDATE_BASE_SHA:-}" ]]; then
+  # What the box runs is the current release's commit, not the clone's
+  # HEAD: a switch back or lens rollback leaves the clone on the release
+  # that was left. "Nothing to update" and the incoming commits are asked
+  # of the live commit (kept as the clone's HEAD when the clone lacks it).
+  live_rev="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)" 2>/dev/null || true)"
+  if [[ "$live_rev" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$live_rev^{commit}" 2>/dev/null; then
+    before_sha="$live_rev"
+  fi
 fi
 
 if [[ "$FROM_SOURCE" != "1" ]]; then

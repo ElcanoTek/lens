@@ -780,6 +780,43 @@ func TestBootstrapRerunRunsTheNewestBootstrap(t *testing.T) {
 	b.assertOn(t, b.link(t, "current"), sha)
 }
 
+// After lens rollback the clone stays on the release that was left, while
+// the box runs the older one. update compares the target with what the box
+// runs: a target that is the live release is nothing to update (the
+// service is not touched), and the newer one lists its commits.
+func TestUpdateComparesWithTheLiveReleaseNotTheClone(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	sha1 := b.git(t, b.src, "rev-parse", "HEAD")
+	b.git(t, b.origin, "branch", "pin", sha1)
+	sha2 := b.commit(t, "release 2 of the live-release test")
+	mustOK(t, "update", b.update(t))
+	mustOK(t, "rollback", b.rollback(t))
+	b.assertOn(t, r1, sha1)
+	if b.git(t, b.src, "rev-parse", "HEAD") != sha2 {
+		t.Fatal("the rollback moved the clone; this test needs it left on release 2")
+	}
+
+	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	r := b.update(t, "LENS_UPDATE_BRANCH=pin")
+	mustOK(t, "update to the live commit", r)
+	if !strings.Contains(r.stdout, "nothing to update") {
+		t.Fatalf("an update to the commit the box runs was not a no-op:\n%s", r.stdout)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops {
+		t.Fatalf("the no-op update stopped the service (%d stops, was %d)", got, stops)
+	}
+	b.assertOn(t, r1, sha1)
+
+	r = b.update(t)
+	mustOK(t, "update to release 2 again", r)
+	if !strings.Contains(r.stdout, "release 2 of the live-release test") {
+		t.Fatalf("the incoming commits did not list release 2:\n%s", r.stdout)
+	}
+	b.assertOn(t, b.link(t, "current"), sha2)
+}
+
 // lens submit by an operator who cannot see inside a root-owned home (a
 // 0750 root:lens one, with the operator outside the group) decides nothing
 // about it: it re-runs under sudo, where root checks the home, instead of
@@ -820,6 +857,19 @@ func TestSubmitOnAClosedHomeReRunsUnderSudo(t *testing.T) {
 		})
 	if r.code != 0 || !strings.Contains(readFileOr(sudoLog), "submit "+filepath.Join(op, "sites.csv")) {
 		t.Fatalf("exit %d, sudo ran %q\n%s\n%s", r.code, readFileOr(sudoLog), r.stdout, r.stderr)
+	}
+
+	// migrate-access-db stops only root on a broken home: the same caller
+	// asking it (as the service half does, with LENS_APP_DIR not this
+	// home) is not refused for a home it cannot see into.
+	r = runCmd(t, []string{lens, "migrate-access-db", "--help"},
+		env("PATH=/usr/bin:/bin", "LENS_APP_DIR="+home, "HOME="+op),
+		func(c *exec.Cmd) {
+			c.Dir = op
+			c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
+		})
+	if r.code != 0 || !strings.Contains(r.stdout, "usage: lens migrate-access-db") {
+		t.Fatalf("migrate-access-db --help as a caller who is not root: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
 }
 
