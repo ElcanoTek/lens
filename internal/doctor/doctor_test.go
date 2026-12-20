@@ -387,21 +387,22 @@ func TestLoginRedirectIsNotReadiness(t *testing.T) {
 // The service reads .env itself: a file it cannot open fails env-readable
 // even when the mode looks private, and the remedy is not a root chown.
 func TestFlagsEnvTheServiceUserCannotRead(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root reads a mode-0000 file")
-	}
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, ".env"), "OPENROUTER_API_KEY=x\n", 0o600)
 	if err := os.Chmod(filepath.Join(dir, ".env"), 0); err != nil {
 		t.Fatal(err)
 	}
 	checks := diagnose(&fakeHost{acct: selfAccount()}, dir, dir)
+	// The mode check holds whoever runs the test.
+	if c := checks["env-permissions"]; c.Status != StatusFail {
+		t.Fatalf("env-permissions (mode 0000 on the old layout) = %+v", c)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode-0000 file, so env-readable passes as root")
+	}
 	if c := checks["env-readable"]; c.Status != StatusFail || !strings.Contains(c.Detail, "permission denied") ||
 		!strings.Contains(c.Detail, "sudo lens env edit") || strings.Contains(c.Detail, "chown") {
 		t.Fatalf("env-readable = %+v", c)
-	}
-	if c := checks["env-permissions"]; c.Status != StatusFail {
-		t.Fatalf("env-permissions (mode 0000 on the old layout) = %+v", c)
 	}
 }
 
