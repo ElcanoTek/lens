@@ -365,13 +365,17 @@ Nothing in Lens uses it; the cost is that there is no live `caddy reload`, so
 bootstrap and `lens tls reload` apply a changed Caddyfile by restarting Caddy.
 `lens update` applies the same global options (step 2 of
 [Updating](#updating-and-rolling-back)), so a box bootstrapped before these changes gets them
-on its next update. To apply them without updating, run (as root) the command
-`lens doctor` prints for `caddy-http3` or `caddy-admin`:
+on its next update. On a box on the new layout, where `/opt/lens/current` is a
+release only root can change, `lens doctor` prints a command for `caddy-http3`
+or `caddy-admin` that applies them without updating (as root):
 
 ```bash
-bash -c '. /opt/lens-src/scripts/lib/caddy-site.sh && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' \
+bash -c '. /opt/lens/current/scripts/lib/caddy-site.sh && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' \
   && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart
 ```
+
+Elsewhere the remedy is `lens update`: root no longer sources the helper from
+`/opt/lens-src`, which the service account can change on an old box.
 
 The edit is idempotent and extends the existing global block (an `admin`
 option already there is kept); `lens tls restart` drops open connections for
@@ -769,7 +773,7 @@ Afterwards:
 
 ```bash
 lens --version          # Go build version and commit
-lens doctor --strict    # binary, assets, release, python-venv: no leftovers
+lens doctor --strict    # binary, assets, python-venv: no leftovers
 ```
 
 The Python release's uv cache under `/opt/lens/.cache/uv` and uv-managed
@@ -796,24 +800,48 @@ tools and the Go toolchain `lens update` builds with, configuration
 presence/key shape (no secret values), the access and token databases, the
 release binary (present, runs, and reports the commit in `.deployed-revision`),
 the dashboard assets embedded in it, service/readiness, whether the running
-process is the installed `bin/lens`, deployed revision, source drift, a
-retired Python `.venv` still on disk, `managed-files/` ownership, the job
-queue file, disk space, OS support deadline, rootless Podman and the Chrome
-image, Cockpit, Caddy (and whether its global block still leaves HTTP/3 on;
-see [Caddy](#caddy-recommended-and-what-bootstrap-installs)), and a leftover
+process is the installed `bin/lens`, a retired Python `.venv` still on disk,
+`managed-files/` ownership, the job queue file, disk space, OS support
+deadline, rootless Podman and the Chrome image, Cockpit, Caddy (and whether
+its global block still leaves HTTP/3 on; see
+[Caddy](#caddy-recommended-and-what-bootstrap-installs)), and a leftover
 `firecrawl.service` (run `lens update` to retire it). Run as
 root, it also warns when `sshd -T` reports `passwordauthentication yes` or
 `permitrootlogin yes` (see the production-support README, Access: SSH keys).
-`env-permissions` only checks that `.env` is mode 0600 or 0640. `env-readable` checks that the service user can open it. A root-owned
-0600 file passes the mode check, the dashboard still starts (systemd reads
-EnvironmentFile as root), and every job crashes because the analyzer loads
-`.env` as `lens`. `lens env edit` puts ownership back afterwards. `--public-url` also checks HTTPS and certificate validation.
-Missing optional containers are warnings; `--strict` makes warnings fail the check.
-The Podman probe runs from the service user's application directory, so root
-operators can invoke doctor from `/root` without causing a permissions false alarm.
-Git checks and deployment use a command-scoped `safe.directory` for the configured
-checkout; they work with legacy service-owned checkouts even when a systemd
-deployment has no `HOME`, without changing global Git configuration.
+`--public-url` also checks HTTPS and certificate validation. Missing optional
+containers are warnings; `--strict` makes warnings fail the check.
+
+Doctor runs in two halves, so root never acts on files the `lens` account can
+change:
+
+- **Root's half** checks the host and what only root can change. It runs no
+  `git` (there are no `release` or `checkout` checks any more) and never runs
+  anything from the service's files. `layout` says which layout the box is
+  on. On the **old layout**, where `lens` owns all of `/opt/lens`, root's half
+  does not open, run or name anything under `/opt/lens` or `/opt/lens-src`,
+  and `layout` is a warning until migration ships. On the **new layout**
+  (`/opt/lens` root-trusted), root's half also runs the root-owned
+  `bin/lens --version`, compares the running process with it, and checks that
+  `.env` (`env-permissions`) and `config.json` (`config-permissions`) are
+  regular files owned `root:lens`, mode 0640.
+- **The service half** (`lens internal doctor-service`) runs as `lens`
+  through the service runner (clean environment, no terminal, a timeout), so
+  it must start from the installed CLI: run `sudo lens doctor`, not a copy
+  under `/opt/lens`. It checks `.env` and `config.json` the way a job reads
+  them (`env-readable`, `configuration`, `config-readable`), the databases,
+  `managed-files/`, the job queue, disk space and Podman, and on the old
+  layout the release binary, `env-permissions` and `python-venv`. It reports
+  symlinks and FIFOs instead of following or opening them. Podman is probed
+  only when the service has its runtime directory (`/run/user/<uid>`).
+  `service-checks` says whether this half ran.
+
+What the service half prints is treated as data: root keeps only the check
+names it expects from it, with control characters removed. No remedy is a root
+`chown` or `chmod` on the service's files, and no remedy names their absolute
+paths; they are named relative to the Lens home (`managed-files/spool`).
+A root-owned 0600 `.env` still fails `env-readable`: the dashboard starts
+(systemd reads EnvironmentFile as root) but every job crashes because it
+loads `.env` as `lens`; `sudo lens env edit` puts the file back.
 It reports installed optional tool versions, not remote patch availability; use
 `lens host check` for DNF updates. DNF's “updates available” exit 100 is normalized
 to success, while repository failures remain errors.

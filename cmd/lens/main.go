@@ -15,6 +15,7 @@ import (
 	"github.com/ElcanoTek/lens/internal/apitoken"
 	"github.com/ElcanoTek/lens/internal/auth"
 	"github.com/ElcanoTek/lens/internal/config"
+	"github.com/ElcanoTek/lens/internal/doctor"
 	"github.com/ElcanoTek/lens/internal/dotenv"
 	"github.com/ElcanoTek/lens/internal/opscli"
 	"github.com/ElcanoTek/lens/internal/pipeline"
@@ -137,6 +138,10 @@ func serviceCommand(cmd string, args []string) int {
 //	    lens submit's opener, started as the caller (internal/submit).
 //	lens internal submit-service --input NAME [options]
 //	    lens submit's service half, started as the service by the runner.
+//	lens internal doctor-service --home DIR [--new-layout] [--main-pid N] [--image=IMAGE]
+//	    lens doctor's service half, started as the service by the runner:
+//	    checks the service's files with the service's rights and prints
+//	    JSON for root (internal/doctor); refused as root.
 //	lens internal migrate-access-db --app-dir DIR --state-dir DIR
 //	    root's side of the access database migration on the new layout
 //	    (internalmigrate.go).
@@ -172,6 +177,12 @@ func internalMain(args []string) int {
 			return submit.NewRunner().ServiceMain(rest, os.Stdin)
 		case "migrate-access-db":
 			return migrateAccessDBAsService(rest)
+		case "doctor-service":
+			if os.Geteuid() == 0 {
+				fmt.Fprintln(os.Stderr, "lens internal doctor-service runs as the service account, not root")
+				return 2
+			}
+			return doctor.ServiceMain(rest, os.Stdout, os.Stderr)
 		}
 	}
 	const usage = "usage: lens internal check-trusted|check-trusted-tree [--] PATH..."
