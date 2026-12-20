@@ -76,10 +76,14 @@ set -- "${ORIG_ARGS[@]}"
 . "$SRC_DIR/scripts/lib/layout2.sh"
 # shellcheck source=lib/hostname.sh
 . "$SRC_DIR/scripts/lib/hostname.sh"
-# Sourced now, not at the Caddy step: run from $INSTALL_SRC_DIR, step 3 moves
-# this checkout to the release it installs, which may predate these helpers.
+# Every helper is sourced now, not at the step that uses it: run from
+# $INSTALL_SRC_DIR, step 3 moves this checkout to the release it installs,
+# which may predate them, and this script must not mix its own helpers with
+# another release's.
 # shellcheck source=lib/caddy-site.sh
 . "$SRC_DIR/scripts/lib/caddy-site.sh"
+# shellcheck source=lib/dnscheck.sh
+. "$SRC_DIR/scripts/lib/dnscheck.sh"
 # runuser keeps the caller's working directory. Started from /root, the service
 # user's podman fails on the unreadable cwd (and so did uv on the Python
 # release: "failed to open file /root/uv.toml: Permission denied"). update.sh
@@ -203,7 +207,11 @@ if [[ "$NEW_LAYOUT" == 1 ]]; then
       reuse=1
     fi
     if [[ "$reuse" == 1 ]]; then
-      ok "reusing the root-only clone $INSTALL_SRC_DIR"
+      # Its HEAD is whatever the last install or update left (often an older
+      # tag): bring it to origin's default branch, as a fresh clone is, so
+      # root runs the newest bootstrap.sh, never a stale one.
+      head_sha="$(lens_l2_follow_default "$INSTALL_SRC_DIR")" || die "nothing changed"
+      ok "reusing the root-only clone $INSTALL_SRC_DIR, now at origin's default branch (${head_sha:0:12})"
     else
       new_src="$(mktemp -d "$(dirname -- "$INSTALL_SRC_DIR")/.lens-src-new-XXXXXX")"
       trap 'rm -rf "$new_src"' EXIT
@@ -375,21 +383,7 @@ if [[ "$NEW_LAYOUT" == 1 ]]; then
   WORK="$(mktemp -d "$HOME_DIR/releases/.build-XXXXXX")"
   trap 'rm -rf "$WORK"; if [[ "$L2_FRESH" == 1 ]]; then rm -rf "$HOME_DIR"; fi' EXIT
   if [[ "$FROM_SOURCE" == "1" ]]; then
-    lens_git "$INSTALL_SRC_DIR" fetch --quiet --force origin || die "could not fetch origin into $INSTALL_SRC_DIR"
-    default_branch="$(lens_git "$INSTALL_SRC_DIR" rev-parse --abbrev-ref refs/remotes/origin/HEAD)" \
-      && default_branch="${default_branch#origin/}" && [[ "$default_branch" =~ ^[A-Za-z0-9._/-]+$ ]] \
-      || die "could not tell origin's default branch in $INSTALL_SRC_DIR"
-    # Asked of the commit before the clone moves: a refused one never
-    # becomes the clone's checkout (nor its bootstrap.sh the one root runs
-    # next).
-    deploy_sha="$(lens_git "$INSTALL_SRC_DIR" rev-parse --verify "refs/remotes/origin/$default_branch^{commit}")" \
-      || die "origin's $default_branch is missing in $INSTALL_SRC_DIR"
-    lens_l2_commit_layout "$INSTALL_SRC_DIR" "$deploy_sha" \
-      || die "origin's $default_branch (${deploy_sha:0:12}) predates the layout-2 release folders (no deploy/layout saying 2); the clone is unchanged, nothing installed"
-    lens_git "$INSTALL_SRC_DIR" checkout --quiet -B "$default_branch" "$deploy_sha" \
-      || die "could not check out origin's $default_branch in $INSTALL_SRC_DIR"
-    lens_l2_src_layout "$INSTALL_SRC_DIR" || die "this checkout predates the layout-2 release folders (no deploy/layout saying 2)"
-    deploy_sha="$(lens_git "$INSTALL_SRC_DIR" rev-parse HEAD)"
+    deploy_sha="$(lens_l2_follow_default "$INSTALL_SRC_DIR")" || die "nothing installed"
     deploy_describe="$(bash "$INSTALL_SRC_DIR/scripts/version.sh" --repo "$INSTALL_SRC_DIR" describe 2>/dev/null || printf '%s' "${deploy_sha:0:12}")"
     rsync -a "${LENS_STATE_EXCLUDES[@]}" "$INSTALL_SRC_DIR/" "$WORK/tree/"
     lens_build "$WORK/tree" "$deploy_sha" "$deploy_describe" || die "build failed"
@@ -640,8 +634,7 @@ step "7/7  Reverse proxy / TLS"
 if [[ "$SETUP_CADDY" == "y" ]]; then
   # Public DNS, not this box's resolver: /etc/hosts maps the hostname to
   # 127.0.0.1 (lens_set_hostname), which is not what Let's Encrypt sees.
-  # shellcheck source=lib/dnscheck.sh
-  . "$SRC_DIR/scripts/lib/dnscheck.sh"
+  # (lib/dnscheck.sh is sourced at the top, with the other helpers.)
   lens_dns_precheck "$HOSTNAME_FOR_TLS" || true
 
   dnf install -y caddy >/dev/null

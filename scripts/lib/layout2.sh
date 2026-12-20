@@ -40,6 +40,28 @@ lens_l2_commit_layout() {
   [[ "$(lens_git "$1" cat-file blob "$2:deploy/layout" 2>/dev/null | tr -d '[:space:]')" == 2 ]]
 }
 
+# lens_l2_follow_default SRC: fetch origin into the root-only clone SRC and
+# check out the tip of origin's default branch (a local branch of that name),
+# as a fresh clone is; the SHA on stdout. The commit must say layout 2, asked
+# of git's objects before the clone moves, so a refused one never becomes the
+# clone's checkout nor its bootstrap.sh the one root runs next.
+lens_l2_follow_default() {
+  local src="$1" branch sha
+  lens_git "$src" fetch --quiet --force origin || { echo "could not fetch origin into $src" >&2; return 1; }
+  branch="$(lens_git "$src" rev-parse --abbrev-ref refs/remotes/origin/HEAD)" &&
+    branch="${branch#origin/}" && [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] ||
+    { echo "could not tell origin's default branch in $src" >&2; return 1; }
+  sha="$(lens_git "$src" rev-parse --verify "refs/remotes/origin/$branch^{commit}")" ||
+    { echo "origin's $branch is missing in $src" >&2; return 1; }
+  lens_l2_commit_layout "$src" "$sha" || {
+    echo "origin's $branch (${sha:0:12}) predates the layout-2 release folders (no deploy/layout saying 2); the clone is unchanged" >&2
+    return 1
+  }
+  lens_git "$src" checkout --quiet -B "$branch" "$sha" || { echo "could not check out origin's $branch in $src" >&2; return 1; }
+  lens_l2_src_layout "$src" || { echo "$src predates the layout-2 release folders (no deploy/layout saying 2)" >&2; return 1; }
+  printf '%s' "$sha"
+}
+
 # lens_l2_clean_clone SRC: the clone has no change git can see (modified,
 # staged or untracked files), the same test update.sh makes: a release is
 # staged from the clone's scripts/ and deploy/ as they are on disk, so only a

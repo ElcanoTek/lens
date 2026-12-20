@@ -569,11 +569,19 @@ On such a box:
 - Bootstrap makes its clone first: it reuses `/opt/lens-src` only when the
   current release's binary finds it root-only all the way down and git sees
   no change in it (an edited or untracked file would be staged into the
-  release), otherwise it
+  release), and then first brings it to the tip of origin's default branch, as
+  a fresh clone is (a clone left on an older tag would otherwise run that
+  tag's `bootstrap.sh`); otherwise it
   clones afresh into `/opt/.lens-src-new-XXXXXX` (`git clone` as root, then
-  0700), moves the old one into `/opt/.lens-retired/`, and re-runs the clone's
+  0700), moves the old one into `/opt/.lens-retired/`. Either way it re-runs the clone's
   own `bootstrap.sh`, only when the clone says layout 2 (an older
-  `bootstrap.sh` would sync a tree over the home). The clone's own `HEAD` never
+  `bootstrap.sh` would sync a tree over the home), and that script sources
+  every helper before it moves the clone to the release it installs.
+- `lens update` says "nothing to update" only when the live release is
+  already the target: on release folders `current` must name a release of
+  that commit with `bin` going through it, not only `.deployed-revision`.
+- `lens submit` by an operator who is not root re-runs under sudo before it
+  looks at a root-owned home, as the other operator commands do. The clone's own `HEAD` never
   picks the target: it is `--tag`, else the latest release, or with
   `--from-source` the tip of origin's default branch. A fresh install builds
   the home in a root-only `/opt/.lens-new-XXXXXX` and renames it to

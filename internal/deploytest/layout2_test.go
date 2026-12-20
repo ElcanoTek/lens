@@ -722,23 +722,113 @@ func TestUpdateRefusesATagThatPredatesLayout2(t *testing.T) {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), before)
 	}
 
-	// The same tag again, with the bin link and .deployed-revision gone (what
-	// doctor sends an operator to lens update or rebuild for): the release is
-	// reused, current already names it, and the switch still puts both back
-	// and leaves previous alone.
-	for _, name := range []string{"bin", ".deployed-revision"} {
-		if err := os.Remove(filepath.Join(b.app, name)); err != nil {
-			t.Fatal(err)
+	// The same tag again, with the bin link gone but .deployed-revision
+	// still naming the tag's commit (what doctor sends an operator to lens
+	// update for): that is not "nothing to update". The release is reused,
+	// current already names it, and the switch puts bin back and leaves
+	// previous alone. The same with .deployed-revision gone too.
+	for _, gone := range [][]string{{"bin"}, {"bin", ".deployed-revision"}} {
+		for _, name := range gone {
+			if err := os.Remove(filepath.Join(b.app, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := b.update(t, kv...)
+		mustOK(t, "the same tag again", r)
+		if strings.Contains(r.stdout, "nothing to update") {
+			t.Fatalf("%v removed, update said nothing to update:\n%s", gone, r.stdout)
+		}
+		b.assertOn(t, tag, sha)
+		if got := strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))); got != sha {
+			t.Fatalf(".deployed-revision is %q, want %s", got, sha)
+		}
+		if b.link(t, "previous") != before {
+			t.Fatalf("previous moved to %q on a same-release switch", b.link(t, "previous"))
 		}
 	}
-	mustOK(t, "the same tag again", b.update(t, kv...))
+
+	// current pointed back at the older release by hand (the broken-home
+	// remedy), .deployed-revision untouched: the update switches to the tag
+	// again instead of reporting nothing to do.
+	if err := replaceLink(filepath.Join(b.app, "current"), "releases/"+before); err != nil {
+		t.Fatal(err)
+	}
+	r = b.update(t, kv...)
+	mustOK(t, "the tag after current was pointed back", r)
+	if strings.Contains(r.stdout, "nothing to update") {
+		t.Fatalf("current on %s, update said nothing to update:\n%s", before, r.stdout)
+	}
 	b.assertOn(t, tag, sha)
-	if got := strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))); got != sha {
-		t.Fatalf(".deployed-revision is %q, want %s", got, sha)
+}
+
+// A bootstrap re-run that reuses the root-only clone first brings it to
+// origin's default branch, as a fresh clone is, so root runs the newest
+// bootstrap.sh, not the one the last install or update left checked out.
+func TestBootstrapRerunRunsTheNewestBootstrap(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	boot := filepath.Join(b.origin, "scripts/bootstrap.sh")
+	const marker = "bootstrap from origin's newest main"
+	write(t, boot, strings.Replace(readFile(t, boot), "set -- \"${ORIG_ARGS[@]}\"\n",
+		"set -- \"${ORIG_ARGS[@]}\"\n[[ \"${LENS_BOOTSTRAP_IN_CLONE:-0}\" != 1 ]] || echo \""+marker+"\"\n", 1), 0o755)
+	sha := b.commit(t, "a newer bootstrap.sh")
+	r := b.bootstrap(t, b.origin)
+	mustOK(t, "re-run", r)
+	if !strings.Contains(r.stdout, "reusing the root-only clone") || !strings.Contains(r.stdout, marker) {
+		t.Fatalf("the re-run did not run origin's newest bootstrap.sh from the reused clone:\n%s", r.stdout)
 	}
-	if b.link(t, "previous") != before {
-		t.Fatalf("previous moved to %q on a same-release switch", b.link(t, "previous"))
+	b.assertOn(t, b.link(t, "current"), sha)
+}
+
+// lens submit by an operator who cannot see inside a root-owned home (a
+// 0750 root:lens one, with the operator outside the group) decides nothing
+// about it: it re-runs under sudo, where root checks the home, instead of
+// reading the closed home as broken.
+func TestSubmitOnAClosedHomeReRunsUnderSudo(t *testing.T) {
+	b := newL2Box(t)
+	op := filepath.Join(b.dir, "op")
+	if err := os.MkdirAll(filepath.Join(op, "stubs"), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.Mkdir(filepath.Join(op, "log"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(op, "log"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	lens := filepath.Join(op, "lens")
+	write(t, lens, readFile(t, b.real), 0o755)
+	sudoLog := filepath.Join(op, "log", "sudo")
+	write(t, filepath.Join(op, "stubs", "sudo"), "#!/bin/sh\necho \"$*\" > "+sudoLog+"\n", 0o755)
+	write(t, filepath.Join(op, "sites.csv"), "domain\nexample.com\n", 0o644)
+	home := filepath.Join(b.dir, "closed")
+	write(t, filepath.Join(home, ".env"), "A=1\n", 0o640)
+	if err := os.Chmod(home, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	nobody, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skip("no nobody account")
+	}
+	uid, _ := strconv.Atoi(nobody.Uid)
+	gid, _ := strconv.Atoi(nobody.Gid)
+	r := runCmd(t, []string{lens, "submit", filepath.Join(op, "sites.csv")},
+		env("PATH="+filepath.Join(op, "stubs")+":/usr/bin:/bin", "LENS_APP_DIR="+home, "LENS_APP_USER=root", "HOME="+op),
+		func(c *exec.Cmd) {
+			c.Dir = op
+			c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
+		})
+	if r.code != 0 || !strings.Contains(readFileOr(sudoLog), "submit "+filepath.Join(op, "sites.csv")) {
+		t.Fatalf("exit %d, sudo ran %q\n%s\n%s", r.code, readFileOr(sudoLog), r.stdout, r.stderr)
+	}
+}
+
+func readFileOr(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 // A root home with release folders but no current release (current gone,
@@ -1053,8 +1143,10 @@ func TestBootstrapFromSourceRefusesAPreLayout2MainBeforeTheCloneMoves(t *testing
 	sha := b.git(t, b.src, "rev-parse", "HEAD")
 	b.git(t, b.origin, "rm", "-q", "deploy/layout")
 	b.git(t, b.origin, "commit", "-q", "-m", "main before the layout marker")
+	// Refused at step 0, where the reused clone would be brought to
+	// origin's default branch, before anything else runs.
 	r := b.bootstrap(t, b.src)
-	if r.code == 0 || !strings.Contains(r.stderr, "predates the layout-2 release folders") || !strings.Contains(r.stdout, "reusing the root-only clone") {
+	if r.code == 0 || !strings.Contains(r.stderr, "predates the layout-2 release folders") || strings.Contains(r.stdout, "1/7") {
 		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
 	if b.git(t, b.src, "rev-parse", "HEAD") != sha || !exists(filepath.Join(b.src, "deploy/layout")) {

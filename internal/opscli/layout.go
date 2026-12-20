@@ -63,6 +63,10 @@ func (c *CLI) brokenLayoutAt(app string) error {
 // commands an operator runs as themselves, and a caller who cannot see inside
 // it (a 0750 root:lens home, say) would read either layout's markers as
 // missing and take the wrong path; root sees them all.
+// RootDecides is rootDecides for this process: commands that re-run under
+// sudo themselves (lens submit) ask it before looking at the home.
+func RootDecides() bool { return New().rootDecides() }
+
 func (c *CLI) rootDecides() bool {
 	return c.Geteuid() != 0 && c.HomeIsRoots(c.appDir())
 }

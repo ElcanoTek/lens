@@ -94,8 +94,12 @@ func run(args []string) int {
 		}
 		return inProcess()
 	case "submit":
-		// submit does its own root phase (spool entry) and hand-off.
-		if refuseBrokenHome(cmd) {
+		// submit does its own root phase (spool entry) and hand-off. Like
+		// the operator commands, a caller who is not root decides nothing
+		// about a root-owned home (it may not even see inside one that is
+		// 0750 root:lens): submit re-runs under sudo, and the check runs
+		// there.
+		if !opscli.RootDecides() && refuseBrokenHome(cmd) {
 			return 1
 		}
 		return submit.Main(rest)
