@@ -128,7 +128,13 @@ func newL2Box(t *testing.T) *l2Box {
 	b.git(t, b.origin, "init", "-q", "-b", "main")
 	b.commit(t, "release 1")
 
-	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"`)
+	// As systemd does, stop and is-active fail for a unit that is not
+	// installed (a fresh box).
+	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"
+case "$*" in
+  "stop lens.service") [ -f "`+filepath.Join(b.units, "lens.service")+`" ] || { echo "Unit lens.service not loaded." >&2; exit 5; } ;;
+  "is-active --quiet lens.service") [ -f "`+filepath.Join(b.units, "lens.service")+`" ] || exit 3 ;;
+esac`)
 	// The health check fails as many times as health-fails says, then
 	// answers 200; every other curl call is the real one.
 	realCurl, err := exec.LookPath("curl")
@@ -318,8 +324,8 @@ func TestBootstrapInstallsReleaseFolders(t *testing.T) {
 	if want := "migrate --app-dir " + b.app + " --state-dir " + b.state + " --user " + b.user; !strings.Contains(readFile(t, b.migrateLog), want) {
 		t.Errorf("migrate calls:\n%s\nwant %q", readFile(t, b.migrateLog), want)
 	}
-	if !strings.Contains(readFile(t, b.systemctlLog), "restart lens.service") {
-		t.Error("the service was not started")
+	if log := readFile(t, b.systemctlLog); !strings.Contains(log, "enable lens.service\nstart lens.service") {
+		t.Errorf("the service was not enabled and started:\n%s", log)
 	}
 	if exists(filepath.Join(b.etcUnits, "lens.service")) {
 		t.Error("the unit went to the directory kept free for a mask")
@@ -1074,5 +1080,103 @@ func TestReleaseManifestLayoutGate(t *testing.T) {
 	f.update(func(f *releaseFixture) { f.layout = 20 })
 	if r := verify("LENS_RELEASE_NEED_LAYOUT2=1"); r.code == 0 {
 		t.Fatal("layout 20 read as layout 2")
+	}
+}
+
+// A switch back after a failed health check verifies the release it returns
+// to first, as lens rollback always did: update and a bootstrap re-run share
+// lens_l2_activate with it. A release that was current but has since been
+// changed (its unit, here) is not switched back to: its unit and CLI are
+// never installed, the box stays on the new release with the service
+// stopped, and the reason is printed.
+func TestASwitchBackVerifiesTheReleaseItReturnsTo(t *testing.T) {
+	for _, via := range []string{"update", "bootstrap"} {
+		t.Run(via, func(t *testing.T) {
+			b := newL2Box(t)
+			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+			r1 := b.link(t, "current")
+			const tampered = "[Service]\nExecStart=/bin/sh -c 'echo changed'\n"
+			write(t, filepath.Join(b.app, "releases", r1, "deploy/lens-layout2.service"), tampered, 0o644)
+			b.commit(t, "release 2")
+			write(t, b.healthFails, "1", 0o600)
+			var r result
+			if via == "update" {
+				r = b.update(t)
+			} else {
+				r = b.bootstrap(t, b.origin)
+			}
+			if r.code == 0 || !strings.Contains(r.stderr, "releases/"+r1+" does not verify; not switching back") {
+				t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+			}
+			if strings.Contains(r.stdout, "previous Lens release restored") {
+				t.Fatalf("switched back to a changed release:\n%s", r.stdout)
+			}
+			if got := readFile(t, filepath.Join(b.units, "lens.service")); got == tampered {
+				t.Fatal("the changed release's unit was installed")
+			}
+			r2 := b.link(t, "current")
+			if r2 == r1 || b.link(t, "previous") != r1 {
+				t.Fatalf("current %q previous %q, want the new release and %q", r2, b.link(t, "previous"), r1)
+			}
+			if !bytes.Equal([]byte(readFile(t, b.cli)), []byte(readFile(t, filepath.Join(b.app, "releases", r2, "bin/lens")))) {
+				t.Error("the CLI is not the new release's")
+			}
+			log := readFile(t, b.systemctlLog)
+			if !strings.HasSuffix(strings.TrimSpace(log), "stop lens.service") {
+				t.Errorf("the service was not left stopped:\n%s", log)
+			}
+		})
+	}
+}
+
+// A bootstrap re-run stops lens.service only once every preflight check
+// has passed: a unit file in /etc/systemd/system that would shadow the one
+// installed stops it with the service still running and nothing switched.
+func TestBootstrapRerunStopsTheServiceOnlyAfterPreflight(t *testing.T) {
+	b := newL2Box(t)
+	sha1 := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	b.commit(t, "release 2")
+	write(t, filepath.Join(b.etcUnits, "lens.service"), "[Service]\n", 0o644)
+	write(t, b.systemctlLog, "", 0o644)
+	r := b.bootstrap(t, b.origin)
+	if r.code == 0 || !strings.Contains(r.stderr, "would override") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if log := readFile(t, b.systemctlLog); strings.Contains(log, "stop") {
+		t.Fatalf("the service was stopped before the preflight failed:\n%s", log)
+	}
+	b.assertOn(t, r1, sha1)
+	if b.link(t, "previous") != "" {
+		t.Fatalf("previous is %q, want none", b.link(t, "previous"))
+	}
+}
+
+// lens rollback onto a previous release that then fails its health check
+// switches back to the release it left, as a failed update does: current
+// and previous end as they were, not on the failing release with previous
+// cleared.
+func TestAFailedRollbackSwitchesBack(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	sha2 := b.commit(t, "release 2")
+	mustOK(t, "update 2", b.update(t))
+	r2 := b.link(t, "current")
+	write(t, b.healthFails, "1", 0o600)
+	r := b.rollback(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "switching back to releases/"+r2) ||
+		!strings.Contains(r.stdout, "previous Lens release restored (releases/"+r2+")") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	b.assertOn(t, r2, sha2)
+	if b.link(t, "previous") != r1 {
+		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r1)
+	}
+	// Healthy, the same rollback goes through and clears previous.
+	mustOK(t, "rollback", b.rollback(t))
+	if b.link(t, "current") != r1 || b.link(t, "previous") != "" {
+		t.Fatalf("current %q previous %q after the rollback", b.link(t, "current"), b.link(t, "previous"))
 	}
 }

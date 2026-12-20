@@ -531,21 +531,37 @@ On such a box:
   the clone moves to it. `update.sh` checks the clone is
   root-only all the way down before root runs git in it, stages the target as a
   new release, then hands over to the staged release's own `update.sh`, which
-  runs the podman steps, stops the service, switches `current` (the release it
-  replaces becomes `previous`, unless both were built from the same commit, so
-  `lens rebuild` keeps the rollback target), installs that release's unit, CLI
-  and motd, restarts and health-checks. On a failure after the switch it
-  switches back, with the unit and CLI of the release it returned to. After a
-  successful update every release but `current` and `previous` is deleted.
+  runs the podman steps and then switches to it (below). After a successful
+  update every release but `current` and `previous` is deleted.
   `lens rebuild` rebuilds the current release's commit (its `REVISION`), not
   whatever the clone was left on, so it never redeploys a release that an
   update or `lens rollback` just switched away from. The service's folders are
   made before podman runs as the service.
+- Every switch between releases (an update, a bootstrap re-run, a fresh
+  install, `lens rollback`) is one function, `lens_l2_activate` in
+  `scripts/lib/layout2.sh`, so all of them keep the same order:
+  1. Preflight, changing nothing: a binary root already trusts verifies the
+     target release, and no unit file in `/etc/systemd/system` shadows the
+     one installed. A failure here leaves the service running.
+  2. Only then is the service stopped and the access database migrated (as
+     the service). If that fails, nothing has switched and the service is
+     started again.
+  3. `current` moves to the target, and the release it leaves stays
+     reachable as `previous` (unless both were built from the same commit,
+     so `lens rebuild` keeps the rollback target); the target's unit, CLI
+     and motd are installed, the service starts, and `/health` is checked.
+  4. On any failure in 2 or 3 (or an interrupt) it switches back. The
+     release to return to is verified first, and one that no longer
+     verifies is never switched back to: the service is left stopped and
+     the reason printed. Otherwise `current`, `previous`, the unit and the
+     CLI are put back and it is started and health-checked. Older releases
+     are pruned only after the new one is healthy.
 - `lens rollback` checks `previous` with the current release's binary (never
-  `previous`'s own, which runs as root only once it verifies), switches
-  `current` to it, installs that release's unit and CLI, restarts,
-  health-checks and clears `previous` (a second rollback refuses). There are
-  no snapshots of a live tree.
+  `previous`'s own, which runs as root only once it verifies), switches to it
+  as above and, once it is healthy, clears `previous` (a second rollback
+  refuses). A rollback whose target fails its health check switches back to
+  the release it left, with `previous` as it was. There are no snapshots of a
+  live tree.
 - `lens config edit` edits a copy of `config.json` in root's
   `/run/lens-deploy` (starting from the defaults when there is none) and writes
   back only a JSON object, `root:lens 0640`, by rename. `lens env edit` does the
@@ -563,9 +579,9 @@ On such a box:
   the home in a root-only `/opt/.lens-new-XXXXXX` and renames it to
   `/opt/lens` once it holds a current release, so `/opt/lens` cannot be a
   mount point (bootstrap stops and says so; mount the volume at `/opt`). A
-  re-run switches back to the release that was current when the new one
-  fails its health check, as `lens update` does, and prunes older releases
-  only after a healthy start.
+  re-run switches as `lens update` does: the service keeps running until the
+  preflight checks pass, and a new release that fails its health check is
+  switched away from.
 - Root never works inside the service's directories itself; it runs a process
   as the service through one runner (the service's uid and groups, a clean
   environment, no terminal, piped output with control characters removed, a
@@ -582,7 +598,9 @@ On such a box:
 - `lens run`, `lens manage` and `lens serve` refuse to run as root (the
   dashboard is the service's, started by systemd), and so does
   `lens migrate-access-db` (root's form is `lens internal migrate-access-db`,
-  which runs the migration as the service).
+  which runs the migration as the service). They ask about the home they
+  really use, not only `LENS_APP_DIR`: `LENS_HOME` or the working directory,
+  and the home `--env-file` and `--legacy` name.
 - An operator who is not root decides nothing on a root-owned `/opt/lens`:
   `update`, `rebuild`, `rollback`, `host`, `env`, `config`, `token` and
   `access` re-run under sudo first, so a home closed to the operator (a 0750

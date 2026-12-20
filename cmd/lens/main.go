@@ -100,7 +100,7 @@ func run(args []string) int {
 		}
 		return submit.Main(rest)
 	case "migrate-access-db":
-		if refuseBrokenHome(cmd) || refuseRootMigrate() {
+		if refuseBrokenHome(cmd) || refuseRootMigrate(rest) {
 			return 1
 		}
 		return auth.MigrateAccessDBMain(rest)
@@ -115,37 +115,57 @@ func run(args []string) int {
 	return 2
 }
 
-// refuseRootPipeline refuses `lens run` and `lens manage` as root on a box
-// on the new layout (F-127 redesign, R5): the pipeline fetches what input
-// lists name and parses what comes back, which root never does, and its
-// files belong in the service's managed-files, not root's home. Other boxes
-// keep the old behaviour.
+// refuseRootPipeline refuses `lens run`, `lens manage` and `lens serve` as
+// root when a Lens home they would use is on the new layout (F-127 redesign,
+// R5): LENS_APP_DIR, and the home they really work in, LENS_HOME or the
+// working directory (serve's home; run's and manage's files). The pipeline
+// fetches what input lists name and parses what comes back, which root never
+// does, and its files belong in the service's managed-files, not root's
+// home. Other boxes keep the old behaviour.
 func refuseRootPipeline(cmd string) bool {
 	if os.Geteuid() != 0 {
 		return false
 	}
-	if refuseBrokenHome(cmd) {
-		return true
-	}
-	if !opscli.NewLayout() {
-		return false
-	}
-	fmt.Fprintf(os.Stderr, "lens %s does not run as root on this box; run it as the service account (sudo -u %s lens %s ...)\n",
-		cmd, opscli.ServiceUser(), cmd)
-	return true
+	wd, _ := os.Getwd()
+	return refuseRoot(cmd, opscli.RootRefusal(os.Getenv("LENS_HOME"), wd),
+		fmt.Sprintf("run it as the service account (sudo -u %s lens %s ...)", opscli.ServiceUser(), cmd))
 }
 
-// refuseRootMigrate refuses `lens migrate-access-db` as root on the new
-// layout: it works on /var/lib/lens, the service's, by path. There root's
-// form is `lens internal migrate-access-db`, which update.sh and bootstrap
-// run and which runs the migration as the service.
-func refuseRootMigrate() bool {
-	if os.Geteuid() != 0 || !opscli.NewLayout() {
+// refuseRootMigrate refuses `lens migrate-access-db` as root when a Lens
+// home it would act on is on the new layout: LENS_APP_DIR, and the homes its
+// --env-file and --legacy name (HOME/.env, HOME/data/access.db). It works on
+// /var/lib/lens, the service's there, by path. There root's form is
+// `lens internal migrate-access-db`, which update.sh and bootstrap run and
+// which runs the migration as the service.
+func refuseRootMigrate(args []string) bool {
+	if os.Geteuid() != 0 {
 		return false
 	}
-	fmt.Fprintf(os.Stderr, "lens migrate-access-db does not run as root on this box; "+
-		"lens update runs it as the service (lens internal migrate-access-db --app-dir %s --state-dir /var/lib/lens --user %s)\n",
-		opscli.AppDir(), opscli.ServiceUser())
+	var homes []string
+	for i, a := range args {
+		name, value, ok := strings.Cut(a, "=")
+		if !ok && i+1 < len(args) {
+			value = args[i+1]
+		}
+		switch name {
+		case "--env-file":
+			homes = append(homes, filepath.Dir(value))
+		case "--legacy":
+			homes = append(homes, filepath.Dir(filepath.Dir(value)))
+		}
+	}
+	return refuseRoot("migrate-access-db", opscli.RootRefusal(homes...),
+		fmt.Sprintf("lens update runs it as the service (lens internal migrate-access-db --app-dir %s --state-dir /var/lib/lens --user %s)",
+			opscli.AppDir(), opscli.ServiceUser()))
+}
+
+// refuseRoot prints why root may not run cmd in-process (err, from
+// opscli.RootRefusal) and what to do instead, and reports whether to stop.
+func refuseRoot(cmd string, err error, instead string) bool {
+	if err == nil {
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "lens %s does not run as root on this box (%v); %s\n", cmd, err, instead)
 	return true
 }
 

@@ -175,3 +175,69 @@ func TestRootPipelineIsRefusedOnlyOnTheNewLayout(t *testing.T) {
 		t.Fatal("serve or migrate-access-db --help refused on the old layout")
 	}
 }
+
+// The root refusals ask about the home the command really uses, not only
+// LENS_APP_DIR: serve's LENS_HOME, the pipeline's working directory, and
+// the homes migrate-access-db's --env-file and --legacy name. A release home
+// there is refused even when LENS_APP_DIR names an old-layout home.
+func TestRootRefusalsCheckTheHomeTheCommandUses(t *testing.T) {
+	runnertest.RequireRoot(t)
+	t.Setenv("LENS_APP_DIR", t.TempDir())
+	t.Setenv("LENS_HOME", "")
+	home := runnertest.TrustedScratch(t, "lens-used-home-", trust.Check)
+	bin := filepath.Join(home, "releases", "v2026.12.20.1", "bin", "lens")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("releases/v2026.12.20.1", filepath.Join(home, "current")); err != nil {
+		t.Fatal(err)
+	}
+	migrate := []string{"migrate-access-db", "--legacy", filepath.Join(home, "data", "access.db"),
+		"--env-file", filepath.Join(home, ".env"), "--help"}
+
+	t.Setenv("LENS_HOME", home)
+	if code := run([]string{"serve", "--help"}); code != 2 {
+		t.Errorf("lens serve as root with LENS_HOME on the new layout: exit %d, want the refusal (2)", code)
+	}
+	t.Setenv("LENS_HOME", "")
+	t.Chdir(home)
+	if !refuseRootPipeline("run") || !refuseRootPipeline("manage") {
+		t.Error("lens run or manage as root in a new-layout home's working directory is not refused")
+	}
+	if code := run([]string{"serve", "--help"}); code != 2 {
+		t.Errorf("lens serve as root from a new-layout home: exit %d, want the refusal (2)", code)
+	}
+	t.Chdir(t.TempDir())
+	if code := run(migrate); code != 1 {
+		t.Errorf("lens migrate-access-db as root on a new-layout home's files: exit %d, want the refusal (1)", code)
+	}
+
+	// A broken release home in use is refused too.
+	if err := os.Remove(filepath.Join(home, "current")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LENS_HOME", home)
+	if code := run([]string{"serve", "--help"}); code != 2 {
+		t.Errorf("lens serve as root with LENS_HOME on a broken release home: exit %d, want the refusal (2)", code)
+	}
+	t.Setenv("LENS_HOME", "")
+
+	// No release home in use: everything runs, as on main. A root-owned
+	// working directory holding a file named current is not a release home.
+	plain := runnertest.TrustedScratch(t, "lens-plain-", trust.Check)
+	if err := os.WriteFile(filepath.Join(plain, "current"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(plain)
+	if refuseRootPipeline("run") || run([]string{"serve", "--help"}) != 0 {
+		t.Error("refused in a working directory that is not a Lens home")
+	}
+	old := t.TempDir()
+	if run([]string{"migrate-access-db", "--legacy", filepath.Join(old, "data", "access.db"),
+		"--env-file", filepath.Join(old, ".env"), "--help"}) != 0 {
+		t.Error("lens migrate-access-db --help refused on an old-layout home")
+	}
+}

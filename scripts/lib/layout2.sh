@@ -237,6 +237,155 @@ lens_l2_install_system() {
   systemctl daemon-reload
 }
 
+# lens_l2_activate BIN APP ID MODE [HOOK...]: make releases/ID the running
+# release. This is the one place the new layout switches releases: update.sh
+# (a new release), bootstrap.sh (a fresh install or a re-run) and rollback.sh
+# (back to previous) all come here, so the order rules live only here:
+#
+#   1. Preflight, changing nothing: BIN, a binary root already trusts,
+#      verifies releases/ID; no unit file in /etc/systemd/system shadows the
+#      one installed; in rollback mode ID must be previous. A failure leaves
+#      the service running as it was.
+#   2. Only then stop lens.service and run HOOK (the access database step,
+#      which needs the service stopped). If HOOK fails, nothing has switched:
+#      the release that was current starts again.
+#   3. Switch current to ID, keeping the release left reachable as previous
+#      (MODE deploy: unless it was built from the same commit, which keeps
+#      the previous it had; MODE rollback: the release left becomes previous
+#      until ID is healthy), write .deployed-revision, install ID's unit and
+#      CLI, start, and health-check.
+#   4. Healthy: in rollback mode clear previous, so a second rollback never
+#      flips back to the release just left. The caller prunes older releases
+#      only after a 0 return, so the release to fall back to is kept until
+#      the new one is healthy.
+#
+# Any failure in 2 or 3, or SIGINT, SIGTERM or SIGHUP, switches back: the
+# release that was current is verified again with BIN first (one that no
+# longer verifies is never switched back to: the service is left stopped and
+# the reason printed), then current, previous, .deployed-revision, unit and
+# CLI are put back as they were and it is started and health-checked. With
+# no other release to fall back to (a fresh install, or a re-run of the
+# current release) the service is stopped. Uses L2_UNIT, CLI_TARGET and
+# MOTD_FILE. Returns 0 only when ID is current and answers /health.
+lens_l2_activate() {
+  local bin="$1" app="$2" id="$3" mode="$4" old_cur old_prev
+  shift 4
+  case "$mode" in
+    deploy|rollback) ;;
+    *) echo "lens_l2_activate: unknown mode: $mode" >&2; return 1 ;;
+  esac
+  lens_l2_valid_id "$id" || { echo "not a release id: $id" >&2; return 1; }
+  # Resolved once: a BIN spelled through current/ keeps naming the binary
+  # root trusted when it was called, whatever current points at later.
+  bin="$(readlink -f -- "$bin")" && [[ -f "$bin" && -x "$bin" ]] \
+    || { echo "no trusted binary to verify releases with" >&2; return 1; }
+  # 1. Preflight.
+  lens_l2_verify "$bin" "$app" "$id" || { echo "releases/$id does not verify; nothing changed" >&2; return 1; }
+  if lens_l2_unit_shadowed lens.service; then
+    echo "${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/lens.service would override $L2_UNIT; remove it (or mask the unit with a link to /dev/null); nothing changed" >&2
+    return 1
+  fi
+  old_cur="$(lens_l2_target "$app" current)"
+  old_prev="$(lens_l2_target "$app" previous)"
+  if [[ "$mode" == rollback ]] && [[ -z "$old_cur" || "$old_prev" != "$id" || "$old_cur" == "$id" ]]; then
+    echo "releases/$id is not the previous release (current: ${old_cur:-none}, previous: ${old_prev:-none}); nothing changed" >&2
+    return 1
+  fi
+  L2A_BIN="$bin" L2A_APP="$app" L2A_ID="$id" L2A_OLD_CUR="$old_cur" L2A_OLD_PREV="$old_prev" L2A_STAGE=stopped
+  trap '_lens_l2_activate_undo; exit 130' INT TERM HUP
+  # 2. Stop, and the step that needs the service stopped. A unit that is
+  # not loaded yet (a fresh install) has nothing to stop; one still active
+  # after a failed stop does.
+  if ! systemctl stop lens.service 2>/dev/null && systemctl is-active --quiet lens.service; then
+    echo "could not stop lens.service" >&2
+    _lens_l2_activate_undo
+    return 1
+  fi
+  if (($#)) && ! "$@"; then
+    echo "the step before the switch failed: $*" >&2
+    _lens_l2_activate_undo
+    return 1
+  fi
+  # 3. Switch, install, start, health.
+  L2A_STAGE=switched
+  if [[ "$old_cur" != "$id" ]] && ! lens_l2_switch "$app" "$id"; then
+    echo "could not switch current to releases/$id" >&2
+    _lens_l2_activate_undo
+    return 1
+  fi
+  if [[ "$mode" == rollback && -n "$old_cur" ]] && ! lens_l2_set_previous "$app" "$old_cur"; then
+    echo "could not keep releases/$old_cur as previous" >&2
+    _lens_l2_activate_undo
+    return 1
+  fi
+  if ! lens_l2_install_system "$app" "$id" "$L2_UNIT" "$CLI_TARGET" "$MOTD_FILE"; then
+    echo "could not install the unit and CLI from releases/$id" >&2
+    _lens_l2_activate_undo
+    return 1
+  fi
+  if ! { systemctl enable lens.service && systemctl start lens.service; }; then
+    echo "lens.service did not start on releases/$id" >&2
+    _lens_l2_activate_undo
+    return 1
+  fi
+  if ! lens_health; then
+    echo "releases/$id did not answer /health" >&2
+    _lens_l2_activate_undo
+    return 1
+  fi
+  trap - INT TERM HUP
+  L2A_STAGE=
+  # 4. Healthy.
+  if [[ "$mode" == rollback ]]; then
+    lens_l2_set_previous "$app" "" || warn "could not clear previous"
+  fi
+  return 0
+}
+
+# _lens_l2_activate_undo: lens_l2_activate's way back (see there).
+_lens_l2_activate_undo() {
+  trap - INT TERM HUP
+  local app="$L2A_APP" old="$L2A_OLD_CUR" stage="$L2A_STAGE"
+  L2A_STAGE=
+  case "$stage" in
+    stopped)
+      # Nothing switched: the release that was current starts again (a
+      # fresh install has no unit yet, and nothing to start).
+      if [[ -f "$L2_UNIT" ]]; then
+        if systemctl start lens.service && lens_health; then
+          ok "lens.service started again on releases/${old:-?}; nothing switched"
+        else
+          warn "lens.service did not come back on releases/${old:-?}; nothing switched; lens logs"
+        fi
+      fi
+      ;;
+    switched)
+      systemctl stop lens.service 2>/dev/null || true
+      if [[ -z "$old" || "$old" == "$L2A_ID" ]]; then
+        warn "no other release to switch back to; lens.service is stopped on releases/$L2A_ID; lens logs"
+        return 0
+      fi
+      warn "switching back to releases/$old"
+      if ! lens_l2_verify "$L2A_BIN" "$app" "$old"; then
+        warn "releases/$old does not verify; not switching back to it. current is releases/$L2A_ID and lens.service is stopped: lens logs, then lens update --tag <a release> or lens rebuild"
+        return 0
+      fi
+      if lens_l2_link "$app" current "releases/$old" && lens_l2_set_previous "$app" "$L2A_OLD_PREV" &&
+        lens_l2_write_revision "$app" "$(lens_l2_revision "$app" "$old")" &&
+        lens_l2_install_system "$app" "$old" "$L2_UNIT" "$CLI_TARGET" "$MOTD_FILE"; then
+        if systemctl start lens.service && lens_health; then
+          ok "previous Lens release restored (releases/$old); /health → 200"
+        else
+          warn "switched back to releases/$old, but it is not answering /health; lens logs"
+        fi
+      else
+        warn "could not switch back to releases/$old; lens logs"
+      fi
+      ;;
+  esac
+  return 0
+}
+
 # lens_l2_prune BIN APP: delete every release but current and previous.
 # Only a release that is still root-trusted all the way down is deleted; any
 # other is retired. Fails only when a removal fails.

@@ -184,7 +184,9 @@ if [[ "$NEW_LAYOUT" != 1 ]] && ! lens_home_installed "$APP_DIR" && lens_l2_src_l
 fi
 if [[ "$NEW_LAYOUT" == 1 ]]; then
   CLI_TARGET="${LENS_CLI_TARGET:-$CLI_TARGET}"
+  # shellcheck disable=SC2034  # read by lens_l2_activate (lib/layout2.sh)
   L2_UNIT="${LENS_L2_UNIT_DIR:-/usr/local/lib/systemd/system}/lens.service"
+  # shellcheck disable=SC2034  # read by lens_l2_activate (lib/layout2.sh)
   MOTD_FILE="${LENS_MOTD_FILE:-/etc/motd}"
   STATE_DIR="${LENS_STATE_DIR:-/var/lib/lens}"
   if [[ "${LENS_BOOTSTRAP_IN_CLONE:-0}" != 1 ]]; then
@@ -564,16 +566,15 @@ ok "env seeded"
 # Persistent auth state must not live beneath APP_DIR: release syncs replace
 # that tree. Stop an existing service so no session or allowlist write can land
 # between SQLite's online backup and the restart on the new database.
-systemctl stop lens.service 2>/dev/null || true
 if [[ "$NEW_LAYOUT" == 1 ]]; then
-  # Root makes the service's folders and /var/lib/lens when missing (empty,
-  # the service's; the unit no longer has systemd make them) and runs the
-  # migration as the service, through the runner.
+  # Root makes the service's folders when missing (empty, the service's; the
+  # unit no longer has systemd make them). The service keeps running: it is
+  # stopped, and the access database migrated as the service, only once
+  # every preflight check has passed (lens_l2_activate, step 6).
   "$LENS_BIN" internal service-dirs --app-dir "$APP_DIR" --user "$APP_USER" \
     || die "could not make the service's folders in $APP_DIR"
-  "$LENS_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER" \
-    || die "could not prepare persistent Lens access database"
 else
+  systemctl stop lens.service 2>/dev/null || true
   "$LENS_BIN" migrate-access-db \
     --legacy "$APP_DIR/data/access.db" \
     --target /var/lib/lens/access.db \
@@ -582,64 +583,11 @@ else
     || die "could not prepare persistent Lens access database"
 fi
 
-# bootstrap_healthy: /health answers 200 within LENS_HEALTH_ATTEMPTS seconds.
-bootstrap_healthy() {
-  local code
-  for _ in $(seq 1 "${LENS_HEALTH_ATTEMPTS:-15}"); do
-    code=$(curl -s --connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8808/health 2>/dev/null || echo 000)
-    if [[ "$code" == "200" ]]; then return 0; fi
-    sleep 1
-  done
-  return 1
-}
-
-# l2_bootstrap_switch_back: the EXIT trap of a release-folder re-run between
-# switching current and a healthy /health. On a failure it points current,
-# previous, the unit and the CLI back at the release that was current and
-# starts it again.
-l2_bootstrap_switch_back() {
-  local status=$?
-  trap - EXIT
-  if [[ "$status" != 0 ]]; then
-    warn "bootstrap failed; switching back to releases/$L2_OLD_CUR"
-    systemctl stop lens.service 2>/dev/null || true
-    if lens_l2_link "$APP_DIR" current "releases/$L2_OLD_CUR" && lens_l2_set_previous "$APP_DIR" "$L2_OLD_PREV" &&
-      lens_l2_write_revision "$APP_DIR" "$(lens_l2_revision "$APP_DIR" "$L2_OLD_CUR")" &&
-      lens_l2_install_system "$APP_DIR" "$L2_OLD_CUR" "$L2_UNIT" "$CLI_TARGET" "$MOTD_FILE"; then
-      if systemctl start lens.service && bootstrap_healthy; then
-        ok "previous Lens release restored (releases/$L2_OLD_CUR); /health → 200"
-      else
-        warn "switched back to releases/$L2_OLD_CUR, but it is not answering /health; lens logs"
-      fi
-    else
-      warn "could not switch back to releases/$L2_OLD_CUR; lens rollback, or lens logs"
-    fi
-  fi
-  exit "$status"
-}
-
 step "5/7  Installing systemd units + CLI"
 if [[ "$NEW_LAYOUT" == 1 ]]; then
-  # The unit goes to /usr/local/lib/systemd/system, leaving
-  # /etc/systemd/system/lens.service free for a mask.
-  if lens_l2_unit_shadowed lens.service; then
-    die "${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/lens.service would override $L2_UNIT; remove it (or mask the unit with a link to /dev/null)"
-  fi
-  if [[ "$L2_FRESH" != 1 ]]; then
-    # A re-run switches back to the release that was current if anything
-    # from here to a healthy /health fails, as update.sh does; older
-    # releases are pruned only after that.
-    L2_OLD_CUR="$(lens_l2_target "$APP_DIR" current)"
-    L2_OLD_PREV="$(lens_l2_target "$APP_DIR" previous)"
-    if [[ -n "$L2_OLD_CUR" && "$L2_OLD_CUR" != "$release_id" ]]; then
-      trap l2_bootstrap_switch_back EXIT
-    fi
-    lens_l2_switch "$APP_DIR" "$release_id" || die "could not make releases/$release_id current"
-  fi
-  lens_l2_install_system "$APP_DIR" "$release_id" "$L2_UNIT" "$CLI_TARGET" "$MOTD_FILE" \
-    || die "could not install the unit and CLI from releases/$release_id"
-  ok "unit + CLI installed from releases/$release_id"
-  # Podman steps run after staging, as the service, through the runner.
+  # The unit and CLI are installed from the release by lens_l2_activate in
+  # step 6, together with the switch they belong to. Podman steps run after
+  # staging, as the service, through the runner, before the service stops.
   if [[ "${LENS_BOOTSTRAP_SKIP_DEEP:-0}" != "1" ]]; then lens_l2_podman "$LENS_BIN" "$APP_DIR" "$APP_USER"; fi
 else
   # From the root-only build tree: $APP_DIR is service-owned, and a unit's
@@ -653,25 +601,38 @@ else
 fi
 
 step "6/7  Starting lens"
-systemctl enable lens.service
-systemctl restart lens.service
-healthy=0
-if bootstrap_healthy; then healthy=1; fi
-if [[ "$healthy" == "1" ]]; then
-  ok "health check /health → 200"
-  if [[ "$NEW_LAYOUT" == 1 ]]; then
-    trap - EXIT
-    lens_l2_prune "$LENS_BIN" "$APP_DIR" || warn "could not prune every older release"
-  fi
-  # A re-run over a Python-era install leaves its interpreter behind; the Go
-  # release is serving, so it is dead weight now.
-  if [[ -d "$APP_DIR/.venv" || -d "$APP_DIR/.venv.old" ]]; then
-    rm -rf "$APP_DIR/.venv" "$APP_DIR/.venv.old"
-    ok "retired the Python virtualenv"
-  fi
+if [[ "$NEW_LAYOUT" == 1 ]]; then
+  # lens_l2_activate (scripts/lib/layout2.sh) holds the order, as for
+  # lens update: preflight, then stop and the access database step (as the
+  # service), switch, unit and CLI, start, health check, and on a re-run a
+  # switch back to the release that was current, verified first, when the
+  # new one fails. Older releases are pruned only after a healthy start.
+  lens_l2_activate "$LENS_BIN" "$APP_DIR" "$release_id" deploy \
+    "$LENS_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER" \
+    || die "lens did not start healthy on releases/$release_id (see above); lens logs"
+  ok "health check /health → 200 on releases/$release_id"
+  lens_l2_prune "$LENS_BIN" "$APP_DIR" || warn "could not prune every older release"
 else
-  systemctl stop lens.service 2>/dev/null || true
-  die "lens did not become ready within 15s — check: lens logs"
+  systemctl enable lens.service
+  systemctl restart lens.service
+  healthy=0
+  for _ in $(seq 1 15); do
+    code=$(curl -s --connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8808/health 2>/dev/null || echo 000)
+    if [[ "$code" == "200" ]]; then healthy=1; break; fi
+    sleep 1
+  done
+  if [[ "$healthy" == "1" ]]; then
+    ok "health check /health → 200"
+    # A re-run over a Python-era install leaves its interpreter behind; the Go
+    # release is serving, so it is dead weight now.
+    if [[ -d "$APP_DIR/.venv" || -d "$APP_DIR/.venv.old" ]]; then
+      rm -rf "$APP_DIR/.venv" "$APP_DIR/.venv.old"
+      ok "retired the Python virtualenv"
+    fi
+  else
+    systemctl stop lens.service 2>/dev/null || true
+    die "lens did not become ready within 15s — check: lens logs"
+  fi
 fi
 
 # ── step 7: Caddy / TLS ─────────────────────────────────────────────────

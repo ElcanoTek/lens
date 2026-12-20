@@ -42,9 +42,10 @@ func NewLayout() bool { return New().newLayout() }
 // affected.
 func BrokenLayout() error { return New().brokenLayout() }
 
-func (c *CLI) brokenLayout() error {
-	app := c.appDir()
-	if !c.ReleaseFolders(app) || c.newLayout() {
+func (c *CLI) brokenLayout() error { return c.brokenLayoutAt(c.appDir()) }
+
+func (c *CLI) brokenLayoutAt(app string) error {
+	if !c.ReleaseFolders(app) || c.newLayoutAt(app) {
 		return nil
 	}
 	return fmt.Errorf("%s is root's and has release folders, but no current release on a root-trusted path "+
@@ -86,9 +87,49 @@ func (c *CLI) refuseBroken(cmd string) bool {
 // newLayout is the scripts' lens_new_layout: the home is root-trusted and
 // holds release folders. A root-owned but empty home (made by hand, or a
 // mounted volume) takes the old path, as in bootstrap and update.
-func (c *CLI) newLayout() bool {
-	app := c.appDir()
+func (c *CLI) newLayout() bool { return c.newLayoutAt(c.appDir()) }
+
+func (c *CLI) newLayoutAt(app string) bool {
 	return c.Trusted(app) == nil && c.ReleaseInstalled(app)
+}
+
+// RootRefusal is non-nil when root must not run a command in-process
+// because a Lens home it acts on is on the new layout, or is a release home
+// on neither layout (BrokenLayout): there the home and the service's files
+// are reached only through the scripts and the runner. The homes asked about
+// are LENS_APP_DIR, always, and each of homes: the one the command really
+// uses (LENS_HOME, its working directory, a path it was given), which need
+// not be LENS_APP_DIR. A directory in homes counts as a release home only
+// when releases/ in it is a directory, so a root-owned working directory
+// that happens to hold a file named current is no reason. Empty entries are
+// skipped.
+func RootRefusal(homes ...string) error { return New().rootRefusal(homes...) }
+
+func (c *CLI) rootRefusal(homes ...string) error {
+	app := c.appDir()
+	seen := map[string]bool{}
+	for i, h := range append([]string{app}, homes...) {
+		if strings.TrimSpace(h) == "" {
+			continue
+		}
+		h = filepath.Clean(h)
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		if c.newLayoutAt(h) {
+			return fmt.Errorf("%s is a Lens home on the new layout", h)
+		}
+		if i > 0 && h != app {
+			if fi, err := os.Lstat(filepath.Join(h, "releases")); err != nil || !fi.IsDir() {
+				continue
+			}
+		}
+		if err := c.brokenLayoutAt(h); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // currentRelease resolves app/current, a link only the scripts write

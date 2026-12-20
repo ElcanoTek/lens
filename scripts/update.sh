@@ -665,10 +665,8 @@ if [[ "$NEW_LAYOUT" == 1 ]]; then
     || die "the layout checks disagree about $APP_DIR (releases/$STAGED_ID does not trust it); live install untouched"
   after_sha="$(lens_l2_revision "$APP_DIR" "$STAGED_ID")"
   before_sha="${LENS_UPDATE_BASE_SHA:-$after_sha}"
+  # shellcheck disable=SC2034  # read by lens_l2_activate (lib/layout2.sh)
   L2_UNIT="${LENS_L2_UNIT_DIR:-/usr/local/lib/systemd/system}/lens.service"
-  if lens_l2_unit_shadowed lens.service; then
-    die "${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/lens.service would override $L2_UNIT; remove it (or mask the unit with a link to /dev/null); live install untouched"
-  fi
   ensure_auth_pubkey_root "$NEW_BIN"
   CADDY_SITE_LIB="$SCRIPT_DIR/lib/caddy-site.sh"
   ensure_caddy_global
@@ -679,53 +677,18 @@ if [[ "$NEW_LAYOUT" == 1 ]]; then
     || die "could not make the service's folders; live install untouched"
   if [[ "${LENS_UPDATE_SKIP_DEEP:-0}" != "1" ]]; then lens_l2_podman "$NEW_BIN" "$APP_DIR" "$APP_USER"; fi
 
-  step "3/4  Switching + restarting"
-  OLD_CUR="$(lens_l2_target "$APP_DIR" current)"
-  OLD_PREV="$(lens_l2_target "$APP_DIR" previous)"
-  [[ -n "$OLD_CUR" ]] || die "$APP_DIR/current does not name a release; live install untouched"
-  SWITCHED=0
-  # Any failure after the switch puts the release that was current back,
-  # with its unit and CLI, and previous as it was.
-  l2_rollback() {
-    local status=$?
-    trap - EXIT
-    if [[ "$status" != 0 && "$SWITCHED" == 1 ]]; then
-      warn "deploy failed; switching back to releases/$OLD_CUR"
-      systemctl stop "$SERVICE" || true
-      if lens_l2_link "$APP_DIR" current "releases/$OLD_CUR" && lens_l2_set_previous "$APP_DIR" "$OLD_PREV" &&
-        lens_l2_write_revision "$APP_DIR" "$(lens_l2_revision "$APP_DIR" "$OLD_CUR")" &&
-        lens_l2_install_system "$APP_DIR" "$OLD_CUR" "$L2_UNIT" "$CLI_TARGET" "$MOTD_FILE"; then
-        if systemctl start "$SERVICE" && lens_health; then
-          ok "previous Lens release restored (releases/$OLD_CUR)"
-        else
-          warn "rollback needs attention; lens logs; current is releases/$OLD_CUR"
-        fi
-      else
-        warn "rollback needs attention; could not switch back to releases/$OLD_CUR"
-      fi
-    fi
-    exit "$status"
-  }
-  trap l2_rollback EXIT
-  systemctl stop "$SERVICE"
-  # Root makes the state directory when missing and runs the access
-  # database step as the service.
-  if ! "$NEW_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER"; then
-    systemctl start "$SERVICE" 2>/dev/null || true
-    die "could not prepare the persistent Lens access database; previous service restarted"
-  fi
-  SWITCHED=1
-  lens_l2_switch "$APP_DIR" "$STAGED_ID" || die "could not switch current to releases/$STAGED_ID"
-  lens_l2_install_system "$APP_DIR" "$STAGED_ID" "$L2_UNIT" "$CLI_TARGET" "$MOTD_FILE" \
-    || die "could not install the unit and CLI from releases/$STAGED_ID"
-  systemctl enable "$SERVICE"
-  systemctl start "$SERVICE"
-  ok "service restarted on releases/$STAGED_ID"
+  step "3/4  Switching + restarting + health check"
+  # lens_l2_activate (scripts/lib/layout2.sh) holds the order: preflight,
+  # then stop and the access database step (as the service), switch, start,
+  # health check, and on any failure a switch back to the release that was
+  # current, verified first.
+  [[ -n "$(lens_l2_target "$APP_DIR" current)" ]] || die "$APP_DIR/current does not name a release; live install untouched"
+  lens_l2_activate "$CUR_BIN" "$APP_DIR" "$STAGED_ID" deploy \
+    "$NEW_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER" \
+    || die "update to releases/$STAGED_ID failed (see above)"
+  ok "lens /health → 200 on releases/$STAGED_ID"
 
-  step "4/4  Health check"
-  lens_health || die "Lens readiness failed; switching back to the previous release"
-  trap - EXIT
-  ok "lens /health → 200"
+  step "4/4  Pruning older releases"
   lens_l2_prune "$NEW_BIN" "$APP_DIR" || warn "could not prune every older release"
 
   say
