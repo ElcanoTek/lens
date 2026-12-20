@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 
+	"github.com/ElcanoTek/lens/internal/release"
 	"github.com/ElcanoTek/lens/internal/runner"
 )
 
@@ -31,7 +33,109 @@ const maxConfigBytes = 1 << 20
 // NewLayout reports whether the Lens home is on the new layout.
 func NewLayout() bool { return New().newLayout() }
 
-func (c *CLI) newLayout() bool { return c.Trusted(c.appDir()) == nil }
+// BrokenLayout is non-nil when the Lens home is root's and holds release
+// folders but is not on the new layout (no current release, or a path that
+// is not root-trusted): the scripts' lens_layout2_home exit 2. Neither
+// layout's root steps may run there: the old ones would chown root's .env or
+// write into the service's folders as root, and the new ones need a current
+// release. Only this PR's scripts make release folders, so no other box is
+// affected.
+func BrokenLayout() error { return New().brokenLayout() }
+
+func (c *CLI) brokenLayout() error {
+	app := c.appDir()
+	if !c.ReleaseFolders(app) || c.newLayout() {
+		return nil
+	}
+	return fmt.Errorf("%s is root's and has release folders, but no current release on a root-trusted path "+
+		"(current/bin/lens, every directory from / root's and closed); stopping before anything changes: "+
+		"point current at a release that verifies (ln -sfnT releases/<id> %s/current) or fix the path's permissions",
+		app, app)
+}
+
+// rootDecides reports whether this caller must re-run as root before it
+// decides which layout the home is on: it is not root, and the home is root's
+// (or closed to it). A home root owns is never an old-layout home whose
+// commands an operator runs as themselves, and a caller who cannot see inside
+// it (a 0750 root:lens home, say) would read either layout's markers as
+// missing and take the wrong path; root sees them all.
+func (c *CLI) rootDecides() bool {
+	return c.Geteuid() != 0 && c.HomeIsRoots(c.appDir())
+}
+
+// homeIsRoots is the default HomeIsRoots.
+func homeIsRoots(app string) bool {
+	var st syscall.Stat_t
+	if err := syscall.Stat(app, &st); err != nil {
+		return errors.Is(err, fs.ErrPermission)
+	}
+	return st.Uid == 0
+}
+
+// refuseBroken prints BrokenLayout's reason and reports whether the command
+// must stop.
+func (c *CLI) refuseBroken(cmd string) bool {
+	err := c.brokenLayout()
+	if err == nil {
+		return false
+	}
+	fmt.Fprintf(c.Stderr, "lens %s: %v\n", cmd, err)
+	return true
+}
+
+// newLayout is the scripts' lens_new_layout: the home is root-trusted and
+// holds release folders. A root-owned but empty home (made by hand, or a
+// mounted volume) takes the old path, as in bootstrap and update.
+func (c *CLI) newLayout() bool {
+	app := c.appDir()
+	return c.Trusted(app) == nil && c.ReleaseInstalled(app)
+}
+
+// currentRelease resolves app/current, a link only the scripts write
+// (releases/<id>), and verifies that release folder whole: root-trusted from
+// / down, every file in its MANIFEST with the sealed sum and mode, nothing
+// else in it.
+func currentRelease(app string) (string, error) {
+	link := filepath.Join(app, "current")
+	target, err := os.Readlink(link)
+	if err != nil {
+		return "", err
+	}
+	id, ok := strings.CutPrefix(target, "releases/")
+	if !ok || !release.ValidID(id) {
+		return "", fmt.Errorf("%s points at %q, not a release folder", link, target)
+	}
+	dir := filepath.Join(app, "releases", id)
+	if err := release.Verify(dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// releaseFolders reports whether app is root's and holds release folders
+// (releases/, or a current or previous entry), whatever state they are in.
+func releaseFolders(app string) bool {
+	var st syscall.Stat_t
+	if err := syscall.Stat(app, &st); err != nil || st.Uid != 0 {
+		return false
+	}
+	for _, name := range []string{"releases", "current", "previous"} {
+		if _, err := os.Lstat(filepath.Join(app, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseInstalled is the scripts' lens_l2_installed: app/current is a
+// symlink and app/current/bin/lens an executable regular file.
+func releaseInstalled(app string) bool {
+	if fi, err := os.Lstat(filepath.Join(app, "current")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(app, "current", "bin", "lens"))
+	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+}
 
 // readConfig reads the configuration file at path without following a
 // symlink in its place or blocking on a FIFO, only when it is a regular file
@@ -163,6 +267,14 @@ func ServiceCommand(cmd string, args []string, inProcess func() int) (bool, int)
 
 // ServiceCommand is the method form of the package-level ServiceCommand.
 func (c *CLI) ServiceCommand(cmd string, args []string, inProcess func() int) (bool, int) {
+	if c.rootDecides() {
+		if uid, _, err := c.LookupUser(c.serviceUser()); err != nil || c.Geteuid() != uid {
+			return true, c.reexecAsRoot(cmd, args)
+		}
+	}
+	if c.refuseBroken(cmd) {
+		return true, 1
+	}
 	if !c.newLayout() {
 		return false, 0
 	}

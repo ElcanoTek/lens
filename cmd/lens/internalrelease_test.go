@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ElcanoTek/lens/internal/release"
+	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/runner/runnertest"
+	"github.com/ElcanoTek/lens/internal/trust"
+)
+
+type fakeHome struct {
+	deps   homeDeps
+	runs   []runner.Spec
+	users  []string
+	stderr bytes.Buffer
+}
+
+func newFakeHome(euid int, trusted bool, acct runner.Account) *fakeHome {
+	f := &fakeHome{}
+	f.deps = homeDeps{
+		geteuid: func() int { return euid },
+		trusted: func(string) error {
+			if trusted {
+				return nil
+			}
+			return errors.New("not root-trusted (test)")
+		},
+		lookup: func(name string) (runner.Account, error) {
+			if name != acct.Name {
+				return runner.Account{}, errors.New("unknown user")
+			}
+			return acct, nil
+		},
+		run: func(_ context.Context, user, home string, spec runner.Spec) (int, error) {
+			f.users = append(f.users, user+" "+home)
+			f.runs = append(f.runs, spec)
+			return 0, nil
+		},
+		stdout: &bytes.Buffer{}, stderr: &f.stderr,
+	}
+	return f
+}
+
+var lensAcct = runner.Account{Name: "lens", UID: 987, GID: 986}
+
+// `lens internal podman` runs podman, and only podman, as the service
+// through the runner, with the home as HOME and a timeout.
+func TestInternalPodmanRunsPodmanAsTheService(t *testing.T) {
+	f := newFakeHome(0, true, lensAcct)
+	if code := f.deps.podmanMain([]string{"--app-dir", "/opt/lens/", "--user", "lens", "--", "image", "exists", "x"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, f.stderr.String())
+	}
+	if len(f.runs) != 1 || f.runs[0].Binary != runner.PodmanPath || strings.Join(f.runs[0].Args, " ") != "image exists x" ||
+		f.runs[0].Timeout != podmanTimeout || f.users[0] != "lens /opt/lens" {
+		t.Fatalf("runs %+v users %v", f.runs, f.users)
+	}
+}
+
+// Every refusal: not root, a home that is not root-trusted, an unknown or
+// root service account, a relative home, no podman arguments.
+func TestInternalHomeVerbsRefuse(t *testing.T) {
+	root := runner.Account{Name: "root"}
+	for _, tc := range []struct {
+		name    string
+		f       *fakeHome
+		args    []string
+		code    int
+		message string
+	}{
+		{"not root", newFakeHome(1000, true, lensAcct), []string{"--app-dir", "/opt/lens", "--", "ps"}, 1, "needs root"},
+		{"untrusted", newFakeHome(0, false, lensAcct), []string{"--app-dir", "/opt/lens", "--", "ps"}, 1, "not on the new layout"},
+		{"unknown account", newFakeHome(0, true, lensAcct), []string{"--app-dir", "/opt/lens", "--user", "x", "--", "ps"}, 1, "missing"},
+		{"root account", newFakeHome(0, true, root), []string{"--app-dir", "/opt/lens", "--user", "root", "--", "ps"}, 1, "is root"},
+		{"relative home", newFakeHome(0, true, lensAcct), []string{"--app-dir", "opt/lens", "--", "ps"}, 2, "usage"},
+		{"no arguments", newFakeHome(0, true, lensAcct), []string{"--app-dir", "/opt/lens"}, 2, "usage"},
+	} {
+		if code := tc.f.deps.podmanMain(tc.args); code != tc.code || !strings.Contains(tc.f.stderr.String(), tc.message) || len(tc.f.runs) != 0 {
+			t.Errorf("%s: exit %d, runs %v, stderr %q", tc.name, code, tc.f.runs, tc.f.stderr.String())
+		}
+	}
+	f := newFakeHome(1000, true, lensAcct)
+	if code := f.deps.serviceDirsMain([]string{"--app-dir", "/opt/lens"}); code != 1 || !strings.Contains(f.stderr.String(), "needs root") {
+		t.Errorf("service-dirs as non-root: exit %d %q", code, f.stderr.String())
+	}
+	f = newFakeHome(0, true, lensAcct)
+	if code := f.deps.serviceDirsMain([]string{"--app-dir", "/opt/lens", "extra"}); code != 2 {
+		t.Errorf("service-dirs with an extra argument: exit %d", code)
+	}
+}
+
+// release-seal and release-verify take one absolute directory, and say why
+// a release does not hold.
+func TestInternalReleaseVerbs(t *testing.T) {
+	var stderr bytes.Buffer
+	for _, args := range [][]string{nil, {"rel"}, {"/a", "/b"}, {"--"}} {
+		if code := releaseVerb("release-verify", args, &stderr); code != 2 {
+			t.Errorf("%v: exit %d", args, code)
+		}
+	}
+	dir := t.TempDir()
+	for name, body := range map[string]string{"bin/lens": "#!/bin/sh\n", release.LayoutFile: "2\n"} {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stderr.Reset()
+	if code := releaseVerb("release-seal", []string{"--", dir}, &stderr); code != 0 {
+		t.Fatalf("seal: exit %d: %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, release.ManifestName)); err != nil {
+		t.Fatalf("no manifest: %v", err)
+	}
+	if code := releaseVerb("release-seal", []string{dir}, &stderr); code != 1 || !strings.Contains(stderr.String(), "lens: ") {
+		t.Fatalf("a second seal: exit %d %q", code, stderr.String())
+	}
+}
+
+// R5: as root on the new layout `lens run` and `lens manage` refuse to run
+// the pipeline; on any other box (an untrusted home, or a trusted one with no
+// release folders) they run as before.
+func TestRootPipelineIsRefusedOnlyOnTheNewLayout(t *testing.T) {
+	runnertest.RequireRoot(t)
+	t.Setenv("LENS_APP_DIR", t.TempDir())
+	if refuseRootPipeline("run") {
+		t.Fatal("refused on a box without the new layout")
+	}
+	home := runnertest.TrustedScratch(t, "lens-pipeline-", trust.Check)
+	t.Setenv("LENS_APP_DIR", home)
+	if refuseRootPipeline("run") {
+		t.Fatal("refused on a trusted home without release folders")
+	}
+	bin := filepath.Join(home, "releases", "v2026.12.20.1", "bin", "lens")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Release folders but no current release: neither layout, so root
+	// runs neither the pipeline nor submit or the migration there.
+	if !refuseRootPipeline("run") || !refuseBrokenHome("submit") || !refuseBrokenHome("migrate-access-db") {
+		t.Fatal("a home with release folders but no current release is not refused")
+	}
+	if err := os.Symlink("releases/v2026.12.20.1", filepath.Join(home, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if !refuseRootPipeline("run") || !refuseRootPipeline("manage") || refuseBrokenHome("submit") {
+		t.Fatal("the pipeline runs as root on the new layout, or submit is refused there")
+	}
+	// Through the dispatcher: `--help` returns 0 from serve and the
+	// migration when they run, and the refusal returns before either does.
+	if code := run([]string{"serve", "--help"}); code != 2 {
+		t.Fatalf("lens serve as root on the new layout: exit %d, want the refusal (2)", code)
+	}
+	if code := run([]string{"migrate-access-db", "--help"}); code != 1 {
+		t.Fatalf("lens migrate-access-db as root on the new layout: exit %d, want the refusal (1)", code)
+	}
+	// The old layout (a home that is not root-trusted): both run, as on main.
+	t.Setenv("LENS_APP_DIR", t.TempDir())
+	if run([]string{"serve", "--help"}) != 0 || run([]string{"migrate-access-db", "--help"}) != 0 {
+		t.Fatal("serve or migrate-access-db --help refused on the old layout")
+	}
+}

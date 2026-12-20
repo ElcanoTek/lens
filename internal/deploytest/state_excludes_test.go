@@ -92,9 +92,9 @@ func TestBootstrapSeedsACleanCheckoutFromAnotherCheckout(t *testing.T) {
 		"managed-files/results.csv": "dev",
 	})
 
-	seed := between(t, read(t, "scripts/bootstrap.sh"), `if [[ ! -d "$INSTALL_SRC_DIR/.git"`, `step "3/7`)
+	seed := between(t, read(t, "scripts/bootstrap.sh"), `if [[ "$NEW_LAYOUT" != 1 ]] && [[ ! -d "$INSTALL_SRC_DIR/.git"`, `step "3/7`)
 	r := runCmd(t, []string{bashPath(t), "-euc", `source "$1"; die() { echo "DIE $*" >&2; exit 1; }
-SRC_DIR="$2" INSTALL_SRC_DIR="$3" PINNED_SRC_CHECKOUT=0 FROM_SOURCE=0
+SRC_DIR="$2" INSTALL_SRC_DIR="$3" PINNED_SRC_CHECKOUT=0 FROM_SOURCE=0 NEW_LAYOUT=0
 ` + seed, "test", lib(t), src, dst}, gitEnv(home))
 	if r.code != 0 {
 		t.Fatalf("seed: %+v", r)

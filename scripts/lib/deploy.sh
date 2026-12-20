@@ -197,33 +197,62 @@ lens_home_holds_files() {
   [[ -n "$(find -H "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit 2>/dev/null)" ]]
 }
 
+# lens_l2_installed APP_DIR: APP_DIR holds a release-folder install (the new
+# layout, scripts/lib/layout2.sh): current is a symlink whose bin/lens is
+# there. Only the new layout's scripts make one.
+lens_l2_installed() {
+  [[ -L "$1/current" && -f "$1/current/bin/lens" && -x "$1/current/bin/lens" ]]
+}
+
 # lens_layout2_home APP_DIR: bash's answer, before a verified binary exists,
 # to whether APP_DIR is on the new layout (F-127 redesign: root's home,
-# root-trusted, with a release installed). Exit 0 for the new layout, 1 for
-# the old, and 2, with the reason on stderr, for a home that is neither:
-#   - root's, with a release installed, on a path that is not root-trusted
-#     (a new-layout home whose path was loosened, or reached through a link
-#     root does not own);
-#   - root's, holding files but no bin/lens, on any path: a new-layout home
-#     whose release went missing (an install stopped part way, or bin/lens
-#     was deleted), not an empty directory made by hand. An old-layout home
-#     is the service's from bootstrap's first step on, so it never looks
-#     like this.
-# The old path would hand that tree, .env included, to the service (chown -R
-# before any binary is asked), so the scripts stop there.
+# root-trusted, with release folders). Exit 0 for the new layout, 1 for the
+# old, and 2, with the reason on stderr, for a home that is neither:
+#   - root's, with a release installed, but on a path that is not
+#     root-trusted (a new-layout home whose path was loosened, or reached
+#     through a link root does not own) or without release folders (a shape
+#     nothing installs);
+#   - root's, with release folders but no current release (a missing or
+#     dangling current link, a current/bin/lens that is gone or not
+#     executable);
+#   - root's, holding files but no release at all, on any path: a new-layout
+#     home whose release went missing, not an empty directory made by hand.
+#     An old-layout home is the service's from bootstrap's first step on, so
+#     it never looks like this.
+# The old path would hand that tree, .env included, to the service (rsync
+# --delete and chown -R before any binary is asked), so the scripts stop
+# there. A home the service owns is the old layout whatever it holds: the
+# service can make a current link itself.
 lens_layout2_home() {
-  if ! lens_home_installed "$1"; then
-    [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] && lens_home_holds_files "$1" || return 1
+  local installed=0
+  if lens_l2_installed "$1"; then
+    installed=2
+  elif lens_home_installed "$1"; then
+    installed=1
+  fi
+  if [[ "$installed" == 0 ]]; then
+    [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] || return 1
+    if [[ -e "$1/releases" || -L "$1/releases" || -L "$1/current" || -L "$1/previous" ]]; then
+      echo "$1 is root's and has release folders, but no current release (current/bin/lens);" \
+        "stopping before anything changes: point current at a release that verifies" \
+        "(ln -sfnT releases/<id> $1/current)" >&2
+      return 2
+    fi
+    lens_home_holds_files "$1" || return 1
     echo "$1 is root's and holds files but no bin/lens: a new-layout home whose" \
-      "release is missing (an install that stopped part way). Put the release" \
-      "back (install -D -o root -g root -m 0755 /usr/local/bin/lens $1/bin/lens)," \
-      "make sure every directory on its path is root's without group or other" \
-      "write, and re-run; or give the home to the service account (chown -R) to" \
-      "keep the old layout" >&2
+      "release is missing (an install that stopped part way). Move the home aside" \
+      "and re-run bootstrap, after making sure every directory on its path is" \
+      "root's without group or other write; or give the home to the service" \
+      "account (chown -R) to keep the old layout" >&2
     return 2
   fi
-  lens_prebinary_trusted "$1" && return 0
   [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] || return 1
+  if lens_prebinary_trusted "$1"; then
+    [[ "$installed" == 2 ]] && return 0
+    echo "$1 is root's and has a release installed in bin/, but no release folders" \
+      "(current, releases/); nothing installs that shape, so stopping" >&2
+    return 2
+  fi
   echo "$1 is root's and has a release installed, but its path is not root-trusted" \
     "(every directory on the way must be root's, without group or other write" \
     "or an ACL, and every symlink on the way root's); fix the path, or give the" \
@@ -231,21 +260,11 @@ lens_layout2_home() {
   return 2
 }
 
-# LENS_LAYOUT2_MODES: the rsync option every copy root makes of a release
-# tree on the new layout carries (bootstrap's seed of the source clone and
-# its sync into the home; update's staging copy and its swap into the home).
-# An operator's checkout built under umask 0002 has group-write directories
-# and files (bin/ 0775), and rsync -a keeps them; the runner refuses a
-# bin/lens on a path its group can write, and every root-trusted check
-# refuses the rest.
-# shellcheck disable=SC2034  # used by bootstrap.sh and update.sh
-LENS_LAYOUT2_MODES=(--chmod=go-w)
-
 # lens_new_layout BIN APP_DIR: the same question asked of the verified binary
 # BIN. A binary that predates the check exits 2, which reads as the old
 # layout.
 lens_new_layout() {
-  lens_home_installed "$2" && "$1" internal check-trusted "$2" >/dev/null 2>&1
+  lens_l2_installed "$2" && "$1" internal check-trusted "$2" >/dev/null 2>&1
 }
 
 # The .env keys bootstrap writes, and the only ones a re-run reads back

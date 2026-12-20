@@ -1,0 +1,1078 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package deploytest
+
+import (
+	"bytes"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/ElcanoTek/lens/internal/runner/runnertest"
+)
+
+// Release folders end to end (F-127 redesign, PR 4): bootstrap, update,
+// rollback and the release helpers run as root against a scratch box whose
+// every directory is root-trusted, with the real lens binary answering the
+// trust, seal, verify, env and service-dir questions. Each release's bin/lens
+// is l2Lens: it reports the commit it was built from and hands every other
+// verb but migrate-access-db and podman (logged and skipped: they run as the
+// service through the runner, which has its own tests) to the real binary.
+// The source carries deploy/layout, the layout-2 marker no published
+// release carries yet; everything here runs only because of it.
+
+const l2Lens = `#!/bin/sh
+case "$1" in
+  --version) echo "lens test (@COMMIT@)" ;;
+  internal)
+    case "$2" in
+      migrate-access-db) shift 2; echo "migrate $*" >> "$MIGRATE_LOG" ;;
+      podman) shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "podman $* (.local: $l)" >> "$MIGRATE_LOG" ;;
+      *) exec "@REAL@" "$@" ;;
+    esac ;;
+  env) exec "@REAL@" "$@" ;;
+esac
+`
+
+// l2Makefile builds l2Lens from the COMMIT lens_build passes, pointing it at
+// the real binary (REAL_LENS, from the environment). SETUID_BUILD makes the
+// build emit a setuid binary.
+const l2Makefile = "build:\n" +
+	"\tmkdir -p bin\n" +
+	"\tsed -e 's/@COMMIT@/$(COMMIT)/' -e 's|@REAL@|$(REAL_LENS)|' l2-lens.sh > bin/lens\n" +
+	"\tchmod 755 bin/lens\n" +
+	"\tif [ -n \"$(SETUID_BUILD)\" ]; then chmod 4755 bin/lens; fi\n"
+
+type l2Box struct {
+	dir, origin, src, app, units, etcUnits, cli, motd, state, stubs, real string
+	migrateLog, systemctlLog, healthFails, user                           string
+	gid                                                                   int
+}
+
+// newL2Box is a scratch box with nothing installed: an origin repository
+// carrying the real scripts and deploy files, marked layout 2, and stub
+// system tools. Needs root (the layout is root's).
+func newL2Box(t *testing.T) *l2Box {
+	t.Helper()
+	runnertest.RequireRoot(t)
+	requireTools(t, "git", "rsync", "make", "sed", "flock", "curl")
+	dir := trustedScratch(t)
+	b := &l2Box{dir: dir, origin: filepath.Join(dir, "origin"), src: filepath.Join(dir, "lens-src"),
+		app: filepath.Join(dir, "lens"), units: filepath.Join(dir, "units"), etcUnits: filepath.Join(dir, "etc-units"),
+		cli: filepath.Join(dir, "bin", "lens"), motd: filepath.Join(dir, "motd"), state: filepath.Join(dir, "state"),
+		stubs: filepath.Join(dir, "stubs"), migrateLog: filepath.Join(dir, "migrate.log"),
+		systemctlLog: filepath.Join(dir, "systemctl.log"), healthFails: filepath.Join(dir, "health-fails"),
+		user: serviceUser(t)}
+	g, err := user.Lookup(b.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.gid, _ = strconv.Atoi(g.Gid)
+	for _, d := range []string{b.units, b.etcUnits, filepath.Dir(b.cli)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The real binary, in root's scratch: a copy of LENS_TEST_LENS_BIN when
+	// set (CI builds it as the runner user; sudo's PATH has no go), else
+	// built here.
+	b.real = filepath.Join(dir, "real", "lens")
+	if prebuilt := os.Getenv("LENS_TEST_LENS_BIN"); prebuilt != "" {
+		raw, err := os.ReadFile(prebuilt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, b.real, string(raw), 0o755)
+	} else {
+		build := exec.Command("go", "build", "-o", b.real, "./cmd/lens")
+		build.Dir = repo(t)
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("go build: %v\n%s", err, out)
+		}
+	}
+
+	// The origin: scripts/ and deploy/ as the repository has them, the
+	// layout marker, a fake build, and what bootstrap checks for a checkout.
+	for _, top := range []string{"scripts", "deploy"} {
+		err := filepath.WalkDir(filepath.Join(repo(t), top), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			rel, _ := filepath.Rel(repo(t), p)
+			mode := os.FileMode(0o644)
+			if strings.HasSuffix(p, ".sh") {
+				mode = 0o755
+			}
+			write(t, filepath.Join(b.origin, rel), read(t, rel), mode)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(b.origin, "deploy/layout"), "2\n", 0o644)
+	write(t, filepath.Join(b.origin, "go.mod"), "module example.com/lens\n", 0o644)
+	write(t, filepath.Join(b.origin, "cmd/lens/main.go"), "package main\n", 0o644)
+	write(t, filepath.Join(b.origin, "Makefile"), l2Makefile, 0o644)
+	write(t, filepath.Join(b.origin, "l2-lens.sh"), l2Lens, 0o755)
+	b.git(t, b.origin, "init", "-q", "-b", "main")
+	b.commit(t, "release 1")
+
+	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"`)
+	// The health check fails as many times as health-fails says, then
+	// answers 200; every other curl call is the real one.
+	realCurl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skip("needs curl")
+	}
+	stub(t, b.stubs, "curl", `case "$*" in
+  *127.0.0.1:8808/health*)
+    n=$(cat "`+b.healthFails+`" 2>/dev/null || echo 0)
+    if [ "$n" -gt 0 ]; then echo $((n - 1)) > "`+b.healthFails+`"; printf 500; else printf 200; fi ;;
+  *) exec "`+realCurl+`" "$@" ;;
+esac`)
+	for _, name := range []string{"dnf", "go", "usermod", "loginctl", "restorecon", "useradd"} {
+		stub(t, b.stubs, name, "exit 0")
+	}
+	stub(t, b.stubs, "podman", "exit 1")
+	return b
+}
+
+func (b *l2Box) git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// commit records a change to deploy/motd in the origin, so each commit is
+// a release with something to tell it by, and returns its sha.
+func (b *l2Box) commit(t *testing.T, msg string) string {
+	t.Helper()
+	write(t, filepath.Join(b.origin, "deploy/motd"), "Lens "+msg+"\n", 0o644)
+	b.git(t, b.origin, "add", "-A")
+	b.git(t, b.origin, "commit", "-q", "-m", msg)
+	return b.git(t, b.origin, "rev-parse", "HEAD")
+}
+
+func (b *l2Box) env(kv ...string) []string {
+	return append([]string{
+		"PATH=" + b.stubs + ":" + os.Getenv("PATH"),
+		"APP_DIR=" + b.app, "LENS_SRC_DIR=" + b.src, "APP_USER=" + b.user,
+		"LENS_REPO_URL=file://" + b.origin, "LENS_GIT_TEST_FILE_PROTOCOL=1",
+		"LENS_CLI_TARGET=" + b.cli, "LENS_L2_UNIT_DIR=" + b.units, "LENS_ETC_UNIT_DIR=" + b.etcUnits,
+		"LENS_MOTD_FILE=" + b.motd, "LENS_STATE_DIR=" + b.state,
+		"LENS_BUILD_CACHE=" + filepath.Join(b.dir, "cache"), "LENS_DEPLOY_TMP=" + filepath.Join(b.dir, "deploy-tmp"),
+		"TMPDIR=" + filepath.Join(b.dir, "no-shared-tmp"), "LENS_HEALTH_ATTEMPTS=1", "LENS_CADDYFILE=" + filepath.Join(b.dir, "no-caddyfile"),
+		"MIGRATE_LOG=" + b.migrateLog, "REAL_LENS=" + b.real, "TERM=dumb", "HOME=" + b.dir,
+		"LENS_FROM_SOURCE=1", "LENS_UPDATE_YES=1", "LENS_UPDATE_SKIP_DEEP=1", "LENS_UPDATE_SKIP_CADDY=1",
+		// bootstrap, non-interactive, with nothing that touches the host.
+		"LENS_BOOTSTRAP_NON_INTERACTIVE=1", "AUTH_SIGNING_PUBKEY=pk-test", "OPENROUTER_API_KEY=sk-test",
+		"LENS_SESSION_SECRET=session-test", "LENS_KEEP_COCKPIT=1", "LENS_KEEP_SSH_PASSWORDS=1",
+		"LENS_BOOTSTRAP_SKIP_CHROME=1", "LENS_BOOTSTRAP_SKIP_DEEP=1",
+	}, kv...)
+}
+
+func (b *l2Box) bootstrap(t *testing.T, from string) result {
+	t.Helper()
+	return runCmd(t, []string{bashPath(t), filepath.Join(from, "scripts/bootstrap.sh")}, env(b.env()...))
+}
+
+// update runs `lens update` as the operator CLI does on this layout: the
+// current release's own update.sh, told the clone with --repo.
+func (b *l2Box) update(t *testing.T, kv ...string) result {
+	t.Helper()
+	return runCmd(t, []string{bashPath(t), filepath.Join(b.app, "current/scripts/update.sh"), "--repo", b.src}, env(b.env(kv...)...))
+}
+
+func (b *l2Box) rollback(t *testing.T) result {
+	t.Helper()
+	return runCmd(t, []string{bashPath(t), filepath.Join(b.app, "current/scripts/rollback.sh")}, env(b.env()...))
+}
+
+func (b *l2Box) link(t *testing.T, name string) string {
+	t.Helper()
+	target, err := os.Readlink(filepath.Join(b.app, name))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(target, "releases/")
+}
+
+func (b *l2Box) releases(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(b.app, "releases"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.Name())
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func mustOK(t *testing.T, what string, r result) {
+	t.Helper()
+	if r.code != 0 {
+		t.Fatalf("%s: exit %d\nstdout:\n%s\nstderr:\n%s", what, r.code, r.stdout, r.stderr)
+	}
+}
+
+// assertOn checks the box runs release id built from commit: current names
+// it, bin goes through current, the unit, CLI, motd and .deployed-revision
+// are that release's, the home is root-trusted and the release verifies (the
+// real binary's checks), .env is root:<service group> 0640, and the
+// service's folders are the service's.
+func (b *l2Box) assertOn(t *testing.T, id, commit string) {
+	t.Helper()
+	if got := b.link(t, "current"); got != id {
+		t.Fatalf("current is %q, want %q", got, id)
+	}
+	if got, _ := os.Readlink(filepath.Join(b.app, "bin")); got != "current/bin" {
+		t.Errorf("bin -> %q", got)
+	}
+	rel := filepath.Join(b.app, "releases", id)
+	if got := strings.TrimSpace(readFile(t, filepath.Join(rel, "REVISION"))); got != commit {
+		t.Errorf("releases/%s/REVISION = %s, want %s", id, got, commit)
+	}
+	for _, pair := range [][2]string{
+		{b.cli, filepath.Join(rel, "bin/lens")},
+		{filepath.Join(b.units, "lens.service"), filepath.Join(rel, "deploy/lens-layout2.service")},
+		{b.motd, filepath.Join(rel, "deploy/motd")},
+	} {
+		if !bytes.Equal([]byte(readFile(t, pair[0])), []byte(readFile(t, pair[1]))) {
+			t.Errorf("%s is not %s", pair[0], pair[1])
+		}
+	}
+	if got := strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))); got != commit {
+		t.Errorf(".deployed-revision = %s, want %s", got, commit)
+	}
+	mustOK(t, "check-trusted home", runCmd(t, []string{b.real, "internal", "check-trusted", b.app}))
+	mustOK(t, "release-verify current", runCmd(t, []string{b.real, "internal", "release-verify", rel}))
+	mustOK(t, "check-trusted-tree clone", runCmd(t, []string{b.real, "internal", "check-trusted-tree", b.src}))
+	if fi, err := os.Stat(b.src); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("the clone is not 0700: %v", err)
+	}
+	if fi, err := os.Stat(b.app); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Errorf("the home is not 0755: %v", err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Lstat(filepath.Join(b.app, ".env"), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Uid != 0 || int(st.Gid) != b.gid || st.Mode&0o7777 != 0o640 {
+		t.Errorf(".env is %d:%d %o, want 0:%d 0640", st.Uid, st.Gid, st.Mode&0o7777, b.gid)
+	}
+	if !strings.Contains(readFile(t, filepath.Join(b.app, ".env")), "AUTH_SIGNING_PUBKEY=") {
+		t.Error(".env lacks AUTH_SIGNING_PUBKEY")
+	}
+	u, _ := user.Lookup(b.user)
+	uid, _ := strconv.Atoi(u.Uid)
+	for _, d := range []string{"managed-files", ".local", ".config", ".cache"} {
+		if err := syscall.Lstat(filepath.Join(b.app, d), &st); err != nil || int(st.Uid) != uid || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			t.Errorf("%s is not the service's directory: %v", d, err)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(b.app, "releases", ".*")); len(left) != 0 {
+		t.Errorf("work folders left in releases/: %v", left)
+	}
+}
+
+// A fresh install from a checkout marked layout 2: bootstrap makes the
+// root-only clone first (by git clone, as root), re-runs from it, and
+// installs root's home with one sealed release current; the unit, CLI and
+// motd come from that release, and the real binary's trust and seal checks
+// pass on everything root left. A re-run finds the clone root-only and
+// reuses it.
+func TestBootstrapInstallsReleaseFolders(t *testing.T) {
+	b := newL2Box(t)
+	sha := b.git(t, b.origin, "rev-parse", "HEAD")
+	r := b.bootstrap(t, b.origin)
+	mustOK(t, "bootstrap", r)
+	if !strings.Contains(r.stdout, "cloned "+b.src+" (root-only)") {
+		t.Errorf("bootstrap did not clone first:\n%s", r.stdout)
+	}
+	id := b.link(t, "current")
+	if !strings.HasPrefix(id, "src-"+sha[:12]+"-") {
+		t.Fatalf("current is %q", id)
+	}
+	b.assertOn(t, id, sha)
+	if b.link(t, "previous") != "" {
+		t.Error("a fresh install has a previous release")
+	}
+	if want := "migrate --app-dir " + b.app + " --state-dir " + b.state + " --user " + b.user; !strings.Contains(readFile(t, b.migrateLog), want) {
+		t.Errorf("migrate calls:\n%s\nwant %q", readFile(t, b.migrateLog), want)
+	}
+	if !strings.Contains(readFile(t, b.systemctlLog), "restart lens.service") {
+		t.Error("the service was not started")
+	}
+	if exists(filepath.Join(b.etcUnits, "lens.service")) {
+		t.Error("the unit went to the directory kept free for a mask")
+	}
+
+	// A re-run, from the clone itself, with the clone in place: reused, not
+	// cloned again, and the release is reused too (same commit).
+	marker := filepath.Join(b.src, ".git", "reuse-marker")
+	write(t, marker, "x", 0o600)
+	sha2 := b.commit(t, "release 2")
+	r = b.bootstrap(t, b.src)
+	mustOK(t, "bootstrap re-run", r)
+	if !strings.Contains(r.stdout, "reusing the root-only clone") || !exists(marker) {
+		t.Fatalf("the re-run did not reuse the clone:\n%s", r.stdout)
+	}
+	// A from-source re-run builds the tip of origin's default branch, as a
+	// fresh clone would, never what the clone was left on.
+	b.assertOn(t, b.link(t, "current"), sha2)
+
+	// A re-run from another checkout with a clone someone else can write
+	// into: the clone is retired, never used, and a fresh one made.
+	if err := os.Chmod(filepath.Join(b.src, "scripts"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	r = b.bootstrap(t, b.origin)
+	mustOK(t, "bootstrap with a loosened clone", r)
+	if !strings.Contains(r.stdout, "cloned "+b.src) || exists(marker) {
+		t.Fatalf("the loosened clone was reused:\n%s", r.stdout)
+	}
+	retired, _ := filepath.Glob(filepath.Join(b.dir, ".lens-retired", "*", "lens-src"))
+	if len(retired) != 1 {
+		t.Fatalf("the old clone was not retired: %v", retired)
+	}
+	b.assertOn(t, b.link(t, "current"), sha2)
+}
+
+// Two updates move current forward and previous with it; a third whose
+// health check fails switches back, so the box ends on the release it was
+// on, with the unit, CLI and bin matching it and previous as it was. lens
+// rollback then switches to previous and clears it, and a second rollback
+// refuses. A rebuild of the same commit keeps previous.
+func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
+	b := newL2Box(t)
+	sha1 := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	b.assertOn(t, r1, sha1)
+
+	sha2 := b.commit(t, "release 2")
+	mustOK(t, "update 2", b.update(t))
+	r2 := b.link(t, "current")
+	b.assertOn(t, r2, sha2)
+	if b.link(t, "previous") != r1 {
+		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r1)
+	}
+
+	sha3 := b.commit(t, "release 3")
+	mustOK(t, "update 3", b.update(t))
+	r3 := b.link(t, "current")
+	b.assertOn(t, r3, sha3)
+	if b.link(t, "previous") != r2 {
+		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r2)
+	}
+	// Pruning keeps current and previous only.
+	if got := b.releases(t); len(got) != 2 {
+		t.Fatalf("releases after the second update: %v", got)
+	}
+
+	// A rebuild of what is current never moves previous.
+	mustOK(t, "rebuild", b.update(t, "LENS_UPDATE_NO_PULL=1"))
+	r3 = b.link(t, "current")
+	b.assertOn(t, r3, sha3)
+	if b.link(t, "previous") != r2 {
+		t.Fatalf("a rebuild moved previous to %q", b.link(t, "previous"))
+	}
+
+	// A forced health failure: back on r3, previous r2.
+	sha4 := b.commit(t, "release 4")
+	write(t, b.healthFails, "1", 0o600)
+	r := b.update(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "switching back to releases/"+r3) {
+		t.Fatalf("update 4: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "previous Lens release restored (releases/"+r3+")") {
+		t.Errorf("rollback did not report the restore:\n%s", r.stdout)
+	}
+	b.assertOn(t, r3, sha3)
+	if b.link(t, "previous") != r2 {
+		t.Fatalf("after the failed update previous is %q, want %q", b.link(t, "previous"), r2)
+	}
+	if b.git(t, b.src, "rev-parse", "HEAD") != sha4 {
+		t.Fatal("the failed update did not leave the clone on release 4 (the case below)")
+	}
+
+	// lens rebuild then rebuilds what is current, not the release 4 the
+	// clone was left on.
+	mustOK(t, "rebuild after the failed update", b.update(t, "LENS_UPDATE_NO_PULL=1"))
+	r3 = b.link(t, "current")
+	b.assertOn(t, r3, sha3)
+	if b.link(t, "previous") != r2 {
+		t.Fatalf("the rebuild moved previous to %q", b.link(t, "previous"))
+	}
+
+	// lens rollback: onto previous, which it clears.
+	mustOK(t, "rollback", b.rollback(t))
+	b.assertOn(t, r2, sha2)
+	if b.link(t, "previous") != "" {
+		t.Fatalf("rollback left previous at %q", b.link(t, "previous"))
+	}
+	r = b.rollback(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "no previous release") {
+		t.Fatalf("a second rollback: exit %d %s", r.code, r.stderr)
+	}
+	b.assertOn(t, r2, sha2)
+
+	// The rebuild left the clone detached at release 3; the next update
+	// follows main again, to release 4 (whose health check now passes).
+	mustOK(t, "update from a detached clone", b.update(t))
+	b.assertOn(t, b.link(t, "current"), sha4)
+	if b.link(t, "previous") != r2 {
+		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r2)
+	}
+}
+
+// lens rollback checks previous with the current release's binary, never
+// with previous's own: a previous whose bin/lens was changed does not run as
+// root, and the box stays on current.
+func TestRollbackVerifiesPreviousWithTheCurrentBinary(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	sha2 := b.commit(t, "release 2")
+	mustOK(t, "update 2", b.update(t))
+	r2 := b.link(t, "current")
+	ran := filepath.Join(b.dir, "previous-bin-ran")
+	write(t, filepath.Join(b.app, "releases", r1, "bin/lens"), "#!/bin/sh\ntouch "+ran+"\nexit 0\n", 0o755)
+	r := b.rollback(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "releases/"+r1+" does not verify") {
+		t.Fatalf("rollback onto a changed release: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if exists(ran) {
+		t.Fatal("rollback ran the previous release's binary before it verified")
+	}
+	b.assertOn(t, r2, sha2)
+	if b.link(t, "previous") != r1 {
+		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r1)
+	}
+}
+
+// Podman runs as the service after the service's folders exist: on this
+// layout its HOME is root's, so it could not make .local itself.
+func TestUpdateMakesTheServiceFoldersBeforePodman(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	for _, d := range []string{".local", ".config", ".cache"} {
+		if err := os.Remove(filepath.Join(b.app, d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.commit(t, "release 2")
+	mustOK(t, "update with podman", b.update(t, "LENS_UPDATE_SKIP_DEEP=0"))
+	var calls []string
+	for _, line := range strings.Split(readFile(t, b.migrateLog), "\n") {
+		if strings.HasPrefix(line, "podman ") {
+			calls = append(calls, line)
+		}
+	}
+	if len(calls) == 0 {
+		t.Fatal("the update ran no podman step")
+	}
+	for _, c := range calls {
+		if !strings.HasSuffix(c, "(.local: yes)") {
+			t.Errorf("podman ran before the service's folders existed: %s", c)
+		}
+	}
+}
+
+// A bootstrap re-run never runs a clone's bootstrap.sh that predates the
+// release folders (an older one would sync a tree over the home): a fresh
+// clone without deploy/layout stops it, the home and the old clone stay.
+func TestBootstrapRefusesACloneWithoutTheLayoutMarker(t *testing.T) {
+	b := newL2Box(t)
+	sha := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	id := b.link(t, "current")
+	checkout := filepath.Join(b.dir, "checkout")
+	b.git(t, b.dir, "clone", "-q", b.origin, checkout)
+
+	// origin now predates the marker; its bootstrap.sh would leave a trace.
+	ran := filepath.Join(b.dir, "old-bootstrap-ran")
+	if err := os.Remove(filepath.Join(b.origin, "deploy/layout")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(b.origin, "scripts/bootstrap.sh"), "#!/bin/sh\ntouch "+ran+"\n", 0o755)
+	b.commit(t, "a release before the layout marker")
+	// A clone someone else can write into is replaced by a fresh one.
+	if err := os.Chmod(filepath.Join(b.src, "scripts"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	r := b.bootstrap(t, checkout)
+	if r.code == 0 || !strings.Contains(r.stderr, "does not say layout 2") {
+		t.Fatalf("bootstrap: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if exists(ran) {
+		t.Fatal("root ran a bootstrap.sh that predates the release folders")
+	}
+	if b.git(t, b.src, "rev-parse", "HEAD") != sha {
+		t.Fatal("the refused clone replaced the old one")
+	}
+	if left, _ := filepath.Glob(filepath.Join(b.dir, ".lens-src-new-*")); len(left) != 0 {
+		t.Fatalf("the refused clone was left: %v", left)
+	}
+	if err := os.Chmod(filepath.Join(b.src, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b.assertOn(t, id, sha)
+}
+
+// A default bootstrap re-run installs the latest release, never the tag an
+// earlier install or update left the clone detached on.
+func TestBootstrapRerunTakesTheLatestReleaseNotTheClonesTag(t *testing.T) {
+	b := newL2Box(t)
+	requireTools(t, "sha256sum", "awk")
+	const tag1, tag2 = "v2026.12.20.1", "v2026.12.20.2"
+	f := newReleaseFixture(t, tag1, strings.Repeat("0", 40))
+	write(t, filepath.Join(b.origin, "scripts/cosign.lock"), readFile(t, filepath.Join(f.root, "scripts/cosign.lock")), 0o644)
+	b.commit(t, "release 1, with the fixture's cosign pinned")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	serve := func(tag, sha string) {
+		b.git(t, b.origin, "tag", tag)
+		f.update(func(f *releaseFixture) {
+			f.tag, f.commit, f.layout = tag, sha, 2
+			f.binaryBody = []byte(strings.NewReplacer("@COMMIT@", sha, "@REAL@", b.real).Replace(l2Lens))
+		})
+	}
+	kv := append(f.env(), "LENS_FROM_SOURCE=0", "LENS_DEPLOY_TMP="+filepath.Join(b.dir, "deploy-tmp"))
+	sha1 := b.commit(t, "release 2")
+	serve(tag1, sha1)
+	mustOK(t, "update to "+tag1, b.update(t, kv...))
+	b.assertOn(t, tag1, sha1)
+	if b.git(t, b.src, "rev-parse", "HEAD") != sha1 {
+		t.Fatal("the update did not leave the clone on " + tag1)
+	}
+
+	sha2 := b.commit(t, "release 3")
+	serve(tag2, sha2)
+	r := runCmd(t, []string{bashPath(t), filepath.Join(b.src, "scripts/bootstrap.sh")}, env(b.env(kv...)...))
+	mustOK(t, "bootstrap re-run", r)
+	b.assertOn(t, tag2, sha2)
+}
+
+// An update stops before anything changes when the source clone is not
+// root-only: root never runs git in a clone another account can write.
+func TestUpdateRefusesACloneThatIsNotRootOnly(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	before := b.link(t, "current")
+	b.commit(t, "release 2")
+	if err := os.Chmod(filepath.Join(b.src, ".git"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	r := b.update(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "is not root-only") {
+		t.Fatalf("exit %d: %s", r.code, r.stderr)
+	}
+	if b.link(t, "current") != before || len(b.releases(t)) != 1 {
+		t.Fatal("the update changed the home")
+	}
+	if err := os.Chmod(filepath.Join(b.src, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, "update once the clone is root-only again", b.update(t))
+}
+
+// Staging is the only way a release folder is made: a valid one is reused
+// untouched, one that no longer verifies is retired (moved aside, never read
+// again) and staged afresh, and a setuid or setgid file fails the seal and
+// leaves nothing behind.
+func TestStagingReusesAValidReleaseAndRetiresACorruptOne(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	sha := strings.TrimSpace(readFile(t, filepath.Join(b.app, "current/REVISION")))
+	bin := filepath.Join(b.app, "current/bin/lens")
+	stage := func(id, binary string) result {
+		return runCmd(t, []string{bashPath(t), "-c", `set -euo pipefail
+. "$1/lib/deploy.sh"; . "$1/lib/layout2.sh"
+say() { echo "$*"; }; warn() { echo "! $*" >&2; }; ok() { echo "$*"; }
+lens_l2_stage "$2" "$3" "$4" "$5" "$6" "$7"`, "stage", filepath.Join(b.app, "current/scripts"),
+			bin, b.app, id, b.src, sha, binary}, env(b.env()...))
+	}
+	const id = "v2026.12.20.1"
+	mustOK(t, "stage", stage(id, bin))
+	rel := filepath.Join(b.app, "releases", id)
+	var first syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(rel, "MANIFEST"), &first); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, "stage again", stage(id, bin))
+	var again syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(rel, "MANIFEST"), &again); err != nil {
+		t.Fatal(err)
+	}
+	if first.Ino != again.Ino {
+		t.Fatal("a valid release was staged again instead of reused")
+	}
+
+	// Corrupt it: a byte added to one of its scripts.
+	f, err := os.OpenFile(filepath.Join(rel, "scripts/update.sh"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("# changed\n")
+	_ = f.Close()
+	r := stage(id, bin)
+	mustOK(t, "stage over a corrupt release", r)
+	if !strings.Contains(r.stderr, "does not verify; retiring it") {
+		t.Errorf("stderr: %s", r.stderr)
+	}
+	retired, _ := filepath.Glob(filepath.Join(b.app, ".lens-retired", "*", id))
+	if len(retired) != 1 || !strings.HasSuffix(readFile(t, filepath.Join(retired[0], "scripts/update.sh")), "# changed\n") {
+		t.Fatalf("the corrupt release was not retired: %v", retired)
+	}
+	mustOK(t, "the restaged release verifies", runCmd(t, []string{b.real, "internal", "release-verify", rel}))
+
+	// A setuid binary fails the seal; nothing is left in releases/.
+	suid := filepath.Join(b.dir, "suid-lens")
+	write(t, suid, readFile(t, bin), 0o755)
+	if err := os.Chmod(suid, os.ModeSetuid|0o755); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(suid); err != nil || fi.Mode()&os.ModeSetuid == 0 {
+		t.Fatalf("the fixture is not setuid: %v %v", fi.Mode(), err)
+	}
+	r = stage("v2026.12.20.2", suid)
+	if r.code == 0 || !strings.Contains(r.stderr, "setuid") {
+		t.Fatalf("a setuid binary was staged: exit %d %s", r.code, r.stderr)
+	}
+	if exists(filepath.Join(b.app, "releases", "v2026.12.20.2")) {
+		t.Fatal("the refused release was left in place")
+	}
+	if left, _ := filepath.Glob(filepath.Join(b.app, "releases", ".incoming-*")); len(left) != 0 {
+		t.Fatalf("work folders left: %v", left)
+	}
+}
+
+// A setuid file in a source build fails the update: the release is never
+// staged and the box stays on what it ran.
+func TestASetuidBuildFailsTheUpdate(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	before := b.link(t, "current")
+	b.commit(t, "release 2")
+	r := b.update(t, "SETUID_BUILD=1")
+	if r.code == 0 || !strings.Contains(r.stderr, "could not stage") || !strings.Contains(r.stderr, "setuid") {
+		t.Fatalf("exit %d:\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if b.link(t, "current") != before || len(b.releases(t)) != 1 {
+		t.Fatalf("the update changed the home: current %s, releases %v", b.link(t, "current"), b.releases(t))
+	}
+}
+
+// --tag of a release published before the release folders (its signed
+// release.json does not say "layout": 2) is refused on a box that has them,
+// before anything is staged; the same tag signed as layout 2 installs.
+func TestUpdateRefusesATagThatPredatesLayout2(t *testing.T) {
+	b := newL2Box(t)
+	requireTools(t, "sha256sum", "awk")
+	const tag = "v2026.12.20.1"
+	f := newReleaseFixture(t, tag, strings.Repeat("0", 40))
+	// The origin pins the fixture's cosign, and the tag names its commit.
+	write(t, filepath.Join(b.origin, "scripts/cosign.lock"), readFile(t, filepath.Join(f.root, "scripts/cosign.lock")), 0o644)
+	b.commit(t, "release 1, with the fixture's cosign pinned")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	before := b.link(t, "current")
+	sha := b.commit(t, "release 2")
+	b.git(t, b.origin, "tag", tag)
+	f.update(func(f *releaseFixture) {
+		f.commit = sha
+		f.binaryBody = []byte(strings.NewReplacer("@COMMIT@", sha, "@REAL@", b.real).Replace(l2Lens))
+	})
+	kv := append(f.env(), "LENS_FROM_SOURCE=0", "LENS_UPDATE_TAG="+tag, "LENS_DEPLOY_TMP="+filepath.Join(b.dir, "deploy-tmp"))
+	r := b.update(t, kv...)
+	if r.code == 0 || !strings.Contains(r.stderr, "predates the layout-2 release folders") {
+		t.Fatalf("exit %d:\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if b.link(t, "current") != before || len(b.releases(t)) != 1 {
+		t.Fatal("a pre-layout-2 release changed the home")
+	}
+
+	f.update(func(f *releaseFixture) { f.layout = 2 })
+	mustOK(t, "update to the layout-2 tag", b.update(t, kv...))
+	b.assertOn(t, tag, sha)
+	if b.link(t, "previous") != before {
+		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), before)
+	}
+}
+
+// A root home with release folders but no current release (current gone,
+// dangling, or its bin/lens not executable: what a crash mid-restage can
+// leave) is neither layout: update stops before anything changes, rather
+// than taking the old path, which would sync over releases/ and hand the
+// home to the service.
+func TestABrokenReleaseHomeStopsTheDeploy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage func(b *l2Box, id string) error
+	}{
+		{"current removed", func(b *l2Box, _ string) error { return os.Remove(filepath.Join(b.app, "current")) }},
+		{"current dangling", func(b *l2Box, id string) error {
+			return os.Rename(filepath.Join(b.app, "releases", id), filepath.Join(b.dir, "moved-"+id))
+		}},
+		{"bin/lens not executable", func(b *l2Box, id string) error {
+			return os.Chmod(filepath.Join(b.app, "releases", id, "bin/lens"), 0o644)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newL2Box(t)
+			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+			id := b.link(t, "current")
+			if err := tc.damage(b, id); err != nil {
+				t.Fatal(err)
+			}
+			b.commit(t, "release 2")
+			// The operator CLI sees no release folders here and runs the
+			// clone's update.sh.
+			r := runCmd(t, []string{bashPath(t), filepath.Join(b.src, "scripts/update.sh")}, env(b.env()...))
+			if r.code == 0 || !strings.Contains(r.stderr, "no current release") {
+				t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+			}
+			var st syscall.Stat_t
+			if err := syscall.Stat(b.app, &st); err != nil || st.Uid != 0 {
+				t.Fatalf("the home is no longer root's: %v uid %d", err, st.Uid)
+			}
+			if !exists(filepath.Join(b.app, "releases")) || exists(filepath.Join(b.etcUnits, "lens.service")) {
+				t.Fatal("the old path ran: releases/ gone or the old unit installed")
+			}
+		})
+	}
+}
+
+// An update --from-source to a branch that predates the release folders is
+// refused from git's objects, before the clone moves: it stays on main, so
+// the next update follows main and the clone's bootstrap.sh still knows
+// release folders.
+func TestUpdateRefusesABranchThatPredatesLayout2(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	before := b.link(t, "current")
+	head := b.git(t, b.src, "rev-parse", "HEAD")
+	b.git(t, b.origin, "checkout", "-q", "-b", "old")
+	b.git(t, b.origin, "rm", "-q", "deploy/layout")
+	b.git(t, b.origin, "commit", "-q", "-m", "a branch before the layout marker")
+	b.git(t, b.origin, "checkout", "-q", "main")
+	r := b.update(t, "LENS_UPDATE_BRANCH=old")
+	if r.code == 0 || !strings.Contains(r.stderr, "predates the layout-2 release folders") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if got := b.git(t, b.src, "rev-parse", "--abbrev-ref", "HEAD"); got != "main" {
+		t.Fatalf("the refused update left the clone on %q", got)
+	}
+	if b.git(t, b.src, "rev-parse", "HEAD") != head || b.link(t, "current") != before || len(b.releases(t)) != 1 {
+		t.Fatal("the refused update changed the clone or the home")
+	}
+	sha := b.commit(t, "release 2")
+	mustOK(t, "update on main", b.update(t))
+	b.assertOn(t, b.link(t, "current"), sha)
+}
+
+// A root-only clone left on a commit without the layout marker is not
+// reused: bootstrap clones afresh (and retires it) instead of stopping on
+// every run.
+func TestBootstrapReclonesACloneWithoutTheLayoutMarker(t *testing.T) {
+	b := newL2Box(t)
+	sha := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	b.git(t, b.src, "checkout", "-q", "-b", "no-marker")
+	b.git(t, b.src, "rm", "-q", "deploy/layout")
+	b.git(t, b.src, "commit", "-q", "-m", "no marker")
+	r := b.bootstrap(t, b.origin)
+	mustOK(t, "bootstrap with a clone that lost the marker", r)
+	if !strings.Contains(r.stdout, "cloned "+b.src) {
+		t.Fatalf("the clone was reused:\n%s", r.stdout)
+	}
+	if retired, _ := filepath.Glob(filepath.Join(b.dir, ".lens-retired", "*", "lens-src")); len(retired) != 1 {
+		t.Fatalf("the old clone was not retired: %v", retired)
+	}
+	b.assertOn(t, b.link(t, "current"), sha)
+}
+
+// lens_l2_retire moves PATH into DIR/.lens-retired, where DIR is the
+// directory its caller already trusts on PATH's filesystem: through a root
+// link to the home it lands inside the home, a link at PATH is moved as the
+// link (never followed, so nothing is made where it points), a .lens-retired
+// that is a link or not this user's is refused, and so is a move across
+// filesystems, where mv would copy the tree.
+func TestRetireStaysOnTheHomesFilesystem(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "data", "lens")
+	for _, id := range []string{"v2026.12.20.1", "v2026.12.20.2"} {
+		if err := os.MkdirAll(filepath.Join(home, "releases", id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(dir, "opt-lens")
+	if err := os.Symlink(home, link); err != nil {
+		t.Fatal(err)
+	}
+	retire := func(extra, dirArg, path string) result {
+		return bash(t, `. "$1/scripts/lib/deploy.sh"; . "$1/scripts/lib/layout2.sh"
+`+extra+`
+lens_l2_retire "$2" "$3"`, []string{repo(t), dirArg, path})
+	}
+	if r := retire("", link, link+"/releases/v2026.12.20.1"); r.code != 0 {
+		t.Fatalf("retire: exit %d %s", r.code, r.stderr)
+	}
+	if got, _ := filepath.Glob(filepath.Join(home, ".lens-retired", "*", "v2026.12.20.1")); len(got) != 1 {
+		t.Fatalf("not retired inside the home: %v", got)
+	}
+
+	// Another filesystem (stat reports another device for .lens-retired):
+	// refused, nothing moved.
+	r := retire(`stat() { if [[ "$*" == "-c %d -- "*.lens-retired/. ]]; then echo 99999; else command stat "$@"; fi; }`,
+		link, link+"/releases/v2026.12.20.2")
+	if r.code == 0 || !strings.Contains(r.stderr, "not on the same filesystem") || !exists(filepath.Join(home, "releases", "v2026.12.20.2")) {
+		t.Fatalf("a cross-filesystem retire: exit %d %s", r.code, r.stderr)
+	}
+
+	// A link at PATH, dangling into a folder that does not exist: the link
+	// is moved, and nothing is made where it points.
+	clone := filepath.Join(dir, "lens-src")
+	if err := os.Symlink(filepath.Join(dir, "elsewhere", "x"), clone); err != nil {
+		t.Fatal(err)
+	}
+	if r := retire("", dir, clone); r.code != 0 {
+		t.Fatalf("retiring a dangling link: exit %d %s", r.code, r.stderr)
+	}
+	got, _ := filepath.Glob(filepath.Join(dir, ".lens-retired", "*", "lens-src"))
+	if fi, err := os.Lstat(clone); err == nil || len(got) != 1 {
+		t.Fatalf("the link was not moved: %v %v", fi, got)
+	}
+	if fi, err := os.Lstat(got[0]); err != nil || fi.Mode()&os.ModeSymlink == 0 || exists(filepath.Join(dir, "elsewhere")) {
+		t.Fatalf("the link was followed: %v %v", fi, err)
+	}
+
+	// A .lens-retired that is a link is never used.
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "releases", "v2026.12.20.3"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(other, ".lens-retired")); err != nil {
+		t.Fatal(err)
+	}
+	if r := retire("", other, other+"/releases/v2026.12.20.3"); r.code == 0 || !exists(filepath.Join(other, "releases", "v2026.12.20.3")) {
+		t.Fatalf("retired through a linked .lens-retired: exit %d %s", r.code, r.stderr)
+	}
+}
+
+// A Lens home that is its own mount (a dedicated volume at /opt/lens):
+// retiring a release stays on that filesystem. Needs root and a tmpfs
+// mount; CI sets LENS_TEST_REQUIRE_MOUNT=1 so a failed mount fails there.
+func TestRetireOnAHomeThatIsItsOwnMount(t *testing.T) {
+	runnertest.RequireRoot(t)
+	home := filepath.Join(trustedScratch(t), "lens")
+	if err := os.Mkdir(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mount", "-t", "tmpfs", "-o", "mode=0755,size=4m", "lens-test", home).CombinedOutput(); err != nil {
+		if os.Getenv("LENS_TEST_REQUIRE_MOUNT") == "1" {
+			t.Fatalf("mount tmpfs: %v %s", err, out)
+		}
+		t.Skipf("cannot mount a tmpfs here: %v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("umount", home).Run() })
+	if err := os.MkdirAll(filepath.Join(home, "releases", "v2026.12.20.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := bash(t, `. "$1/scripts/lib/deploy.sh"; . "$1/scripts/lib/layout2.sh"
+lens_l2_retire "$2" "$2/releases/v2026.12.20.1"`, []string{repo(t), home})
+	if r.code != 0 {
+		t.Fatalf("retire on a mounted home: exit %d %s", r.code, r.stderr)
+	}
+	if got, _ := filepath.Glob(filepath.Join(home, ".lens-retired", "*", "v2026.12.20.1")); len(got) != 1 {
+		t.Fatalf("not retired inside the mounted home: %v", got)
+	}
+
+	// The clone under a parent that is a root link onto that mount
+	// (/opt -> /mnt/data/opt): both sides are compared where the link
+	// points, so the move goes ahead.
+	opt := filepath.Join(filepath.Dir(home), "opt")
+	if err := os.MkdirAll(filepath.Join(home, "opt", "lens-src"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "opt"), opt); err != nil {
+		t.Fatal(err)
+	}
+	r = bash(t, `. "$1/scripts/lib/deploy.sh"; . "$1/scripts/lib/layout2.sh"
+lens_l2_retire "$2" "$2/lens-src"`, []string{repo(t), opt})
+	if r.code != 0 {
+		t.Fatalf("retire under a linked parent on another mount: exit %d %s", r.code, r.stderr)
+	}
+	if got, _ := filepath.Glob(filepath.Join(home, "opt", ".lens-retired", "*", "lens-src")); len(got) != 1 {
+		t.Fatalf("the clone was not retired beside it: %v", got)
+	}
+}
+
+// A fresh release-folder install onto a mount point at the home stops with
+// what to do, before it clones or changes anything: the new home is built
+// beside it and renamed into place, which a mount point cannot take.
+func TestBootstrapRefusesAFreshHomeThatIsAMountPoint(t *testing.T) {
+	b := newL2Box(t)
+	if err := os.Mkdir(b.app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mount", "-t", "tmpfs", "-o", "mode=0755,size=4m", "lens-test", b.app).CombinedOutput(); err != nil {
+		if os.Getenv("LENS_TEST_REQUIRE_MOUNT") == "1" {
+			t.Fatalf("mount tmpfs: %v %s", err, out)
+		}
+		t.Skipf("cannot mount a tmpfs here: %v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("umount", b.app).Run() })
+	r := b.bootstrap(t, b.origin)
+	if r.code == 0 || !strings.Contains(r.stderr, "is a mount point") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if entries, _ := os.ReadDir(b.app); len(entries) != 0 || exists(b.src) || exists(b.cli) {
+		t.Fatalf("the refused bootstrap changed something: home %v, clone %v, cli %v", entries, exists(b.src), exists(b.cli))
+	}
+}
+
+// A clone with changes git can see (an edited script, an untracked file) is
+// never reused: its working tree is what a release is staged from, and its
+// bootstrap.sh is what root runs. The re-run clones afresh and retires it.
+func TestBootstrapReclonesADirtyClone(t *testing.T) {
+	for _, change := range []string{"edited", "untracked"} {
+		t.Run(change, func(t *testing.T) {
+			b := newL2Box(t)
+			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+			if change == "edited" {
+				write(t, filepath.Join(b.src, "scripts/lib/layout2.sh"), readFile(t, filepath.Join(b.src, "scripts/lib/layout2.sh"))+"\n# changed\n", 0o755)
+			} else {
+				write(t, filepath.Join(b.src, "deploy/extra.conf"), "x\n", 0o644)
+			}
+			sha := b.commit(t, "release 2")
+			r := b.bootstrap(t, b.origin)
+			mustOK(t, "bootstrap with a dirty clone", r)
+			if strings.Contains(r.stdout, "reusing the root-only clone") || !strings.Contains(r.stdout, "cloned "+b.src) {
+				t.Fatalf("the dirty clone was reused:\n%s", r.stdout)
+			}
+			if retired, _ := filepath.Glob(filepath.Join(b.dir, ".lens-retired", "*", "lens-src")); len(retired) != 1 {
+				t.Fatalf("the dirty clone was not retired: %v", retired)
+			}
+			cur := b.link(t, "current")
+			b.assertOn(t, cur, sha)
+			rel := filepath.Join(b.app, "releases", cur)
+			if exists(filepath.Join(rel, "deploy/extra.conf")) || strings.Contains(readFile(t, filepath.Join(rel, "scripts/lib/layout2.sh")), "# changed") {
+				t.Fatal("the dirty clone's change reached the release")
+			}
+		})
+	}
+}
+
+// A bootstrap re-run whose new release fails its health check switches
+// back to the release that was current, as update does, and prunes nothing
+// first: the box ends on the old release with its unit and CLI.
+func TestBootstrapRerunSwitchesBackWhenHealthFails(t *testing.T) {
+	b := newL2Box(t)
+	sha1 := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	b.commit(t, "release 2")
+	write(t, b.healthFails, "1", 0o600)
+	r := b.bootstrap(t, b.origin)
+	if r.code == 0 || !strings.Contains(r.stderr, "switching back to releases/"+r1) ||
+		!strings.Contains(r.stdout, "previous Lens release restored (releases/"+r1+")") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	b.assertOn(t, r1, sha1)
+	if len(b.releases(t)) != 2 {
+		t.Fatalf("releases %v, want release 1 and the failed one kept", b.releases(t))
+	}
+}
+
+// bootstrap --from-source with a reused clone and origin's main moved to a
+// commit without the layout marker: refused from git's objects, before the
+// clone moves, so its bootstrap.sh is still one that knows release folders.
+func TestBootstrapFromSourceRefusesAPreLayout2MainBeforeTheCloneMoves(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	id := b.link(t, "current")
+	sha := b.git(t, b.src, "rev-parse", "HEAD")
+	b.git(t, b.origin, "rm", "-q", "deploy/layout")
+	b.git(t, b.origin, "commit", "-q", "-m", "main before the layout marker")
+	r := b.bootstrap(t, b.src)
+	if r.code == 0 || !strings.Contains(r.stderr, "predates the layout-2 release folders") || !strings.Contains(r.stdout, "reusing the root-only clone") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if b.git(t, b.src, "rev-parse", "HEAD") != sha || !exists(filepath.Join(b.src, "deploy/layout")) {
+		t.Fatal("the refused bootstrap moved the clone")
+	}
+	b.assertOn(t, id, sha)
+}
+
+// The release-folder helpers never take a link they did not write as a
+// release, and only a tag or a source id names a folder.
+func TestLayout2IDsAndLinks(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "releases"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"current": "releases/v2026.12.20.1", "previous": "/etc", "a": "releases/../x", "b": "releases/src-0123456789ab-20261220T010203Z",
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := `. "$1/scripts/lib/deploy.sh"; . "$1/scripts/lib/layout2.sh"
+for n in current previous a b missing; do printf '%s=%s\n' "$n" "$(lens_l2_target "$2" "$n")"; done
+for id in v2026.12.20.1 v2026.12.20.01 src-0123456789ab-20261220T010203Z src-xyz ../x ""; do
+  if lens_l2_valid_id "$id"; then echo "ok $id"; fi
+done`
+	r := bash(t, script, []string{repo(t), dir})
+	want := "current=v2026.12.20.1\nprevious=\na=\nb=src-0123456789ab-20261220T010203Z\nmissing=\n" +
+		"ok v2026.12.20.1\nok src-0123456789ab-20261220T010203Z\n"
+	if r.code != 0 || r.stdout != want {
+		t.Fatalf("exit %d\n got %q\nwant %q\n%s", r.code, r.stdout, want, r.stderr)
+	}
+}
+
+// lens_release_layout_ok refuses a signed release.json without layout 2
+// only on a box with release folders (LENS_RELEASE_NEED_LAYOUT2=1); every
+// other box takes any release, as before.
+func TestReleaseManifestLayoutGate(t *testing.T) {
+	requireTools(t, "curl", "sha256sum", "awk")
+	const tag = "v2026.12.20.1"
+	commit := strings.Repeat("ab", 20)
+	f := newReleaseFixture(t, tag, commit)
+	verify := func(kv ...string) result {
+		return bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`, f.lib, f.root, tag, commit, f.cache),
+			nil, extend(append(f.env(), kv...)...))
+	}
+	if r := verify(); r.code != 0 {
+		t.Fatalf("old layout refused a release: %s", r.stderr)
+	}
+	if r := verify("LENS_RELEASE_NEED_LAYOUT2=1"); r.code == 0 || !strings.Contains(r.stderr, "predates the layout-2 release folders") {
+		t.Fatalf("a pre-layout-2 release passed: %d %s", r.code, r.stderr)
+	}
+	f.update(func(f *releaseFixture) { f.layout = 2 })
+	if r := verify("LENS_RELEASE_NEED_LAYOUT2=1"); r.code != 0 {
+		t.Fatalf("a layout-2 release was refused: %s", r.stderr)
+	}
+	f.update(func(f *releaseFixture) { f.layout = 20 })
+	if r := verify("LENS_RELEASE_NEED_LAYOUT2=1"); r.code == 0 {
+		t.Fatal("layout 20 read as layout 2")
+	}
+}

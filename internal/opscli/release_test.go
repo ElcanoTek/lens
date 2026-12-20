@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package opscli
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ElcanoTek/lens/internal/release"
+	"github.com/ElcanoTek/lens/internal/runner/runnertest"
+	"github.com/ElcanoTek/lens/internal/trust"
+)
+
+// unreadableClone is a source clone the caller cannot look into, as root's
+// 0700 /opt/lens-src is to an operator.
+func unreadableClone(t *testing.T) string {
+	t.Helper()
+	parent := filepath.Join(t.TempDir(), "closed")
+	src := filepath.Join(parent, "lens-src")
+	if err := os.MkdirAll(filepath.Join(src, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+	if _, err := os.Stat(filepath.Join(src, ".git")); err == nil {
+		t.Skip("the test user can read any directory (root)")
+	}
+	return src
+}
+
+// On the new layout an operator's `lens update` re-runs itself as root
+// before it touches anything: the clone is root's 0700 /opt/lens-src, which
+// the operator cannot even stat.
+func TestNewLayoutUpdateAsAnOperatorReexecsAsRootFirst(t *testing.T) {
+	src := unreadableClone(t)
+	for _, cmd := range []string{"update", "rebuild", "rollback", "host"} {
+		h := newHarness(t, 1000, map[string]string{"LENS_SRC_DIR": src})
+		h.trusted["/opt/lens"] = true
+		if code := h.Main(cmd, []string{"--yes"}); code != 0 {
+			t.Fatalf("%s: exit %d: %s", cmd, code, h.stderr.String())
+		}
+		if got, want := strings.Join(h.lastExec(t).argv, " "), sudoPrefix+" /opt/lens/bin/lens "+cmd+" --yes"; got != want {
+			t.Errorf("%s:\n got %s\nwant %s", cmd, got, want)
+		}
+	}
+}
+
+// As root on the new layout, update, rebuild, host and rollback run the
+// current release's own script from its verified releases/<id> folder, told
+// the clone with --repo for update; never a script from the clone.
+func TestNewLayoutRootRunsTheCurrentReleasesScripts(t *testing.T) {
+	cur := "/opt/lens/releases/v2026.12.20.1/scripts/"
+	for _, tc := range []struct {
+		cmd, script, want string
+	}{
+		{"update", "update.sh", "env bash " + cur + "update.sh --repo /opt/lens-src --yes"},
+		{"rebuild", "update.sh", "env LENS_UPDATE_NO_PULL=1 LENS_UPDATE_YES=1 bash " + cur + "update.sh --repo /opt/lens-src --yes"},
+		{"host", "host.sh", "env bash " + cur + "host.sh --yes"},
+		{"rollback", "rollback.sh", "env bash " + cur + "rollback.sh --yes"},
+	} {
+		h := newHarness(t, 0, nil)
+		h.trusted["/opt/lens"] = true
+		if code := h.Main(tc.cmd, []string{"--yes"}); code != 0 {
+			t.Fatalf("%s: exit %d: %s", tc.cmd, code, h.stderr.String())
+		}
+		if got := strings.Join(h.lastExec(t).argv, " "); got != tc.want {
+			t.Errorf("%s:\n got %s\nwant %s", tc.cmd, got, tc.want)
+		}
+
+		// A current release that does not verify runs nothing.
+		h = newHarness(t, 0, nil)
+		h.trusted["/opt/lens"] = true
+		h.unverified = true
+		if code := h.Main(tc.cmd, nil); code != 1 || len(h.execs) != 0 || !strings.Contains(h.stderr.String(), "refusing to run") {
+			t.Errorf("%s with a release that does not verify: exit %d, execs %v, stderr %s", tc.cmd, code, h.execs, h.stderr.String())
+		}
+	}
+}
+
+// A box without release folders has no rollback to switch to, and no
+// root-owned config.json to edit: both say so and change nothing.
+func TestOldLayoutRefusesRollbackAndConfigEdit(t *testing.T) {
+	for _, tc := range [][]string{{"rollback"}, {"config", "edit"}} {
+		for _, euid := range []int{0, 1000} {
+			h := newHarness(t, euid, nil)
+			if code := h.Main(tc[0], tc[1:]); code != 1 || len(h.execs) != 0 || len(h.runs) != 0 {
+				t.Errorf("%v euid %d: exit %d execs %v runs %v", tc, euid, code, h.execs, h.runs)
+			}
+			if !strings.Contains(h.stderr.String(), "release folders") {
+				t.Errorf("%v: stderr %q", tc, h.stderr.String())
+			}
+		}
+	}
+}
+
+// R9: `lens config edit` edits a copy in root's deploy directory and writes
+// back only a JSON object, root:<service group> 0640, by rename.
+func TestConfigEditOnTheNewLayoutEditsACopy(t *testing.T) {
+	h := newHarness(t, 0, nil)
+	app := newLayoutEnv(t, h, "")
+	cfg := filepath.Join(app, "config.json")
+	if err := os.WriteFile(cfg, []byte(`{"concurrent_sessions": 5}`+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var edited string
+	h.Run = func(_ context.Context, argv []string) int {
+		edited = argv[len(argv)-1]
+		_ = os.WriteFile(edited, []byte(`{"concurrent_sessions": 8}`+"\n"), 0o600)
+		return 0
+	}
+	if code := h.Main("config", []string{"edit"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.stderr.String())
+	}
+	if filepath.Dir(edited) != h.DeployTmp {
+		t.Fatalf("the editor opened %s, not a copy in %s", edited, h.DeployTmp)
+	}
+	if raw, _ := os.ReadFile(cfg); string(raw) != `{"concurrent_sessions": 8}`+"\n" {
+		t.Fatalf("config.json = %q", raw)
+	}
+	if fi, _ := os.Stat(cfg); fi.Mode().Perm() != 0o640 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
+	}
+	if len(h.fchowns) != 1 || !strings.HasSuffix(h.fchowns[0], " 0 986") {
+		t.Fatalf("fchowns %v", h.fchowns)
+	}
+
+	// What is not a JSON object is not written, and neither is the result of
+	// an editor that failed.
+	for _, bad := range []struct {
+		body   string
+		status int
+	}{{"{broken", 0}, {"[1, 2]", 0}, {"null", 0}, {`{"concurrent_sessions": 9}`, 1}} {
+		h.Run = func(_ context.Context, argv []string) int {
+			_ = os.WriteFile(argv[len(argv)-1], []byte(bad.body), 0o600)
+			return bad.status
+		}
+		if code := h.Main("config", []string{"edit"}); code == 0 {
+			t.Errorf("%q: saved", bad.body)
+		}
+		if raw, _ := os.ReadFile(cfg); string(raw) != `{"concurrent_sessions": 8}`+"\n" {
+			t.Fatalf("%q: config.json changed to %q", bad.body, raw)
+		}
+	}
+}
+
+// With no config.json, `lens config edit` starts from the built-in defaults.
+func TestConfigEditStartsFromTheDefaults(t *testing.T) {
+	h := newHarness(t, 0, nil)
+	app := newLayoutEnv(t, h, "")
+	var seen map[string]any
+	h.Run = func(_ context.Context, argv []string) int {
+		raw, _ := os.ReadFile(argv[len(argv)-1])
+		if err := json.Unmarshal(raw, &seen); err != nil {
+			t.Errorf("the editor got %q: %v", raw, err)
+		}
+		return 0
+	}
+	if code := h.Main("config", []string{"edit"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.stderr.String())
+	}
+	if _, ok := seen["llm_model"]; !ok || seen["concurrent_sessions"] != float64(5) {
+		t.Fatalf("defaults: %v", seen)
+	}
+	if _, err := os.Stat(filepath.Join(app, "config.json")); err != nil {
+		t.Fatalf("config.json not written: %v", err)
+	}
+}
+
+// A non-root `lens config edit` on the new layout re-runs under sudo.
+func TestConfigEditAsAnOperatorReexecsAsRoot(t *testing.T) {
+	h := newHarness(t, 1000, nil)
+	h.trusted["/opt/lens"] = true
+	if code := h.Main("config", []string{"edit"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if got := strings.Join(h.lastExec(t).argv, " "); got != sudoPrefix+" /opt/lens/bin/lens config edit" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+// A root-trusted home without release folders (an empty /opt/lens made by
+// hand, or a mounted volume) is the old layout, as the scripts decide it:
+// update runs the clone's script, and rollback and config edit refuse.
+func TestATrustedHomeWithoutReleasesIsTheOldLayout(t *testing.T) {
+	h := newHarness(t, 0, nil)
+	h.trusted["/opt/lens"] = true
+	h.bare["/opt/lens"] = true
+	if h.newLayout() {
+		t.Fatal("a home without release folders is on the new layout")
+	}
+	src := filepath.Join(t.TempDir(), "lens-src")
+	if err := os.MkdirAll(filepath.Join(src, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h = newHarness(t, 0, map[string]string{"LENS_SRC_DIR": src})
+	h.trusted["/opt/lens"] = true
+	h.bare["/opt/lens"] = true
+	if code := h.Main("update", nil); code != 0 {
+		t.Fatalf("update: exit %d: %s", code, h.stderr.String())
+	}
+	if got, want := strings.Join(h.lastExec(t).argv, " "), "bash "+filepath.Join(src, "scripts/update.sh"); got != want {
+		t.Fatalf("update ran %q, want %q", got, want)
+	}
+	for _, tc := range [][]string{{"rollback"}, {"config", "edit"}} {
+		h = newHarness(t, 0, nil)
+		h.trusted["/opt/lens"] = true
+		h.bare["/opt/lens"] = true
+		if code := h.Main(tc[0], tc[1:]); code != 1 || !strings.Contains(h.stderr.String(), "release folders") {
+			t.Errorf("%v: exit %d stderr %q", tc, code, h.stderr.String())
+		}
+	}
+}
+
+// releaseInstalled is lens_l2_installed: a current symlink whose bin/lens is
+// an executable regular file.
+func TestReleaseInstalled(t *testing.T) {
+	app := t.TempDir()
+	if releaseInstalled(app) {
+		t.Fatal("an empty home has a release")
+	}
+	bin := filepath.Join(app, "releases", "v2026.12.20.1", "bin", "lens")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("releases/v2026.12.20.1", filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if releaseInstalled(app) {
+		t.Fatal("a bin/lens that is not executable counts as a release")
+	}
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !releaseInstalled(app) {
+		t.Fatal("a current release is not seen")
+	}
+	// current as a plain directory is not a release folder link.
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "current", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "current", "bin", "lens"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if releaseInstalled(other) {
+		t.Fatal("a current directory counts as a release")
+	}
+}
+
+// Root runs a release script only when the whole current release verifies:
+// a changed helper the script sources (scripts/lib/deploy.sh) stops it, as
+// does a current link that names no release folder. Real trust check, real
+// seal, real verify, as root.
+func TestRootVerifiesTheWholeCurrentReleaseBeforeItsScripts(t *testing.T) {
+	runnertest.RequireRoot(t)
+	app := runnertest.TrustedScratch(t, "lens-opscli-", trust.Check)
+	const id = "v2026.12.20.1"
+	rel := filepath.Join(app, "releases", id)
+	for name, body := range map[string]string{
+		"bin/lens":              "#!/bin/sh\n",
+		"scripts/rollback.sh":   "#!/usr/bin/env bash\n. \"$(dirname \"$0\")/lib/deploy.sh\"\n",
+		"scripts/lib/deploy.sh": "true\n",
+		release.LayoutFile:      release.Layout + "\n",
+	} {
+		p := filepath.Join(rel, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := release.Seal(rel); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("releases/"+id, filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	run := func() *harness {
+		h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app})
+		h.Trusted, h.ReleaseInstalled, h.CurrentRelease = trust.Check, releaseInstalled, currentRelease
+		h.Main("rollback", nil)
+		return h
+	}
+	if h := run(); len(h.execs) != 1 || h.lastExec(t).argv[2] != filepath.Join(rel, "scripts/rollback.sh") {
+		t.Fatalf("a verified release's script did not run: %v %s", h.execs, h.stderr.String())
+	}
+
+	// A helper changed after the seal: the named script is still root's
+	// and unchanged, but nothing runs.
+	if err := os.WriteFile(filepath.Join(rel, "scripts/lib/deploy.sh"), []byte("touch /tmp/pwned\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if h := run(); len(h.execs) != 0 || !strings.Contains(h.stderr.String(), "deploy.sh does not match") {
+		t.Fatalf("ran a release whose helper changed: %v %s", h.execs, h.stderr.String())
+	}
+
+	// current naming something other than a release folder.
+	if err := os.Remove(filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("releases/"+id+"/../"+id, filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := currentRelease(app); err == nil || !strings.Contains(err.Error(), "not a release folder") {
+		t.Fatalf("current -> a path that is not releases/<id>: %v", err)
+	}
+}
+
+// A home that holds release folders but no current release (what a crash
+// mid-restage, or a loosened path, can leave) is on neither layout: every
+// command that acts on the home refuses, for an operator and for root,
+// rather than taking the old path (a root chown of .env, the clone's scripts
+// run unchecked).
+func TestABrokenReleaseHomeRefusesEveryRootStep(t *testing.T) {
+	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"}, {"env", "set", "A=b"}, {"config", "edit"}}
+	for _, tc := range steps {
+		h := newHarness(t, 0, nil)
+		h.trusted["/opt/lens"] = true
+		h.broken["/opt/lens"] = true
+		code := h.Main(tc[0], tc[1:])
+		if code != 1 || len(h.execs) != 0 || len(h.runs) != 0 || len(h.chowns) != 0 || len(h.fchowns) != 0 {
+			t.Errorf("root %v: exit %d execs %v runs %v chowns %v %v", tc, code, h.execs, h.runs, h.chowns, h.fchowns)
+		}
+		if !strings.Contains(h.stderr.String(), "no current release") {
+			t.Errorf("root %v: stderr %q", tc, h.stderr.String())
+		}
+	}
+	h := newHarness(t, 0, nil)
+	h.broken["/opt/lens"] = true // an untrusted path: the same
+	done, code := h.ServiceCommand("token", []string{"list"}, func() int { t.Fatal("ran in-process"); return 0 })
+	if !done || code != 1 || len(h.execs) != 0 || len(h.services) != 0 {
+		t.Errorf("root token: done %v code %d execs %v services %v", done, code, h.execs, h.services)
+	}
+}
+
+// reexecedAsRoot reports whether the harness's only exec re-ran `lens args...`
+// under sudo, and nothing else ran.
+func reexecedAsRoot(h *harness, args ...string) bool {
+	if len(h.execs) != 1 || len(h.runs) != 0 || len(h.services) != 0 || len(h.chowns) != 0 || len(h.fchowns) != 0 {
+		return false
+	}
+	argv := h.execs[0].argv
+	return len(argv) > 2 && argv[0] == "sudo" && strings.HasSuffix(argv[len(argv)-len(args)-1], "/lens") &&
+		strings.Join(argv[len(argv)-len(args):], " ") == strings.Join(args, " ")
+}
+
+// A caller who is not root decides nothing on a home root owns: it re-runs
+// the same command as root, which sees inside the home. A 0750 root:lens
+// home, say, hides releases/ and current from an operator outside the lens
+// group, who would otherwise read it as the old layout and run the clone's
+// host.sh, or token through sudo -u, unverified. On a home the service owns
+// (the old layout) nothing changes.
+func TestANonRootCallerLetsRootDecideTheLayout(t *testing.T) {
+	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"}, {"env", "set", "A=b"}, {"config", "edit"}}
+	for _, home := range []string{"broken", "closed"} {
+		for _, tc := range steps {
+			h := newHarness(t, 1000, nil)
+			if home == "broken" {
+				h.trusted["/opt/lens"], h.broken["/opt/lens"] = true, true
+			} else {
+				// Closed to this caller: no layout marker is visible.
+				h.HomeIsRoots = func(string) bool { return true }
+			}
+			if code := h.Main(tc[0], tc[1:]); code != 0 || !reexecedAsRoot(h, tc...) {
+				t.Errorf("%s home, %v: exit %d execs %v runs %v", home, tc, code, h.execs, h.runs)
+			}
+		}
+		h := newHarness(t, 1000, nil)
+		h.HomeIsRoots = func(string) bool { return true }
+		h.broken["/opt/lens"] = home == "broken"
+		done, code := h.ServiceCommand("token", []string{"list"}, func() int { t.Fatal("ran in-process"); return 0 })
+		if !done || code != 0 || !reexecedAsRoot(h, "token", "list") {
+			t.Errorf("%s home, token: done %v code %d execs %v services %v", home, done, code, h.execs, h.services)
+		}
+	}
+
+	// The service's home (the old layout): host still runs the clone's
+	// script under sudo, as on main.
+	h := newHarness(t, 1000, nil)
+	if code := h.Main("host", []string{"check"}); code != 0 || len(h.execs) != 1 ||
+		!strings.Contains(strings.Join(h.execs[0].argv, " "), "/opt/lens-src/scripts/host.sh check") {
+		t.Errorf("old layout host: exit %d execs %v", code, h.execs)
+	}
+}
+
+// homeIsRoots on real paths, as any user: a root-owned directory is root's,
+// one this user owns is not, and one it cannot reach is treated as root's.
+func TestHomeIsRootsOnRealPaths(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reaches every path")
+	}
+	if !homeIsRoots("/") {
+		t.Error("/ is not root's")
+	}
+	dir := t.TempDir()
+	if homeIsRoots(dir) {
+		t.Errorf("%s (this user's) reads as root's", dir)
+	}
+	closed := filepath.Join(dir, "closed")
+	if err := os.Mkdir(closed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(closed, "lens"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) })
+	if !homeIsRoots(filepath.Join(closed, "lens")) {
+		t.Error("a home this user cannot reach does not read as root's")
+	}
+	if homeIsRoots(filepath.Join(dir, "missing")) {
+		t.Error("a missing home reads as root's")
+	}
+}
+
+// releaseFolders and brokenLayout on real folders, as root: a root home
+// with releases/ but no current release is broken, one with a current
+// release is the new layout, and an empty one is the old layout.
+func TestBrokenLayoutOnRealFolders(t *testing.T) {
+	runnertest.RequireRoot(t)
+	app := runnertest.TrustedScratch(t, "lens-broken-", trust.Check)
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app})
+	h.Trusted, h.ReleaseInstalled, h.ReleaseFolders = trust.Check, releaseInstalled, releaseFolders
+	if h.brokenLayout() != nil || h.newLayout() {
+		t.Fatal("an empty root home is not the old layout")
+	}
+	bin := filepath.Join(app, "releases", "v2026.12.20.1", "bin", "lens")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if h.brokenLayout() == nil {
+		t.Fatal("release folders without current are not refused")
+	}
+	if err := os.Symlink("releases/v2026.12.20.9", filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if h.brokenLayout() == nil {
+		t.Fatal("a dangling current is not refused")
+	}
+	if err := os.Remove(filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("releases/v2026.12.20.1", filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.brokenLayout(); err != nil || !h.newLayout() {
+		t.Fatalf("a current release: broken %v, new layout %v", err, h.newLayout())
+	}
+}
