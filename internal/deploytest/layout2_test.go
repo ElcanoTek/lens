@@ -721,6 +721,24 @@ func TestUpdateRefusesATagThatPredatesLayout2(t *testing.T) {
 	if b.link(t, "previous") != before {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), before)
 	}
+
+	// The same tag again, with the bin link and .deployed-revision gone (what
+	// doctor sends an operator to lens update or rebuild for): the release is
+	// reused, current already names it, and the switch still puts both back
+	// and leaves previous alone.
+	for _, name := range []string{"bin", ".deployed-revision"} {
+		if err := os.Remove(filepath.Join(b.app, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustOK(t, "the same tag again", b.update(t, kv...))
+	b.assertOn(t, tag, sha)
+	if got := strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))); got != sha {
+		t.Fatalf(".deployed-revision is %q, want %s", got, sha)
+	}
+	if b.link(t, "previous") != before {
+		t.Fatalf("previous moved to %q on a same-release switch", b.link(t, "previous"))
+	}
 }
 
 // A root home with release folders but no current release (current gone,
@@ -739,6 +757,16 @@ func TestABrokenReleaseHomeStopsTheDeploy(t *testing.T) {
 		}},
 		{"bin/lens not executable", func(b *l2Box, id string) error {
 			return os.Chmod(filepath.Join(b.app, "releases", id, "bin/lens"), 0o644)
+		}},
+		// A current an operator wrote by hand with a trailing slash or an
+		// absolute path still reaches bin/lens, but the switch, the switch
+		// back and pruning read the link as releases/<id> and would lose the
+		// release: stop until it is spelled that way.
+		{"current with a trailing slash", func(b *l2Box, id string) error {
+			return replaceLink(filepath.Join(b.app, "current"), "releases/"+id+"/")
+		}},
+		{"current absolute", func(b *l2Box, id string) error {
+			return replaceLink(filepath.Join(b.app, "current"), filepath.Join(b.app, "releases", id))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -764,6 +792,13 @@ func TestABrokenReleaseHomeStopsTheDeploy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func replaceLink(link, target string) error {
+	if err := os.Remove(link); err != nil {
+		return err
+	}
+	return os.Symlink(target, link)
 }
 
 // An update --from-source to a branch that predates the release folders is

@@ -85,7 +85,7 @@ func newHarness(t *testing.T, euid int, env map[string]string) *harness {
 	h.bare = map[string]bool{}
 	h.ReleaseInstalled = func(app string) bool { return !h.bare[app] && !h.broken[app] }
 	h.broken = map[string]bool{}
-	h.ReleaseFolders = func(app string) bool { return h.broken[app] }
+	h.RootHomeHoldsFiles = func(app string) bool { return h.broken[app] }
 	h.HomeIsRoots = func(app string) bool { return h.trusted[app] || h.broken[app] }
 	// The current release verifies unless a test says otherwise;
 	// currentRelease itself is tested on a real sealed release (as root).

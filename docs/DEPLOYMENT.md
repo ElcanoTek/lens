@@ -600,7 +600,9 @@ On such a box:
   `lens migrate-access-db` (root's form is `lens internal migrate-access-db`,
   which runs the migration as the service). They ask about the home they
   really use, not only `LENS_APP_DIR`: `LENS_HOME` or the working directory,
-  and the home `--env-file` and `--legacy` name.
+  and the folders of the paths `--env-file`, `--legacy` and `--target` name,
+  each made absolute and asked with every folder above it (so a working
+  directory or path inside the home counts as the home).
 - An operator who is not root decides nothing on a root-owned `/opt/lens`:
   `update`, `rebuild`, `rollback`, `host`, `env`, `config`, `token` and
   `access` re-run under sudo first, so a home closed to the operator (a 0750
@@ -609,9 +611,12 @@ On such a box:
 A `/opt/lens` that is root's and has a release installed but fails the
 root-trusted check (a directory on the way was opened to its group, say), or
 has no release folders, or has release folders but no current release (a
-missing or dangling `current`), is neither: `lens update` and bootstrap stop before
-changing anything in it, since the old path would hand the tree to the service.
-With release folders there, every `lens` command that acts on the home as root
+missing or dangling `current`, or one not written exactly as
+`releases/<id>`: a trailing slash or an absolute path reaches the same files
+but the switch, the switch back and pruning cannot read it), is neither:
+`lens update` and bootstrap stop before changing anything in it, since the
+old path would hand the tree to the service.
+Whenever such a home holds files, every `lens` command that acts on the home as root
 (`update`, `rebuild`, `rollback`, `host`, `env`, `config`, `submit`, `token`,
 `access`, `migrate-access-db`, and root's `run` and `manage`) refuses too,
 rather than taking the old path.

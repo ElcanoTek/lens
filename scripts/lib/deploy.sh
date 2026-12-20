@@ -197,11 +197,24 @@ lens_home_holds_files() {
   [[ -n "$(find -H "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit 2>/dev/null)" ]]
 }
 
+# lens_l2_valid_id ID: an id this code makes (a tag or a source id), so it
+# is always one plain path component.
+lens_l2_valid_id() {
+  [[ "$1" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ || "$1" =~ ^src-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$ ]]
+}
+
 # lens_l2_installed APP_DIR: APP_DIR holds a release-folder install (the new
-# layout, scripts/lib/layout2.sh): current is a symlink whose bin/lens is
-# there. Only the new layout's scripts make one.
+# layout, scripts/lib/layout2.sh): current is a symlink spelled exactly as the
+# scripts write it, releases/<id> with a valid id (not an absolute path, not
+# a trailing slash: the switch, the switch back and pruning all read the
+# link that way), and its bin/lens is there. Only the new layout's scripts
+# make one.
 lens_l2_installed() {
-  [[ -L "$1/current" && -f "$1/current/bin/lens" && -x "$1/current/bin/lens" ]]
+  local t
+  [[ -L "$1/current" ]] || return 1
+  t="$(readlink -- "$1/current")" || return 1
+  [[ "$t" == releases/* ]] && lens_l2_valid_id "${t#releases/}" || return 1
+  [[ -f "$1/current/bin/lens" && -x "$1/current/bin/lens" ]]
 }
 
 # lens_layout2_home APP_DIR: bash's answer, before a verified binary exists,
@@ -213,8 +226,8 @@ lens_l2_installed() {
 #     through a link root does not own) or without release folders (a shape
 #     nothing installs);
 #   - root's, with release folders but no current release (a missing or
-#     dangling current link, a current/bin/lens that is gone or not
-#     executable);
+#     dangling current link, one not spelled releases/<id>, a
+#     current/bin/lens that is gone or not executable);
 #   - root's, holding files but no release at all, on any path: a new-layout
 #     home whose release went missing, not an empty directory made by hand.
 #     An old-layout home is the service's from bootstrap's first step on, so
@@ -230,14 +243,16 @@ lens_layout2_home() {
   elif lens_home_installed "$1"; then
     installed=1
   fi
+  if [[ "$installed" != 2 ]] && [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] &&
+    [[ -e "$1/releases" || -L "$1/releases" || -L "$1/current" || -L "$1/previous" ]]; then
+    echo "$1 is root's and has release folders, but no current release (current must be" \
+      "a link to releases/<id> whose bin/lens is there); stopping before anything changes:" \
+      "point current at a release that verifies (ln -sfnT releases/<id> $1/current, with" \
+      "no trailing slash and no absolute path)" >&2
+    return 2
+  fi
   if [[ "$installed" == 0 ]]; then
     [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] || return 1
-    if [[ -e "$1/releases" || -L "$1/releases" || -L "$1/current" || -L "$1/previous" ]]; then
-      echo "$1 is root's and has release folders, but no current release (current/bin/lens);" \
-        "stopping before anything changes: point current at a release that verifies" \
-        "(ln -sfnT releases/<id> $1/current)" >&2
-      return 2
-    fi
     lens_home_holds_files "$1" || return 1
     echo "$1 is root's and holds files but no bin/lens: a new-layout home whose" \
       "release is missing (an install that stopped part way). Move the home aside" \

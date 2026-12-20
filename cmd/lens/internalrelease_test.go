@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ElcanoTek/lens/internal/opscli"
 	"github.com/ElcanoTek/lens/internal/release"
 	"github.com/ElcanoTek/lens/internal/runner"
 	"github.com/ElcanoTek/lens/internal/runner/runnertest"
@@ -213,6 +214,33 @@ func TestRootRefusalsCheckTheHomeTheCommandUses(t *testing.T) {
 	t.Chdir(t.TempDir())
 	if code := run(migrate); code != 1 {
 		t.Errorf("lens migrate-access-db as root on a new-layout home's files: exit %d, want the refusal (1)", code)
+	}
+
+	// A folder below the home is still the home's (the commands walk up to
+	// its .env), a relative path is the same home, and every path
+	// migrate-access-db is given counts, however it is spelled.
+	sub := filepath.Join(home, "managed-files")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sub)
+	if !refuseRootPipeline("run") {
+		t.Error("lens run as root below a new-layout home is not refused")
+	}
+	t.Chdir(filepath.Dir(home))
+	if err := opscli.RootRefusal(filepath.Base(home)); err == nil || !strings.Contains(err.Error(), "on the new layout") {
+		t.Errorf("a relative path to a new-layout home: %v", err)
+	}
+	t.Chdir(t.TempDir())
+	elsewhere := t.TempDir()
+	for _, args := range [][]string{
+		{"--target", filepath.Join(home, "managed-files", "access.db"), "--legacy", filepath.Join(elsewhere, "data", "access.db"), "--env-file", filepath.Join(elsewhere, ".env")},
+		{"--env-file=" + filepath.Join(home, ".env") + "/", "--legacy", filepath.Join(elsewhere, "data", "access.db")},
+		{"--legacy", filepath.Join(home, "access.db"), "--env-file", filepath.Join(elsewhere, ".env")},
+	} {
+		if code := run(append(append([]string{"migrate-access-db"}, args...), "--help")); code != 1 {
+			t.Errorf("lens migrate-access-db %v as root: exit %d, want the refusal (1)", args, code)
+		}
 	}
 
 	// A broken release home in use is refused too.

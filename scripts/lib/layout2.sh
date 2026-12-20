@@ -55,12 +55,6 @@ lens_l2_source_id() {
   printf 'src-%s-%s' "${1:0:12}" "$(date -u +%Y%m%dT%H%M%SZ)"
 }
 
-# lens_l2_valid_id ID: an id this code makes (a tag or a source id), so it
-# is always one plain path component.
-lens_l2_valid_id() {
-  [[ "$1" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ || "$1" =~ ^src-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$ ]]
-}
-
 # lens_l2_retire DIR PATH: move PATH into a fresh root-only folder under
 # DIR/.lens-retired, never deleting it: what failed to verify is kept for a
 # look, and nothing below it is read. DIR is a directory the caller has
@@ -307,8 +301,11 @@ lens_l2_activate() {
     return 1
   fi
   # 3. Switch, install, start, health.
+  # The switch runs even when current already names ID (lens rebuild, a
+  # bootstrap re-run of the same tag): it also puts back the bin link and
+  # .deployed-revision, and leaves previous alone in that case.
   L2A_STAGE=switched
-  if [[ "$old_cur" != "$id" ]] && ! lens_l2_switch "$app" "$id"; then
+  if ! lens_l2_switch "$app" "$id"; then
     echo "could not switch current to releases/$id" >&2
     _lens_l2_activate_undo
     return 1

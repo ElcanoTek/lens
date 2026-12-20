@@ -132,8 +132,10 @@ func refuseRootPipeline(cmd string) bool {
 }
 
 // refuseRootMigrate refuses `lens migrate-access-db` as root when a Lens
-// home it would act on is on the new layout: LENS_APP_DIR, and the homes its
-// --env-file and --legacy name (HOME/.env, HOME/data/access.db). It works on
+// home it would act on is on the new layout: LENS_APP_DIR, and the folders of
+// the paths its --env-file, --legacy and --target name, each made absolute
+// and asked with every directory above it (RootRefusal), so HOME/.env,
+// HOME/data/access.db and HOME/managed-files/access.db all reach HOME. It works on
 // /var/lib/lens, the service's there, by path. There root's form is
 // `lens internal migrate-access-db`, which update.sh and bootstrap run and
 // which runs the migration as the service.
@@ -148,10 +150,10 @@ func refuseRootMigrate(args []string) bool {
 			value = args[i+1]
 		}
 		switch name {
-		case "--env-file":
-			homes = append(homes, filepath.Dir(value))
-		case "--legacy":
-			homes = append(homes, filepath.Dir(filepath.Dir(value)))
+		case "--env-file", "--legacy", "--target":
+			if value != "" {
+				homes = append(homes, filepath.Dir(filepath.Clean(value)))
+			}
 		}
 	}
 	return refuseRoot("migrate-access-db", opscli.RootRefusal(homes...),

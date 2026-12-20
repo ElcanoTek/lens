@@ -244,6 +244,20 @@ func TestReleaseInstalled(t *testing.T) {
 	if !releaseInstalled(app) {
 		t.Fatal("a current release is not seen")
 	}
+	// Only the spelling the scripts write counts: a trailing slash or an
+	// absolute path reaches the same bin/lens but is not a release link the
+	// switch, the switch back or pruning can read.
+	for _, target := range []string{"releases/v2026.12.20.1/", filepath.Join(app, "releases", "v2026.12.20.1"), "releases/../releases/v2026.12.20.1"} {
+		if err := os.Remove(filepath.Join(app, "current")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(app, "current")); err != nil {
+			t.Fatal(err)
+		}
+		if releaseInstalled(app) {
+			t.Errorf("current -> %q counts as a release", target)
+		}
+	}
 	// current as a plain directory is not a release folder link.
 	other := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(other, "current", "bin"), 0o755); err != nil {
@@ -433,9 +447,28 @@ func TestBrokenLayoutOnRealFolders(t *testing.T) {
 	runnertest.RequireRoot(t)
 	app := runnertest.TrustedScratch(t, "lens-broken-", trust.Check)
 	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app})
-	h.Trusted, h.ReleaseInstalled, h.ReleaseFolders = trust.Check, releaseInstalled, releaseFolders
+	h.Trusted, h.ReleaseInstalled, h.RootHomeHoldsFiles = trust.Check, releaseInstalled, rootHomeHoldsFiles
 	if h.brokenLayout() != nil || h.newLayout() {
 		t.Fatal("an empty root home is not the old layout")
+	}
+	// A fresh filesystem's lost+found alone is still an empty home; any
+	// other file in a root home without a release (a .env, a bin/lens from
+	// an install that stopped part way) is neither layout, as in the
+	// scripts' lens_layout2_home.
+	if err := os.Mkdir(filepath.Join(app, "lost+found"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if h.brokenLayout() != nil || h.newLayout() {
+		t.Fatal("a root home holding only lost+found is not the old layout")
+	}
+	if err := os.WriteFile(filepath.Join(app, ".env"), []byte("A=1\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if h.brokenLayout() == nil {
+		t.Fatal("a root home holding a .env but no release is not refused")
+	}
+	if err := os.Remove(filepath.Join(app, ".env")); err != nil {
+		t.Fatal(err)
 	}
 	bin := filepath.Join(app, "releases", "v2026.12.20.1", "bin", "lens")
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
@@ -461,5 +494,14 @@ func TestBrokenLayoutOnRealFolders(t *testing.T) {
 	}
 	if err := h.brokenLayout(); err != nil || !h.newLayout() {
 		t.Fatalf("a current release: broken %v, new layout %v", err, h.newLayout())
+	}
+	if err := os.Remove(filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("releases/v2026.12.20.1/", filepath.Join(app, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if h.brokenLayout() == nil || h.newLayout() {
+		t.Fatal("a current link with a trailing slash is not refused")
 	}
 }

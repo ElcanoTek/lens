@@ -87,9 +87,9 @@ type CLI struct {
 	Trusted func(path string) error
 	// ReleaseInstalled reports whether a Lens home has a current release.
 	ReleaseInstalled func(app string) bool
-	// ReleaseFolders reports whether a Lens home is root's and holds release
-	// folders in any state (BrokenLayout).
-	ReleaseFolders func(app string) bool
+	// RootHomeHoldsFiles reports whether a Lens home is root's and holds
+	// anything besides lost+found (BrokenLayout).
+	RootHomeHoldsFiles func(app string) bool
 	// HomeIsRoots reports whether a Lens home is root's, or closed to this
 	// caller: either way only root can tell its layout (rootDecides).
 	HomeIsRoots func(app string) bool
@@ -114,26 +114,26 @@ type CLI struct {
 // New returns a CLI wired to the real machine.
 func New() *CLI {
 	c := &CLI{
-		Getenv:           os.Getenv,
-		LookupEnv:        os.LookupEnv,
-		Geteuid:          os.Geteuid,
-		LookupUser:       lookupUser,
-		Executable:       executable,
-		Exec:             execReplace,
-		LookPath:         exec.LookPath,
-		Chown:            os.Chown,
-		Chmod:            os.Chmod,
-		Doctor:           doctor.Main,
-		Trusted:          trust.Check,
-		ReleaseInstalled: releaseInstalled,
-		ReleaseFolders:   releaseFolders,
-		HomeIsRoots:      homeIsRoots,
-		CurrentRelease:   currentRelease,
-		Fchown:           func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) },
-		DeployTmp:        "/run/lens-deploy",
-		Stdin:            os.Stdin,
-		Stdout:           os.Stdout,
-		Stderr:           os.Stderr,
+		Getenv:             os.Getenv,
+		LookupEnv:          os.LookupEnv,
+		Geteuid:            os.Geteuid,
+		LookupUser:         lookupUser,
+		Executable:         executable,
+		Exec:               execReplace,
+		LookPath:           exec.LookPath,
+		Chown:              os.Chown,
+		Chmod:              os.Chmod,
+		Doctor:             doctor.Main,
+		Trusted:            trust.Check,
+		ReleaseInstalled:   releaseInstalled,
+		RootHomeHoldsFiles: rootHomeHoldsFiles,
+		HomeIsRoots:        homeIsRoots,
+		CurrentRelease:     currentRelease,
+		Fchown:             func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) },
+		DeployTmp:          "/run/lens-deploy",
+		Stdin:              os.Stdin,
+		Stdout:             os.Stdout,
+		Stderr:             os.Stderr,
 	}
 	c.Run = c.runChild
 	c.RunAsService = c.runAsService

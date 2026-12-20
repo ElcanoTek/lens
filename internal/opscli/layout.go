@@ -33,24 +33,27 @@ const maxConfigBytes = 1 << 20
 // NewLayout reports whether the Lens home is on the new layout.
 func NewLayout() bool { return New().newLayout() }
 
-// BrokenLayout is non-nil when the Lens home is root's and holds release
-// folders but is not on the new layout (no current release, or a path that
-// is not root-trusted): the scripts' lens_layout2_home exit 2. Neither
-// layout's root steps may run there: the old ones would chown root's .env or
-// write into the service's folders as root, and the new ones need a current
-// release. Only this PR's scripts make release folders, so no other box is
-// affected.
+// BrokenLayout is non-nil when the Lens home is root's and holds files (any
+// besides the lost+found a fresh filesystem carries) but is not on the new
+// layout: no current release, a current link not spelled releases/<id>, or a
+// path that is not root-trusted. That is the scripts' lens_layout2_home exit
+// 2. Neither layout's root steps may run there: the old ones would chown
+// root's .env or write into the service's folders as root, and the new ones
+// need a current release. An old-layout home is the service's from
+// bootstrap's first step on, and an empty root home (made by hand, or a
+// fresh volume) takes the old path, as in the scripts.
 func BrokenLayout() error { return New().brokenLayout() }
 
 func (c *CLI) brokenLayout() error { return c.brokenLayoutAt(c.appDir()) }
 
 func (c *CLI) brokenLayoutAt(app string) error {
-	if !c.ReleaseFolders(app) || c.newLayoutAt(app) {
+	if !c.RootHomeHoldsFiles(app) || c.newLayoutAt(app) {
 		return nil
 	}
-	return fmt.Errorf("%s is root's and has release folders, but no current release on a root-trusted path "+
-		"(current/bin/lens, every directory from / root's and closed); stopping before anything changes: "+
-		"point current at a release that verifies (ln -sfnT releases/<id> %s/current) or fix the path's permissions",
+	return fmt.Errorf("%s is root's and holds files, but no current release on a root-trusted path "+
+		"(current a link to releases/<id> whose bin/lens is there, every directory from / root's and closed); "+
+		"stopping before anything changes: point current at a release that verifies "+
+		"(ln -sfnT releases/<id> %s/current, no trailing slash, no absolute path) or fix the path's permissions",
 		app, app)
 }
 
@@ -90,46 +93,66 @@ func (c *CLI) refuseBroken(cmd string) bool {
 func (c *CLI) newLayout() bool { return c.newLayoutAt(c.appDir()) }
 
 func (c *CLI) newLayoutAt(app string) bool {
-	return c.Trusted(app) == nil && c.ReleaseInstalled(app)
+	return c.ReleaseInstalled(app) && c.Trusted(app) == nil
 }
 
 // RootRefusal is non-nil when root must not run a command in-process
-// because a Lens home it acts on is on the new layout, or is a release home
-// on neither layout (BrokenLayout): there the home and the service's files
-// are reached only through the scripts and the runner. The homes asked about
-// are LENS_APP_DIR, always, and each of homes: the one the command really
-// uses (LENS_HOME, its working directory, a path it was given), which need
-// not be LENS_APP_DIR. A directory in homes counts as a release home only
-// when releases/ in it is a directory, so a root-owned working directory
-// that happens to hold a file named current is no reason. Empty entries are
-// skipped.
+// because a Lens home it acts on is on the new layout, or is a root home on
+// neither layout (BrokenLayout): there the home and the service's files are
+// reached only through the scripts and the runner. The homes asked about are
+// LENS_APP_DIR, always, and each of homes: a directory the command really
+// works in (LENS_HOME, its working directory, the folder of a path it was
+// given), which need not be LENS_APP_DIR. Each is made absolute against the
+// working directory, and it and every directory above it is asked, since
+// the commands find .env by walking up (config.LoadDotenv) and a path below
+// a home (HOME/managed-files) is still that home's. A directory other than
+// LENS_APP_DIR counts as a broken release home only when releases/ in it is
+// a directory, so a root-owned working directory such as /root is no
+// reason. Empty entries are skipped.
 func RootRefusal(homes ...string) error { return New().rootRefusal(homes...) }
 
 func (c *CLI) rootRefusal(homes ...string) error {
-	app := c.appDir()
+	app := absPath(c.appDir())
 	seen := map[string]bool{}
-	for i, h := range append([]string{app}, homes...) {
+	for _, h := range append([]string{app}, homes...) {
 		if strings.TrimSpace(h) == "" {
 			continue
 		}
-		h = filepath.Clean(h)
-		if seen[h] {
-			continue
-		}
-		seen[h] = true
-		if c.newLayoutAt(h) {
-			return fmt.Errorf("%s is a Lens home on the new layout", h)
-		}
-		if i > 0 && h != app {
-			if fi, err := os.Lstat(filepath.Join(h, "releases")); err != nil || !fi.IsDir() {
-				continue
+		for d := absPath(h); ; d = filepath.Dir(d) {
+			if !seen[d] {
+				seen[d] = true
+				if err := c.refuseHome(d, d == app); err != nil {
+					return err
+				}
 			}
-		}
-		if err := c.brokenLayoutAt(h); err != nil {
-			return err
+			if d == filepath.Dir(d) {
+				break
+			}
 		}
 	}
 	return nil
+}
+
+// refuseHome is RootRefusal's question for one directory.
+func (c *CLI) refuseHome(d string, isApp bool) error {
+	if c.newLayoutAt(d) {
+		return fmt.Errorf("%s is a Lens home on the new layout", d)
+	}
+	if !isApp {
+		if fi, err := os.Lstat(filepath.Join(d, "releases")); err != nil || !fi.IsDir() {
+			return nil
+		}
+	}
+	return c.brokenLayoutAt(d)
+}
+
+// absPath is p made absolute against the working directory and cleaned; p
+// itself when the working directory cannot be read.
+func absPath(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return filepath.Clean(p)
 }
 
 // currentRelease resolves app/current, a link only the scripts write
@@ -153,25 +176,47 @@ func currentRelease(app string) (string, error) {
 	return dir, nil
 }
 
-// releaseFolders reports whether app is root's and holds release folders
-// (releases/, or a current or previous entry), whatever state they are in.
-func releaseFolders(app string) bool {
+// rootHomeHoldsFiles reports whether app (followed when it is a link, as
+// the scripts do) is root's and holds anything besides lost+found: the
+// scripts' root-owned home that is not empty (lens_home_holds_files). A
+// directory root cannot list counts as holding files, so the check fails
+// closed.
+func rootHomeHoldsFiles(app string) bool {
 	var st syscall.Stat_t
 	if err := syscall.Stat(app, &st); err != nil || st.Uid != 0 {
 		return false
 	}
-	for _, name := range []string{"releases", "current", "previous"} {
-		if _, err := os.Lstat(filepath.Join(app, name)); err == nil {
+	f, err := os.Open(app) //nolint:gosec // a directory listing, nothing read from it
+	if err != nil {
+		return true
+	}
+	defer func() { _ = f.Close() }()
+	for {
+		names, err := f.Readdirnames(16)
+		for _, n := range names {
+			if n != "lost+found" {
+				return true
+			}
+		}
+		if err == io.EOF {
+			return false
+		}
+		if err != nil {
 			return true
 		}
 	}
-	return false
 }
 
-// releaseInstalled is the scripts' lens_l2_installed: app/current is a
-// symlink and app/current/bin/lens an executable regular file.
+// releaseInstalled is the scripts' lens_l2_installed: app/current is a link
+// spelled as the scripts write it, releases/<valid id> (not an absolute
+// path, not a trailing slash: the switch, the switch back and pruning read
+// it that way), and app/current/bin/lens an executable regular file.
 func releaseInstalled(app string) bool {
-	if fi, err := os.Lstat(filepath.Join(app, "current")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+	target, err := os.Readlink(filepath.Join(app, "current"))
+	if err != nil {
+		return false
+	}
+	if id, ok := strings.CutPrefix(target, "releases/"); !ok || !release.ValidID(id) {
 		return false
 	}
 	fi, err := os.Stat(filepath.Join(app, "current", "bin", "lens"))
