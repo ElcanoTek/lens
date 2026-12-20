@@ -605,6 +605,25 @@ func TestARootHomeWithFilesButNoReleaseStopsTheDeploy(t *testing.T) {
 			t.Errorf("%s: exit %d, NEW_LAYOUT=%q, stderr %s", script, r.code, got, r.stderr)
 		}
 	}
+	// The same home reached through a root-owned symlink (/opt/lens ->
+	// /srv/lens), which the layout check follows: its files are the
+	// target's, not the link's.
+	base := trustedScratch(t)
+	home := filepath.Join(base, "srv", "lens")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(home, ".env"), "AUTH_SIGNING_PUBKEY=abc\n", 0o640)
+	app := filepath.Join(base, "lens")
+	if err := os.Symlink(home, app); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+		got, r := layoutDecision(t, script, app)
+		if r.code != 3 || got != "" || !strings.Contains(r.stderr, "holds files but no bin/lens") {
+			t.Errorf("%s, behind a root symlink: exit %d, NEW_LAYOUT=%q, stderr %s", script, r.code, got, r.stderr)
+		}
+	}
 }
 
 // On the new layout bootstrap seeds the root-only clone closed to group and
@@ -642,6 +661,43 @@ func TestBootstrapSeedsTheCloneClosedOnTheNewLayout(t *testing.T) {
 			if layout == "0" && closed {
 				t.Errorf("old layout: %s is %v in the clone; the old layout's seed changed", rel, fi.Mode().Perm())
 			}
+		}
+	}
+}
+
+// On the new layout bootstrap's seed of the clone is root's too, whoever
+// owns the checkout it is seeded from (an operator's, for a --from-source
+// run): root runs scripts/update.sh and git from that clone, so its owner
+// must not be able to change them.
+func TestBootstrapSeedsTheCloneAsRootsOnTheNewLayout(t *testing.T) {
+	runnertest.RequireRoot(t)
+	requireTools(t, "rsync")
+	seed := between(t, read(t, "scripts/bootstrap.sh"), `  if [[ "$(cd "$SRC_DIR" && pwd -P)" != "$(cd "$INSTALL_SRC_DIR" && pwd -P)" ]]; then`,
+		"\nfi\n")
+	src, clone := t.TempDir(), filepath.Join(t.TempDir(), "lens-src")
+	write(t, filepath.Join(src, "scripts", "update.sh"), "#!/bin/sh\n", 0o755)
+	write(t, filepath.Join(src, ".git", "config"), "[core]\n", 0o644)
+	rels := []string{".", "scripts", "scripts/update.sh", ".git", ".git/config"}
+	for _, rel := range rels {
+		if err := os.Chown(filepath.Join(src, rel), 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(clone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := runCmd(t, []string{bashPath(t), "-euc", `source "$1"; SRC_DIR="$2" INSTALL_SRC_DIR="$3" NEW_LAYOUT=1
+` + seed, "test", lib(t), src, clone})
+	if r.code != 0 {
+		t.Fatalf("seed: %+v", r)
+	}
+	for _, rel := range rels {
+		var st syscall.Stat_t
+		if err := syscall.Lstat(filepath.Join(clone, rel), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Uid != 0 || st.Gid != 0 || st.Mode&0o022 != 0 {
+			t.Errorf("%s: uid %d gid %d mode %o in the clone", rel, st.Uid, st.Gid, st.Mode&0o7777)
 		}
 	}
 }

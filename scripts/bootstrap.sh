@@ -262,10 +262,12 @@ if [[ ! -d "$INSTALL_SRC_DIR/.git" || "$PINNED_SRC_CHECKOUT" == "1" || "$FROM_SO
   [[ -d "$SRC_DIR/.git" ]] || die "bootstrap must run from a git checkout (no .git at $SRC_DIR)"
   mkdir -p "$INSTALL_SRC_DIR"
   if [[ "$(cd "$SRC_DIR" && pwd -P)" != "$(cd "$INSTALL_SRC_DIR" && pwd -P)" ]]; then
-    # On the new layout the clone is closed to group and other write, as
-    # every tree root copies there is (LENS_LAYOUT2_MODES).
+    # On the new layout the clone is root's and closed to group and other
+    # write, as every tree root copies there is (LENS_LAYOUT2_MODES): root
+    # runs scripts/update.sh and git from it, and rsync -a as root would
+    # keep the owner of an operator's checkout.
     SEED_MODES=()
-    if [[ "${NEW_LAYOUT:-0}" == 1 ]]; then SEED_MODES=("${LENS_LAYOUT2_MODES[@]}"); fi
+    if [[ "${NEW_LAYOUT:-0}" == 1 ]]; then SEED_MODES=(--chown=root:root "${LENS_LAYOUT2_MODES[@]}"); fi
     rsync -a --delete "${SEED_MODES[@]}" "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$INSTALL_SRC_DIR/"
     # .git is needed for subsequent updates, but local instance data is not.
     rsync -a --delete "${SEED_MODES[@]}" "$SRC_DIR/.git/" "$INSTALL_SRC_DIR/.git/"

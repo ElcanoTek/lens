@@ -190,9 +190,11 @@ lens_home_installed() {
 }
 
 # lens_home_holds_files APP_DIR: whether APP_DIR has anything in it besides
-# the lost+found a fresh filesystem carries.
+# the lost+found a fresh filesystem carries. -H follows APP_DIR itself when it
+# is a symlink (/opt/lens -> /srv/lens, which the layout check follows too),
+# so the home's own entries are listed, not the link's.
 lens_home_holds_files() {
-  [[ -n "$(find "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit 2>/dev/null)" ]]
+  [[ -n "$(find -H "$1" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit 2>/dev/null)" ]]
 }
 
 # lens_layout2_home APP_DIR: bash's answer, before a verified binary exists,
