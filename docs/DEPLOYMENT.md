@@ -582,7 +582,10 @@ On such a box:
   every helper before it moves the clone to the release it installs.
 - `lens update` says "nothing to update" only when the live release is
   already the target: on release folders `current` must name a release of
-  that commit with `bin` going through it, not only `.deployed-revision`.
+  that commit with `bin` going through it, not only `.deployed-revision`,
+  and for a signed release the release folder itself (`releases/<tag>`): a
+  box on a source build of the same commit (`releases/src-<sha12>-<utc>`)
+  switches to the signed release.
   It compares the target, and lists incoming commits, against the commit the
   box runs (the current release's), not the clone's `HEAD`, which a switch
   back or `lens rollback` leaves on the release that was left.
@@ -610,8 +613,12 @@ On such a box:
   goes below them.
 - The unit (`deploy/lens-layout2.service`) has no `StateDirectory=`: systemd
   would re-own `/var/lib/lens` recursively as root on every start. It is
-  installed in `/usr/local/lib/systemd/system`, so `/etc/systemd/system` stays
-  free for a mask; a unit file there stops the update.
+  installed in `/usr/local/lib/systemd/system`, so a unit file in
+  `/etc/systemd/system` would override it and stops the update. A masked
+  `lens.service` (in `/etc/systemd/system` or at runtime) stops every release
+  switch (update, bootstrap, rollback) in its preflight, before the service
+  stops, since the new release could not be started: `systemctl unmask
+  lens.service`, then run it again.
 - `lens run`, `lens manage` and `lens serve` refuse to run as root (the
   dashboard is the service's, started by systemd), and so does
   `lens migrate-access-db` (root's form is `lens internal migrate-access-db`,
@@ -623,7 +630,14 @@ On such a box:
 - An operator who is not root decides nothing on a root-owned `/opt/lens`:
   `update`, `rebuild`, `rollback`, `host`, `env`, `config`, `token` and
   `access` re-run under sudo first, so a home closed to the operator (a 0750
-  `root:lens`, say) is never read as the old layout.
+  `root:lens`, say) is never read as the old layout. The installer's own
+  `lens env set FILE KEY...` and `lens env dump0 FILE` are the exception:
+  they ask about the folder of the file they are given (bootstrap's
+  `APP_DIR`, which need not be `LENS_APP_DIR`) and never re-run under sudo
+  (which would drop the `KEY` variables). Root is refused only when that
+  folder is a broken release home (`LENS_APP_DIR`, or a folder with
+  `releases/`); any other folder of root's is no Lens home. A caller who is
+  not root acts with its own permissions.
 
 A `/opt/lens` that is root's and has a release installed but fails the
 root-trusted check (a directory on the way was opened to its group, say), or
