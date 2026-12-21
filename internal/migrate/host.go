@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -116,18 +117,36 @@ func systemEnv() []string {
 // systemTool is name found in systemPath's folders only, never the caller's
 // PATH: exec.Command would look name up in the PATH migration was started
 // with before any environment of the child's applies.
+//
+// Only a folder that has no such name is passed over: any other error
+// (permission, I/O) or a name that is not an executable file is returned,
+// never taken for "not installed". errNoTool says none of the folders has it.
 func systemTool(name string) (string, error) {
 	if strings.ContainsRune(name, '/') {
 		return "", fmt.Errorf("%s: a tool is named, not a path", name)
 	}
-	for _, dir := range filepath.SplitList(systemPath) {
+	for _, dir := range toolDirs {
 		p := filepath.Join(dir, name)
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
-			return p, nil
+		fi, err := os.Stat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue
+		case err != nil:
+			return "", fmt.Errorf("looking for %s: %w", name, err)
+		case !fi.Mode().IsRegular() || fi.Mode()&0o111 == 0:
+			return "", fmt.Errorf("looking for %s: %s is not an executable file", name, p)
 		}
+		return p, nil
 	}
-	return "", fmt.Errorf("%s: not found in %s", name, systemPath)
+	return "", fmt.Errorf("%s: %w in %s", name, errNoTool, strings.Join(toolDirs, ":"))
 }
+
+// errNoTool is systemTool's answer when no folder has the tool.
+var errNoTool = errors.New("not installed")
+
+// toolDirs is systemPath's folders (a variable only so a test can stand
+// for a box whose folders cannot be read).
+var toolDirs = filepath.SplitList(systemPath)
 
 // systemCommand is name from systemPath with args, run from / with
 // systemEnv (a caller replaces Env when the tool needs more, such as git's
@@ -242,8 +261,11 @@ func (h realHost) Build(clone, tree, commit, describe string) error {
 }
 
 func (h realHost) Restorecon(recursive bool, paths ...string) error {
-	if _, err := systemTool("restorecon"); err != nil {
-		return nil //nolint:nilerr // no SELinux tools: nothing to relabel
+	switch _, err := systemTool("restorecon"); {
+	case errors.Is(err, errNoTool):
+		return nil // no SELinux tools: nothing to relabel
+	case err != nil:
+		return err
 	}
 	args := []string{"-F"}
 	if recursive {

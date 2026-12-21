@@ -794,3 +794,18 @@ func TestGitConfigNamesRunsTheSystemGit(t *testing.T) {
 		t.Fatalf("names = %q", names)
 	}
 }
+
+// TestSystemGitReportsAFolderItCannotRead: only a folder without git is
+// passed over; one that cannot be read is an error, not "no git here".
+func TestSystemGitReportsAFolderItCannotRead(t *testing.T) {
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := gitPath
+	gitPath = t.TempDir() + ":" + notDir
+	t.Cleanup(func() { gitPath = old })
+	if _, err := systemGit(); err == nil || !strings.Contains(err.Error(), "looking for git") {
+		t.Fatalf("systemGit = %v, want the unreadable folder reported", err)
+	}
+}

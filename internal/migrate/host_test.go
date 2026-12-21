@@ -112,3 +112,31 @@ func TestRunRootRunsOnlyAVerifiedRelease(t *testing.T) {
 		t.Errorf("RunRoot(unsealed release) = %v", err)
 	}
 }
+
+// TestRestoreconStopsWhenItCannotTellWhetherSELinuxToolsExist: only a box
+// without restorecon in any system folder skips the relabel. A folder that
+// cannot be read (here a file where a folder should be: ENOTDIR, root or
+// not) or a restorecon that is not an executable file is an error, never
+// "nothing to relabel".
+func TestRestoreconStopsWhenItCannotTellWhetherSELinuxToolsExist(t *testing.T) {
+	old := toolDirs
+	t.Cleanup(func() { toolDirs = old })
+	empty, notDir, plain := t.TempDir(), filepath.Join(t.TempDir(), "file"), t.TempDir()
+	if err := os.WriteFile(notDir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plain, "restorecon"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h := realHost{}
+	toolDirs = []string{empty}
+	if err := h.Restorecon(false, "/nonexistent"); err != nil {
+		t.Errorf("no restorecon anywhere: %v, want nothing to relabel", err)
+	}
+	for _, dirs := range [][]string{{empty, notDir}, {plain}} {
+		toolDirs = dirs
+		if err := h.Restorecon(false, "/nonexistent"); err == nil || !strings.Contains(err.Error(), "looking for restorecon") {
+			t.Errorf("tool folders %q: %v, want an error", dirs, err)
+		}
+	}
+}

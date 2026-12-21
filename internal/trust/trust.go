@@ -47,6 +47,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -556,9 +557,16 @@ var gitPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 func systemGit() (string, error) {
 	for _, dir := range filepath.SplitList(gitPath) {
 		p := filepath.Join(dir, "git")
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
-			return p, nil
+		fi, err := os.Stat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue // only a folder without git is passed over
+		case err != nil:
+			return "", fmt.Errorf("looking for git: %w", err)
+		case !fi.Mode().IsRegular() || fi.Mode()&0o111 == 0:
+			return "", fmt.Errorf("looking for git: %s is not an executable file", p)
 		}
+		return p, nil
 	}
 	return "", fmt.Errorf("git: not found in %s", gitPath)
 }
