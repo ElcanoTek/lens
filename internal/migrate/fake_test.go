@@ -1902,3 +1902,35 @@ func TestMigrateInterruptedWhileLensStartsMasksItAgain(t *testing.T) {
 		})
 	}
 }
+
+// TestMigratePreflightReadsTheLegacyConfigOnlyAsTheService: before step 2
+// the service still runs and can put a FUSE mount over .env at any moment,
+// so preflight never opens or stats the legacy configuration as root, even
+// a file root wrote: it asks the service (lens internal export-config). One
+// the service cannot read is left to step 6, which reads it as root only
+// after the service is dead and its mounts are detached. Real ownership:
+// root only.
+func TestMigratePreflightReadsTheLegacyConfigOnlyAsTheService(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root: a .env of root's in a home nobody owns")
+	}
+	fx := newFixture(t)
+	env := filepath.Join(fx.o.App, ".env")
+	if err := os.Chown(env, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(env, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx.mustRun(false)
+	fx.checkMigrated()
+	stop := slices.IndexFunc(fx.host.log, func(l string) bool { return strings.HasPrefix(l, "systemctl mask") })
+	if stop < 0 {
+		t.Fatal("nothing masked")
+	}
+	for _, name := range []string{".env", ".env.shared"} {
+		if !slices.Contains(fx.host.log[:stop], "service internal export-config -- "+filepath.Join(fx.o.App, name)) {
+			t.Errorf("preflight did not ask the service for %s; root read it while the service ran", name)
+		}
+	}
+}

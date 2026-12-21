@@ -395,7 +395,7 @@ func (m *Migrator) preflight() error {
 		_ = os.RemoveAll(newSrc)
 		return err
 	}
-	if err := m.checkCarriedEnv(newHome, id, legacyID); err != nil {
+	if err := m.checkCarriedEnv(newHome, id); err != nil {
 		_ = os.RemoveAll(newHome)
 		_ = os.RemoveAll(newSrc)
 		return err
@@ -471,27 +471,24 @@ func (m *Migrator) checkUnit(path string) error {
 // while Lens still runs on the old layout and the box can be fixed the
 // ordinary way. Step 6 checks again (the service could change its files
 // until the stop).
-func (m *Migrator) checkCarriedEnv(newHome, id string, legacyID FileID) error {
-	fd, err := unix.Open(m.o.App, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = unix.Close(fd) }()
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return err
-	}
-	if (FileID{Dev: st.Dev, Ino: st.Ino}) != legacyID {
-		return fmt.Errorf("%s changed during preflight; nothing changed, run migrate-layout again", m.o.App)
-	}
+//
+// Root neither opens nor stats them here, not even a file root wrote: the
+// service still runs and could put a FUSE mount over either at any moment,
+// and root reaching it would hang on the service's daemon, outside the
+// runner's timeout, before any journal exists. One the service cannot read
+// is left to step 6, which reads it as root (R2 exception d) only after
+// step 2 has killed the service and detached its mounts.
+func (m *Migrator) checkCarriedEnv(newHome, id string) error {
 	bin := filepath.Join(newHome, "releases", id, "bin", "lens")
 	for _, name := range []string{".env", ".env.shared"} {
-		raw, found, _, err := m.readConfigAt(fd, m.o.App, name, bin, newHome)
+		raw, found, _, err := m.exportConfig(filepath.Join(m.o.App, name), bin, newHome)
 		if err != nil {
-			return err
+			return fmt.Errorf("reading %s as %s: %w. Nothing changed: if the service has mounted something over the home "+
+				"or the file, unmount it (fusermount -u, as %s), then run migrate-layout --tag again",
+				filepath.Join(m.o.App, name), m.o.User, err, m.o.User)
 		}
 		if !found {
-			continue // step 6 says what is wrong with it
+			continue // step 6 says what is wrong with it, or reads it as root
 		}
 		_, ferr := m.envFilter().env(name, raw)
 		path := filepath.Join(m.o.App, name)
@@ -512,8 +509,14 @@ func (m *Migrator) checkCarriedEnv(newHome, id string, legacyID FileID) error {
 // legacyHome checks the Lens home is the old layout: a real directory the
 // service account owns, on its parent's filesystem.
 func (m *Migrator) legacyHome() (FileID, error) {
-	var st, parent unix.Stat_t
-	if err := unix.Lstat(m.o.App, &st); err != nil {
+	// Before step 2 the service could mount FUSE over the home at any
+	// moment, so this stat must never wait on the service's daemon: statx
+	// with AT_STATX_DONT_SYNC answers from the kernel's cache (FUSE sends
+	// no request for it), and a mount root is refused by its own flag or
+	// device, whatever its daemon would claim.
+	var sx unix.Statx_t
+	var parent unix.Stat_t
+	if err := unix.Statx(unix.AT_FDCWD, m.o.App, unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, unix.STATX_BASIC_STATS, &sx); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return FileID{}, fmt.Errorf("there is no %s to migrate; a fresh box is installed with bootstrap.sh", m.o.App)
 		}
@@ -522,7 +525,10 @@ func (m *Migrator) legacyHome() (FileID, error) {
 	if err := unix.Stat(m.opt(), &parent); err != nil {
 		return FileID{}, err
 	}
+	st := unix.Stat_t{Dev: unix.Mkdev(sx.Dev_major, sx.Dev_minor), Ino: sx.Ino, Uid: sx.Uid, Mode: uint32(sx.Mode)}
 	switch {
+	case sx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT != 0 && sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0:
+		return FileID{}, fmt.Errorf("%s is a mount point; migration swaps it by rename; nothing changed", m.o.App)
 	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
 		return FileID{}, fmt.Errorf("%s is not a directory (a symlink or a file); nothing changed", m.o.App)
 	case int(st.Uid) == m.h.RootUID():
@@ -1609,7 +1615,9 @@ func (m *Migrator) readLegacyConfig(name string) (data []byte, found bool, why s
 
 // readConfigAt reads dir/name, dir being the legacy home pinned as dirFD:
 // root itself for a file root wrote (exception d), else the service through
-// the runner, running bin with home as its Lens home.
+// the runner, running bin with home as its Lens home. Only step 6 calls it,
+// once step 2 has killed the service and detached its FUSE mounts; before
+// that every read goes through exportConfig.
 func (m *Migrator) readConfigAt(dirFD int, dir, name, bin, home string) (data []byte, found bool, why string, err error) {
 	var st unix.Stat_t
 	err = unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
@@ -1651,9 +1659,17 @@ func (m *Migrator) readConfigAt(dirFD int, dir, name, bin, home string) (data []
 		}
 		return raw, true, "", nil
 	}
+	return m.exportConfig(filepath.Join(dir, name), bin, home)
+}
+
+// exportConfig reads path as the service, through the runner (lens internal
+// export-config, running bin with home as its Lens home): root touches
+// nothing at path. found is false when there is nothing usable, with why.
+func (m *Migrator) exportConfig(path, bin, home string) (data []byte, found bool, why string, err error) {
+	name := filepath.Base(path)
 	var out, errb bytes.Buffer
 	code, err := m.h.RunService(context.Background(), m.o.User, home, runner.Spec{
-		Binary: bin, Args: []string{"internal", "export-config", "--", filepath.Join(dir, name)},
+		Binary: bin, Args: []string{"internal", "export-config", "--", path},
 		Stdout: &out, Stderr: &errb, Timeout: 2 * time.Minute, MaxOutput: 4 * maxConfig,
 	})
 	if err != nil {

@@ -936,12 +936,15 @@ What it does, in order (each step is recorded in a root-only journal,
    a rollback tree or `/var/lib/lens` other than the service's own FUSE mounts
    (those are detached in step 2), and a FUSE mount of the service's on the
    home itself or on one of its top-level names outside `managed-files/`,
-   `data/`, `.local/`, `.config/` and `.cache/` (preflight reads the home and
-   `.env` as root before step 2, and through such a mount the service's own
-   daemon would answer; unmount it first), named as spelled or with `/opt`'s and
-   `/var/lib`'s root-owned symlinks resolved, as `/proc/self/mountinfo` names
-   them. It reads `.env` and `.env.shared` as the service with the staged
-   release and runs step 6's filter on them, refusing a file that does not
+   `data/`, `.local/`, `.config/` and `.cache/` (through such a mount the
+   service's own daemon would answer what preflight reads; unmount it first),
+   named as spelled or with `/opt`'s and `/var/lib`'s root-owned symlinks
+   resolved, as `/proc/self/mountinfo` names them. Before step 2 root never
+   opens or stats anything in the home (a mount could appear after that
+   check): its one look at the home itself is a cached `statx` that sends
+   FUSE nothing, and it reads `.env` and `.env.shared` only as the service,
+   with the staged release, even a file root wrote (one the service cannot
+   read is left to step 6). It runs step 6's filter on them, refusing a file that does not
    parse (by line, including a statement Lens's `.env` reader would skip, such
    as an unclosed quote, which would otherwise drop settings silently), a value step 6 cannot write (below), and a database setting
    (`LENS_ACCESS_DB`, `LENS_API_TOKEN_DB`) that resolves under the home
@@ -971,7 +974,8 @@ What it does, in order (each step is recorded in a root-only journal,
    leaves a root-owned one).
 6. **Configuration**: `.env` and `config.json` are read as the service (a
    root-written `.env`, root 0600 with one link, root reads itself through
-   the pinned old home), filtered to the keys and fields Lens uses
+   the pinned old home, now that the service is dead and its mounts
+   detached), filtered to the keys and fields Lens uses
    (`LD_PRELOAD`, `LENS_HOME`, `LENS_BOOTSTRAP_*`, paths and images pointing
    elsewhere are dropped) and written `root:lens 0640`. Each value is
    written `KEY='value'`, or `KEY="value"` when it has a single quote, the
