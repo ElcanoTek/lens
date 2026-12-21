@@ -22,14 +22,16 @@ Releases from now on install only on the new layout, so it is migrated once,
 out of band. Until then do not run lens update, lens rebuild, lens doctor or
 bootstrap.sh on it: each of them runs /opt/lens/bin/lens as root.
 As root, in a new folder only root can enter (mkdir -m 0700 /root/lens-migrate):
-  1. Download lens-linux-<arch>, SHA256SUMS, release.json and their
-     .sigstore.json bundles from the release you migrate to, and the cosign
-     release that release's scripts/cosign.lock names.
+  1. Download lens-linux-<arch>, lens-linux-<arch>.sigstore.json, SHA256SUMS,
+     SHA256SUMS.sigstore.json and release.json from the release you migrate
+     to, and the cosign release that release's scripts/cosign.lock names.
   2. Check cosign's sha256 against cosign.lock.
-  3. Verify the downloads: cosign verify-blob each bundle (identity
+  3. Verify the downloads: cosign verify-blob --bundle FILE.sigstore.json FILE
+     for SHA256SUMS and lens-linux-<arch> (identity
      https://github.com/ElcanoTek/lens/.github/workflows/release.yml@refs/heads/main,
-     issuer https://token.actions.githubusercontent.com), sha256sum -c SHA256SUMS,
-     and check release.json says "layout": 2.
+     issuer https://token.actions.githubusercontent.com), then
+     sha256sum -c --ignore-missing SHA256SUMS (lens-linux-<arch> and
+     release.json must both say OK), and check release.json says "layout": 2.
   4. chmod 0755 lens-linux-<arch> && ./lens-linux-<arch> migrate-layout --tag <that tag>
 If it stops, fix what it says and run the same binary again as root:
   ./lens-linux-<arch> migrate-layout --resume

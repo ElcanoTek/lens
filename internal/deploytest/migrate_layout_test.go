@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -258,4 +260,39 @@ func TestEveryReleaseSwitchRefusesWhileAMigrationIsPartWay(t *testing.T) {
 			lib(t), filepath.Join(repo(t), "scripts/lib/layout2.sh"), app}, extend("TERM=dumb"))
 		wantRefusal(t, r)
 	})
+}
+
+// The migration procedure an operator follows by hand names only signature
+// bundles release.yml publishes, and checks SHA256SUMS (which lists both
+// architectures) with --ignore-missing, so a box that downloaded one
+// architecture can follow it as written.
+func TestMigrateProcedureNamesOnlyWhatTheReleaseSigns(t *testing.T) {
+	signLoop := regexp.MustCompile(`(?m)^\s*for f in ([^;]+); do\n\s*"\$\{repo_root\}/scripts/retry-transient.sh" cosign sign-blob`).
+		FindStringSubmatch(read(t, ".github/workflows/release.yml"))
+	if signLoop == nil {
+		t.Fatal("release.yml has no sign-blob loop")
+	}
+	signed := strings.Fields(signLoop[1])
+	procedure := migrate.Procedure
+	bundles := regexp.MustCompile(`([A-Za-z0-9<>_.-]+)\.sigstore\.json`).FindAllStringSubmatch(procedure, -1)
+	if len(bundles) == 0 {
+		t.Fatal("the procedure names no bundle")
+	}
+	for _, b := range bundles {
+		name := b[1]
+		if name == "FILE" {
+			continue
+		}
+		if !slices.Contains(signed, strings.ReplaceAll(name, "<arch>", "amd64")) {
+			t.Errorf("the procedure names %s.sigstore.json, which release.yml does not publish (it signs %v)", name, signed)
+		}
+	}
+	for _, want := range []string{"sha256sum -c --ignore-missing SHA256SUMS", "lens-linux-<arch>.sigstore.json", "SHA256SUMS.sigstore.json"} {
+		if !strings.Contains(procedure, want) {
+			t.Errorf("the procedure lacks %q", want)
+		}
+	}
+	if strings.Contains(procedure, "sha256sum -c SHA256SUMS") {
+		t.Error("sha256sum -c without --ignore-missing fails when one architecture was downloaded")
+	}
 }

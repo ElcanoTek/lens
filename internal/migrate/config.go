@@ -145,16 +145,43 @@ func (f envFilter) env(name string, raw []byte) (filtered, error) {
 			}
 			value = v
 		}
-		b.WriteString(envLine(key, value))
+		line, ok := envLine(key, value)
+		if !ok {
+			return filtered{}, &unwritableError{Key: key}
+		}
+		b.WriteString(line)
 	}
 	out.data = []byte(b.String())
 	return out, nil
 }
 
-// envLine is KEY='value' as lens env set writes it: single-quoted, with \
-// and ' escaped, so nothing in it is expanded when it is read.
-func envLine(key, value string) string {
-	return key + "='" + strings.ReplaceAll(strings.ReplaceAll(value, `\`, `\\`), "'", `\'`) + "'\n"
+// envLine is KEY='value', or KEY="value" for a value with a single quote:
+// the forms systemd's EnvironmentFile, POSIX shell words (lens internal
+// migrate-access-db) and the service's dotenv all read as the same bytes,
+// expanding nothing. A value with a backslash, or with a single quote and a
+// double quote, $ or backtick, has no such form (escapes mean different
+// things to each reader): ok is false and it is not written.
+func envLine(key, value string) (line string, ok bool) {
+	switch {
+	case hasControl(value):
+		return "", false
+	case !strings.ContainsAny(value, `'\`):
+		return key + "='" + value + "'\n", true
+	case !strings.ContainsAny(value, "\"\\$`"):
+		return key + `="` + value + "\"\n", true
+	}
+	return "", false
+}
+
+// unwritableError is a carried setting whose value envLine cannot write so
+// that every reader agrees on it.
+type unwritableError struct {
+	Key string
+}
+
+func (e *unwritableError) Error() string {
+	return fmt.Sprintf("%s's value has a backslash, or a single quote together with a double quote, $ or backtick: "+
+		"systemd, the shell and Lens's .env reader would each read it differently, so migration cannot write it", e.Key)
 }
 
 // safeName is a key as it may be printed: control characters dropped.

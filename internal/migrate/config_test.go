@@ -5,6 +5,7 @@ package migrate
 
 import (
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +17,9 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ElcanoTek/lens/internal/auth"
+	"github.com/ElcanoTek/lens/internal/dotenv"
 )
 
 func TestEnvFilterCarriesOnlyServiceSettings(t *testing.T) {
@@ -43,7 +47,7 @@ func TestEnvFilterCarriesOnlyServiceSettings(t *testing.T) {
 	}
 	got := string(f.data)
 	want := "OPENROUTER_API_KEY='sk-test'\nAUTH_LOGIN_URL='https://auth.example.invalid/login'\n" +
-		"TYPESAFE_API_KEY='it\\'s'\nLENS_SESSION_SECRET='${HOME}'\n"
+		"TYPESAFE_API_KEY=\"it's\"\nLENS_SESSION_SECRET='${HOME}'\n"
 	if got != want {
 		t.Errorf("carried:\n%s\nwant:\n%s", got, want)
 	}
@@ -60,14 +64,45 @@ func TestEnvFilterCarriesOnlyServiceSettings(t *testing.T) {
 	}
 }
 
-// The values root writes are single-quoted with \ and ' escaped, so reading
-// them back (as systemd and the service's dotenv do) gives the same bytes and
-// expands nothing.
-func TestEnvLineRoundTrips(t *testing.T) {
-	for _, v := range []string{`plain`, `with space`, `it's`, `back\slash`, `$HOME ${X} $(id)`, `"dq"`, `#hash`} {
-		f, err := envFilter{app: "/opt/lens"}.env(".env", []byte(envLine("OPENROUTER_API_KEY", v)))
-		if err != nil || string(f.data) != envLine("OPENROUTER_API_KEY", v) {
-			t.Errorf("%q: %q %v", v, f.data, err)
+// Root's .env is read three ways: by systemd (the unit's EnvironmentFile),
+// as POSIX shell words (lens internal migrate-access-db, step 8) and by the
+// service's dotenv. Every value migration writes reads back as the same
+// bytes through the two in this binary, and expands nothing; a value with
+// no form all three agree on is refused, never written escaped.
+func TestEnvLineReadsTheSameInEveryGrammar(t *testing.T) {
+	dir := t.TempDir()
+	for _, v := range []string{`plain`, `with space`, `/srv/client's/access.db`, `it's "fine"?`, `$HOME ${X} $(id)`,
+		`"dq"`, `#hash`, "`id`", `a=b`} {
+		line, ok := envLine("LENS_ACCESS_DB", v)
+		if !ok {
+			if strings.Contains(v, "'") && strings.ContainsAny(v, "\"$`") {
+				continue
+			}
+			t.Errorf("%q: not writable", v)
+			continue
+		}
+		// As Lens loads it (dotenv.Load: no interpolation).
+		pairs, err := dotenv.Values(strings.NewReader(line), false)
+		if err != nil || len(pairs) != 1 || pairs[0].Value == nil || *pairs[0].Value != v {
+			t.Errorf("%q: dotenv reads %q as %+v (%v)", v, line, pairs, err)
+		}
+		path := filepath.Join(dir, ".env")
+		if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, found, err := auth.ConfiguredAccessPath(path)
+		if err != nil || !found || got != v {
+			t.Errorf("%q: migrate-access-db reads %q as %q %v %v", v, line, got, found, err)
+		}
+	}
+	for _, v := range []string{`back\slash`, `trailing\`, `it's $HOME`, `it's "q"`, "it's `id`", `it's\`} {
+		if line, ok := envLine("K", v); ok {
+			t.Errorf("%q written as %q", v, line)
+		}
+		_, err := envFilter{app: "/opt/lens"}.env(".env", []byte("OPENROUTER_API_KEY=\""+strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `"`, `\"`)+"\"\n"))
+		var ue *unwritableError
+		if !errors.As(err, &ue) || ue.Key != "OPENROUTER_API_KEY" {
+			t.Errorf("%q: env filter err %v", v, err)
 		}
 	}
 }
@@ -93,7 +128,7 @@ func TestEnvFilterDatabasePaths(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || string(f.data) != envLine(c.key, c.want) {
+		if want, _ := envLine(c.key, c.want); err != nil || string(f.data) != want {
 			t.Errorf("%s=%s: %q %v, want %s", c.key, c.value, f.data, err, c.want)
 		}
 	}

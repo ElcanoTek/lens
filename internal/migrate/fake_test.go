@@ -1509,3 +1509,105 @@ func TestMigrateRetiresSpoolsOnlyOnceNothingOfTheServiceRuns(t *testing.T) {
 		}
 	}
 }
+
+// TestMigratePreflightSeesMountsBehindARootSymlink: mountinfo names mounts by
+// resolved path, and /opt may be a symlink root owns (/opt to /srv/opt). A
+// mount on the home's managed-files, the state directory or the home itself,
+// named by its resolved path, is refused before anything changes.
+func TestMigratePreflightSeesMountsBehindARootSymlink(t *testing.T) {
+	for name, point := range map[string]func(srvOpt string, fx *fixture) string{
+		"managed-files": func(srvOpt string, _ *fixture) string { return srvOpt + "/lens/managed-files" },
+		"home":          func(srvOpt string, _ *fixture) string { return srvOpt + "/lens" },
+		"rollback tree": func(srvOpt string, _ *fixture) string { return srvOpt + "/lens.rollback.20261201T000000Z" },
+		"state":         func(_ string, fx *fixture) string { return fx.path("srv", "var-lib") + "/lens" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			srvOpt := fx.path("srv", "opt")
+			fx.mkdir(fx.path("srv"))
+			if err := os.Rename(fx.path("opt"), srvOpt); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(srvOpt, fx.path("opt")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Dir(fx.o.StateDir), fx.path("srv", "var-lib")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(fx.path("srv", "var-lib"), filepath.Dir(fx.o.StateDir)); err != nil {
+				t.Fatal(err)
+			}
+			fx.host.mounts = []string{"40 22 0:50 / " + point(srvOpt, fx) + " rw - xfs /dev/vdb rw"}
+			err := fx.run(false)
+			if err == nil || !strings.Contains(err.Error(), "mount") || !strings.Contains(err.Error(), "nothing changed") {
+				t.Fatalf("err = %v", err)
+			}
+			if fx.host.units[lensUnit].masked || !fx.host.units[lensUnit].active {
+				t.Error("lens.service was stopped or masked before the refusal")
+			}
+			if _, err := os.Lstat(filepath.Join(srvOpt, ".lens-migrate", JournalName)); err == nil {
+				t.Error("a journal was written")
+			}
+		})
+	}
+}
+
+// TestMigratePreflightRefusesWhatStep6CouldNotCarry: everything step 6
+// would stop on in .env or .env.shared (a file that does not parse, a value
+// no form writes so systemd, the shell and dotenv agree) stops preflight
+// instead, while Lens still runs and nothing has changed.
+func TestMigratePreflightRefusesWhatStep6CouldNotCarry(t *testing.T) {
+	cases := []struct{ name, file, body, want string }{
+		{"invalid UTF-8 in .env.shared", ".env.shared", "SCRAPER_VERBOSE=1\n# caf\xe9\n", "does not parse"},
+		{"invalid UTF-8 in .env", ".env", "OPENROUTER_API_KEY=k\n# caf\xe9\n", "does not parse"},
+		{"unwritable value", ".env", "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=\"/srv/it's\\\\x/access.db\"\n", "cannot write it"},
+		{"unwritable value in .env.shared", ".env.shared", "SCRAPER_VERBOSE=\"it's $x\"\n", "cannot write it"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			path := filepath.Join(fx.o.App, tc.file)
+			fx.write(path, tc.body, 0o644)
+			fx.ownLegacy(path)
+			err := fx.run(false)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "Nothing changed") {
+				t.Fatalf("err = %v", err)
+			}
+			fx.unchanged()
+		})
+	}
+}
+
+// TestMigrateDoesNotStopOnAnOptionalFileTheServiceBrokeAfterPreflight: a
+// .env.shared the service broke between preflight and the stop can no longer
+// be fixed where step 6 reads it. It is optional, so it is not carried
+// (listed in .env.rejected, with a note on how to write it) instead of
+// stopping every resume on it.
+func TestMigrateDoesNotStopOnAnOptionalFileTheServiceBrokeAfterPreflight(t *testing.T) {
+	fx := newFixture(t)
+	fx.host.crashAt = "step 2 done"
+	if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+		t.Fatalf("run did not crash: %v", err)
+	}
+	path := filepath.Join(fx.o.App, ".env.shared")
+	fx.write(path, "SCRAPER_VERBOSE=1\n# caf\xe9\n", 0o644)
+	fx.ownLegacy(path)
+	fx.mustRun(true)
+	// Finished: Lens up, the journal retired.
+	if !fx.host.units[lensUnit].active {
+		t.Error("lens.service is not running")
+	}
+	if _, err := os.Stat(fx.path("opt", ".lens-migrate", JournalName)); err == nil {
+		t.Error("the journal is still there")
+	}
+	if _, err := os.Lstat(path); err == nil {
+		t.Errorf("%s was written", path)
+	}
+	rejected, err := os.ReadFile(filepath.Join(fx.o.App, ".env.rejected"))
+	if err != nil || !strings.Contains(string(rejected), ".env.shared: the whole file (.env.shared does not parse") {
+		t.Errorf(".env.rejected: %q %v", rejected, err)
+	}
+	if !strings.Contains(fx.out.String()+fx.err.String(), ".env.shared was not carried") {
+		t.Errorf("no note:\n%s", fx.out.String())
+	}
+}

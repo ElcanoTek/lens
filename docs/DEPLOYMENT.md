@@ -884,13 +884,17 @@ As root, in a new folder only root can enter:
 
 ```bash
 mkdir -m 0700 /root/lens-migrate && cd /root/lens-migrate
-# 1. Download lens-linux-<arch>, SHA256SUMS, release.json and their
-#    .sigstore.json bundles from the release you migrate to, and the cosign
-#    release that release's scripts/cosign.lock names.
+# 1. Download lens-linux-<arch>, lens-linux-<arch>.sigstore.json, SHA256SUMS,
+#    SHA256SUMS.sigstore.json and release.json from the release you migrate
+#    to, and the cosign release that release's scripts/cosign.lock names.
+#    (release.json has no bundle of its own: the signed SHA256SUMS covers it.)
 # 2. Check cosign's sha256 against cosign.lock.
-# 3. cosign verify-blob each bundle (identity
-#    https://github.com/ElcanoTek/lens/.github/workflows/release.yml@refs/heads/main,
-#    issuer https://token.actions.githubusercontent.com), sha256sum -c SHA256SUMS,
+# 3. For SHA256SUMS and lens-linux-<arch>:
+#      cosign verify-blob --bundle FILE.sigstore.json FILE \
+#        --certificate-identity https://github.com/ElcanoTek/lens/.github/workflows/release.yml@refs/heads/main \
+#        --certificate-oidc-issuer https://token.actions.githubusercontent.com
+#    then sha256sum -c --ignore-missing SHA256SUMS (lens-linux-<arch> and
+#    release.json must both say OK; the other architecture is not downloaded),
 #    and check release.json says "layout": 2.
 chmod 0755 lens-linux-<arch>
 ./lens-linux-<arch> migrate-layout --tag <that tag>
@@ -912,8 +916,11 @@ What it does, in order (each step is recorded in a root-only journal,
    missing service account, a binary or tag that is not the release's, a tag
    without the layout-2 marker, a held deploy lock, and any mount on the home,
    a rollback tree or `/var/lib/lens` other than the service's own FUSE mounts
-   (those are detached in step 2). It reads `.env` and `.env.shared` as the
-   service with the staged release and refuses a database setting
+   (those are detached in step 2), named as spelled or with `/opt`'s and
+   `/var/lib`'s root-owned symlinks resolved, as `/proc/self/mountinfo` names
+   them. It reads `.env` and `.env.shared` as the service with the staged
+   release and runs step 6's filter on them, refusing a file that does not
+   parse, a value step 6 cannot write (below), and a database setting
    (`LENS_ACCESS_DB`, `LENS_API_TOKEN_DB`) that resolves under the home
    outside `managed-files/`, which would be left in a retired tree: move that
    database into `managed-files/` as `lens`, point the setting there, restart
@@ -942,14 +949,22 @@ What it does, in order (each step is recorded in a root-only journal,
    root-written `.env`, root 0600 with one link, root reads itself through
    the pinned old home), filtered to the keys and fields Lens uses
    (`LD_PRELOAD`, `LENS_HOME`, `LENS_BOOTSTRAP_*`, paths and images pointing
-   elsewhere are dropped) and written `root:lens 0640`. What was dropped is
+   elsewhere are dropped) and written `root:lens 0640`. Each value is
+   written `KEY='value'`, or `KEY="value"` when it has a single quote, the
+   forms systemd's `EnvironmentFile`, the access database step's shell-word
+   reader and Lens's dotenv all read the same; a value with a backslash, or
+   a single quote with a double quote, `$` or backtick, has no such form and
+   is refused (preflight says which, so change it first). What was dropped is
    listed by name, never value, in `/opt/lens/.env.rejected` (root 0600).
    With no usable `.env` it stops: write one with `sudo lens env edit`, then
    resume. A database setting that has come to point into the old home
    since preflight stops it with the way on: move the database as `lens` into
    `/opt/lens/managed-files/`, write the file with the setting pointing there
    (`sudo lens env edit` for `.env`, `sudo env KEY=<path> lens env set
-   /opt/lens/.env.shared KEY` for `.env.shared`), then resume.
+   /opt/lens/.env.shared KEY` for `.env.shared`), then resume. A
+   `.env.shared` the service broke after preflight (it no longer parses, or
+   holds a value step 6 cannot write) is not carried: it is listed in
+   `.env.rejected`, and the run says how to write it if Lens needs it.
 7. **Legacy CLI files**: the old home's top-level `input.csv`, `output.csv`,
    `progress.json` and `*.log` (what `lens run` left in its working
    directory) are copied as the service into `managed-files/legacy-cli/`.

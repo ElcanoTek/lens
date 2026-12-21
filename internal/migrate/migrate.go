@@ -280,6 +280,23 @@ func (m *Migrator) account() error {
 
 func (m *Migrator) opt() string { return filepath.Dir(m.o.App) }
 
+// resolvedPlaces spells each path with its parent's symlinks resolved, as
+// mountinfo names mount points. The parents passed the trust check (every
+// link on the way root's), so resolving them reads nothing the service
+// controls; the last component is kept, since the home itself must not be
+// a link (legacyHome refuses one).
+func resolvedPlaces(paths []string) ([]string, error) {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		dir, err := filepath.EvalSymlinks(filepath.Dir(p))
+		if err != nil {
+			return nil, fmt.Errorf("resolving %s: %w", filepath.Dir(p), err)
+		}
+		out = append(out, filepath.Join(dir, filepath.Base(p)))
+	}
+	return out, nil
+}
+
 // retiredDir is DIR/.lens-retired/<stamp> (root-only, made when missing):
 // where migration moves what it retires under DIR, on DIR's filesystem.
 func (m *Migrator) retiredDir(dir string) (string, error) {
@@ -333,8 +350,18 @@ func (m *Migrator) preflight() error {
 	if err != nil {
 		return err
 	}
-	if err := guardedMounts(mounts, o.App, o.Src, o.StateDir, m.ids); err != nil {
+	// mountinfo names mounts by their resolved paths, and a parent passes
+	// the trust check through symlinks root owns (/opt to /srv/opt): every
+	// place is checked as spelled and as resolved.
+	spelled := []string{o.App, o.Src, o.StateDir}
+	resolved, err := resolvedPlaces(spelled)
+	if err != nil {
 		return err
+	}
+	for _, set := range [][]string{spelled, resolved} {
+		if err := guardedMounts(mounts, set[0], set[1], set[2], m.ids); err != nil {
+			return err
+		}
 	}
 	legacyID, err := m.legacyHome()
 	if err != nil {
@@ -358,7 +385,7 @@ func (m *Migrator) preflight() error {
 		_ = os.RemoveAll(newSrc)
 		return err
 	}
-	if err := m.checkDBPaths(newHome, id, legacyID); err != nil {
+	if err := m.checkCarriedEnv(newHome, id, legacyID); err != nil {
 		_ = os.RemoveAll(newHome)
 		_ = os.RemoveAll(newSrc)
 		return err
@@ -374,12 +401,14 @@ func (m *Migrator) preflight() error {
 	return nil
 }
 
-// checkDBPaths reads the legacy .env and .env.shared as the service, with
-// the release just staged, before anything changes: a database setting that
-// migration would leave in a retired tree is refused here, while Lens still
-// runs on the old layout and the box can be fixed the ordinary way. Step 6
-// checks again (the service could change its files until the stop).
-func (m *Migrator) checkDBPaths(newHome, id string, legacyID FileID) error {
+// checkCarriedEnv reads the legacy .env and .env.shared as the service, with
+// the release just staged, and runs step 6's filter on them before anything
+// changes: a file that does not parse, a value no form can carry, or a
+// database setting migration would leave in a retired tree is refused here,
+// while Lens still runs on the old layout and the box can be fixed the
+// ordinary way. Step 6 checks again (the service could change its files
+// until the stop).
+func (m *Migrator) checkCarriedEnv(newHome, id string, legacyID FileID) error {
 	fd, err := unix.Open(m.o.App, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -402,11 +431,16 @@ func (m *Migrator) checkDBPaths(newHome, id string, legacyID FileID) error {
 			continue // step 6 says what is wrong with it
 		}
 		_, ferr := envFilter{app: m.o.App}.env(name, raw)
+		path := filepath.Join(m.o.App, name)
 		var de *dbPathError
-		if errors.As(ferr, &de) {
+		switch {
+		case errors.As(ferr, &de):
 			return fmt.Errorf("%s: %w. Nothing changed: move that database into %s as %s (it is carried whole), point %s at it "+
 				"in %s, restart Lens, and run migrate-layout --tag again",
-				filepath.Join(m.o.App, name), de, filepath.Join(m.o.App, "managed-files"), m.o.User, de.Key, filepath.Join(m.o.App, name))
+				path, de, filepath.Join(m.o.App, "managed-files"), m.o.User, de.Key, path)
+		case ferr != nil:
+			return fmt.Errorf("%s: %w. Nothing changed: fix %s (as %s), restart Lens, and run migrate-layout --tag again",
+				path, ferr, path, m.o.User)
 		}
 	}
 	return nil
@@ -1119,8 +1153,12 @@ func (m *Migrator) swap() error {
 		if err != nil {
 			return err
 		}
+		resolved, err := resolvedPlaces([]string{m.o.App})
+		if err != nil {
+			return err
+		}
 		for _, mt := range mounts {
-			if mt.Point == m.o.App {
+			if mt.Point == m.o.App || mt.Point == resolved[0] {
 				return fmt.Errorf("%s is a mount point (%s); nothing swapped", m.o.App, mt.FSType)
 			}
 		}
@@ -1373,6 +1411,16 @@ func (m *Migrator) configure() error {
 			rejected = append(rejected, f.rejected...)
 		case errors.As(ferr, &de) && written:
 			rejected = append(rejected, name+": the whole file ("+de.Key+" pointed into the legacy home; "+dst+" was written by hand)")
+		case written:
+			rejected = append(rejected, name+": the whole file ("+safeName(ferr.Error())+"; "+dst+" was written by hand)")
+		case name == ".env.shared" && !errors.As(ferr, &de):
+			// Preflight refused this; the service changed the file after.
+			// .env.shared is optional: rather than stop on it (it can no
+			// longer be fixed where it is read from), it is not carried.
+			rejected = append(rejected, name+": the whole file ("+safeName(ferr.Error())+")")
+			m.j.note(name + " was not carried (" + safeName(ferr.Error()) + "); if Lens needs its settings, write " + dst +
+				" with: sudo env KEY=value lens env set " + dst + " KEY")
+			ferr, found = nil, false
 		}
 		if written {
 			// Written by an earlier run, or by the operator (lens env edit)
