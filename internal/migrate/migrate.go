@@ -62,6 +62,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -388,6 +390,11 @@ func (m *Migrator) preflight() error {
 		_ = os.RemoveAll(newSrc)
 		return err
 	}
+	if err := m.checkUnit(filepath.Join(newHome, "releases", id, "deploy", "lens-layout2.service")); err != nil {
+		_ = os.RemoveAll(newHome)
+		_ = os.RemoveAll(newSrc)
+		return err
+	}
 	if err := m.checkCarriedEnv(newHome, id, legacyID); err != nil {
 		_ = os.RemoveAll(newHome)
 		_ = os.RemoveAll(newSrc)
@@ -401,6 +408,59 @@ func (m *Migrator) preflight() error {
 		return err
 	}
 	m.say("  staged releases/%s (%s) in %s", id, sha[:12], newHome)
+	return nil
+}
+
+// envFilter is step 6's filter for this home, which it also recognises
+// spelled through its parent's resolved symlinks.
+func (m *Migrator) envFilter() envFilter {
+	f := envFilter{app: m.o.App}
+	if spelled, err := resolvedPlaces([]string{m.o.App}); err == nil {
+		f.real = spelled[0]
+	}
+	return f
+}
+
+// checkUnit refuses, before anything changes, a home or service account the
+// release's unit does not run Lens with. Step 10 installs that unit unchanged
+// (as bootstrap and every update on the new layout do), so a box whose
+// LENS_APP_DIR or LENS_APP_USER differs from it would be moved, then left with
+// a Lens that cannot start, its legacy home already retired.
+func (m *Migrator) checkUnit(path string) error {
+	raw, err := readNoFollow(path, maxConfig)
+	if err != nil {
+		return err
+	}
+	group := strconv.FormatUint(uint64(m.acct.GID), 10)
+	if g, err := user.LookupGroupId(group); err == nil {
+		group = g.Name
+	}
+	want := map[string]string{
+		"User": m.o.User, "Group": group, "WorkingDirectory": m.o.App,
+		"EnvironmentFile": filepath.Join(m.o.App, ".env"), "ExecStart": filepath.Join(m.o.App, "bin", "lens"),
+		"ReadWritePaths": m.o.App + " " + m.o.StateDir,
+	}
+	got := map[string]string{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if _, asked := want[k]; ok && asked {
+			got[k] = v
+		}
+	}
+	if exec, _, _ := strings.Cut(got["ExecStart"], " "); exec != "" {
+		got["ExecStart"] = exec
+	}
+	var bad []string
+	for _, k := range []string{"User", "Group", "WorkingDirectory", "EnvironmentFile", "ExecStart", "ReadWritePaths"} {
+		if got[k] != want[k] {
+			bad = append(bad, fmt.Sprintf("%s=%s, not %s", k, got[k], want[k]))
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("the release's unit (deploy/lens-layout2.service) does not run Lens as %s in %s (%s): "+
+			"migration, bootstrap and update install it unchanged, so the new layout supports only the home and "+
+			"account it names; nothing changed", m.o.User, m.o.App, strings.Join(bad, "; "))
+	}
 	return nil
 }
 
@@ -433,7 +493,7 @@ func (m *Migrator) checkCarriedEnv(newHome, id string, legacyID FileID) error {
 		if !found {
 			continue // step 6 says what is wrong with it
 		}
-		_, ferr := envFilter{app: m.o.App}.env(name, raw)
+		_, ferr := m.envFilter().env(name, raw)
 		path := filepath.Join(m.o.App, name)
 		var de *dbPathError
 		switch {
@@ -1391,6 +1451,47 @@ func (m *Migrator) service(optional bool, args ...string) error {
 	return err
 }
 
+// checkWrittenEnv checks a .env or .env.shared already written in the new
+// home (by an earlier run, or by the operator after step 6 stopped): it
+// parses, and its database settings are what step 6 would have written. A
+// path left under the home outside managed-files/ would stay in a retired
+// tree, and the legacy default spelled any other way (data/access.db) is
+// read by step 8 as a custom path, so the database is never moved to
+// /var/lib/lens.
+func (m *Migrator) checkWrittenEnv(name, dst string) error {
+	how := "sudo lens env edit"
+	if name != ".env" {
+		how = "sudo env KEY=value lens env set " + dst + " KEY"
+	}
+	raw, err := readNoFollow(dst, maxConfig)
+	if err != nil {
+		return err
+	}
+	pairs, err := parseEnv(raw)
+	if err != nil {
+		return fmt.Errorf("%s does not parse: %w; fix it with: %s", dst, err, how)
+	}
+	f := m.envFilter()
+	for _, p := range pairs {
+		if (p.Key != "LENS_ACCESS_DB" && p.Key != "LENS_API_TOKEN_DB") || p.Value == nil {
+			continue
+		}
+		if hasControl(*p.Value) {
+			return fmt.Errorf("%s: %s has a control character or line break; fix it with: %s, then run migrate-layout --resume", dst, p.Key, how)
+		}
+		v, err := f.dbPath(p.Key, *p.Value)
+		if err != nil {
+			return fmt.Errorf("%s: %w; point it outside the home or into %s (as %s, move the database there first) with: %s, "+
+				"then run migrate-layout --resume", dst, err, filepath.Join(m.o.App, "managed-files"), m.o.User, how)
+		}
+		if v != *p.Value {
+			return fmt.Errorf("%s sets %s=%s; write it as %s=%s (the form the access database step reads) with: %s, "+
+				"then run migrate-layout --resume", dst, p.Key, *p.Value, p.Key, v, how)
+		}
+	}
+	return nil
+}
+
 // ── step 6: configuration ─────────────────────────────────────────────────
 
 func (m *Migrator) configure() error {
@@ -1412,7 +1513,7 @@ func (m *Migrator) configure() error {
 		case found && name == "config.json":
 			f, ferr = configJSON(raw)
 		case found:
-			f, ferr = envFilter{app: m.o.App}.env(name, raw)
+			f, ferr = m.envFilter().env(name, raw)
 		case why != "missing":
 			rejected = append(rejected, name+": the whole file ("+why+")")
 		}
@@ -1435,14 +1536,11 @@ func (m *Migrator) configure() error {
 		}
 		if written {
 			// Written by an earlier run, or by the operator (lens env edit)
-			// after one stopped here: never rewritten.
-			if name == ".env" {
-				raw, err := readNoFollow(dst, maxConfig)
-				if err != nil {
+			// after one stopped here: never rewritten, but checked as
+			// step 6 would have written it.
+			if name != "config.json" {
+				if err := m.checkWrittenEnv(name, dst); err != nil {
 					return err
-				}
-				if _, err := parseEnv(raw); err != nil {
-					return fmt.Errorf("%s does not parse: %w; fix it with: sudo lens env edit", dst, err)
 				}
 			}
 			continue
@@ -1683,9 +1781,11 @@ func (m *Migrator) start() error {
 	}
 	// Undo the stop and clear as recorded: unmask what was not masked
 	// before (firecrawl, retired from Lens, stays masked), linger, crond and
-	// atd, the user manager.
+	// atd, the user manager, and podman's migration, all while lens.service
+	// stays masked, so an interruption here (podman can take minutes) leaves
+	// nothing that starts Lens.
 	for _, u := range m.j.Units {
-		if u.Name == firecrawlUnit || (u.File == "masked" && u.Name != lensUnit) {
+		if u.Name == firecrawlUnit || u.Name == lensUnit || u.File == "masked" {
 			continue
 		}
 		if _, err := m.h.Systemctl("unmask", "--", u.Name); err != nil {
@@ -1693,9 +1793,6 @@ func (m *Migrator) start() error {
 		}
 	}
 	if _, err := m.h.Systemctl("daemon-reload"); err != nil {
-		return fail(err)
-	}
-	if _, err := m.h.Systemctl("enable", "--", lensUnit); err != nil {
 		return fail(err)
 	}
 	if m.j.Linger {
@@ -1718,11 +1815,36 @@ func (m *Migrator) start() error {
 	if err := m.podmanMigrate(); err != nil {
 		m.warn("podman system migrate as %s: %v", m.o.User, err)
 	}
+	// Only now lens.service is unmasked, started and health-checked, and
+	// enabled once healthy. Ctrl-C, a dropped SSH session (SIGHUP) or
+	// SIGTERM from here on stops and masks it again like any failure,
+	// instead of leaving it unmasked with the journal pending.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	interrupted := func() error {
+		return fail(errors.New("interrupted; lens.service is stopped and masked again"))
+	}
+	if _, err := m.h.Systemctl("unmask", "--", lensUnit); err != nil {
+		return fail(fmt.Errorf("could not unmask %s: %w", lensUnit, err))
+	}
+	if _, err := m.h.Systemctl("daemon-reload"); err != nil {
+		return fail(err)
+	}
 	if _, err := m.h.Systemctl("start", "--", lensUnit); err != nil {
 		return fail(fmt.Errorf("lens.service did not start: %w", err))
 	}
-	if !m.h.Health() {
+	healthy := m.h.Health(ctx)
+	if ctx.Err() != nil {
+		return interrupted()
+	}
+	if !healthy {
 		return fail(errors.New("lens.service did not answer /health; it is stopped and masked again (lens logs)"))
+	}
+	if _, err := m.h.Systemctl("enable", "--", lensUnit); err != nil {
+		return fail(err)
+	}
+	if ctx.Err() != nil {
+		return interrupted()
 	}
 	return nil
 }

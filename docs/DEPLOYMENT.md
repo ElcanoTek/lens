@@ -929,7 +929,10 @@ What it does, in order (each step is recorded in a root-only journal,
    built beside the old one (`/opt/.lens-new-*`: one sealed release,
    `current`, `bin`). It refuses a home that is a symlink or already root's, a
    missing service account, a binary or tag that is not the release's, a tag
-   without the layout-2 marker, a held deploy lock, and any mount on the home,
+   without the layout-2 marker, a held deploy lock, a home or service account
+   the release's unit does not run Lens with (`LENS_APP_DIR` or
+   `LENS_APP_USER` other than the unit's `/opt/lens` and `lens`: the unit is
+   installed unchanged, here as by bootstrap and update), and any mount on the home,
    a rollback tree or `/var/lib/lens` other than the service's own FUSE mounts
    (those are detached in step 2), and a FUSE mount of the service's on the
    home itself or on one of its top-level names outside `managed-files/`,
@@ -986,7 +989,13 @@ What it does, in order (each step is recorded in a root-only journal,
    or `.cache/` when it was in one of the folders step 5 carried, else from
    the legacy home; the message names the path), write the file with the setting pointing there
    (`sudo lens env edit` for `.env`, `sudo env KEY=<path> lens env set
-   /opt/lens/.env.shared KEY` for `.env.shared`), then resume. A
+   /opt/lens/.env.shared KEY` for `.env.shared`), then resume. A file you
+   write there is never rewritten, but resume checks it as step 6 would have
+   written it: it must parse, and a database setting must not point into the
+   home outside `managed-files/` and must be spelled as step 6 writes it
+   (the legacy default as `/opt/lens/data/access.db`, not `data/access.db`,
+   which step 8 would take for a custom path). A setting that spells the home
+   through `/opt`'s resolved symlink (`/srv/opt/lens/...`) is read as the home. A
    `.env.shared` the service broke after preflight (it no longer parses, or
    holds a value step 6 cannot write) is not carried: it is listed in
    `.env.rejected`, and the run says how to write it if Lens needs it.
@@ -1001,9 +1010,12 @@ What it does, in order (each step is recorded in a root-only journal,
    looking).
 10. **Start**: the layout-2 unit installed in `/usr/local/lib/systemd/system`
     (the old `/etc/systemd/system/lens.service` is kept in the journal and
-    removed), units unmasked, linger back on if it was on at the start, `podman system migrate` as the
-    service when podman is set up, and Lens started and health-checked. If
-    it does not start or answer, `lens.service` is stopped and masked again,
+    removed), the other units unmasked, linger back on if it was on at the
+    start, and `podman system migrate` as the service when podman is set up,
+    all while `lens.service` stays masked; only then is `lens.service`
+    unmasked, started, health-checked and, once healthy, enabled. If it does
+    not start or answer, or the run is interrupted from there on (Ctrl-C, a
+    dropped SSH session, SIGTERM), `lens.service` is stopped and masked again,
     so neither a reboot nor `lens start` brings it up before `--resume`.
 
 **If it stops** (a refusal, a crash, a power cut, a failed health check),

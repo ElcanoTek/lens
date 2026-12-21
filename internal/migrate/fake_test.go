@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	osuser "os/user"
 	"regexp"
 
 	"path/filepath"
@@ -49,8 +50,10 @@ type fakeHost struct {
 
 	units  map[string]*fakeUnit
 	linger string // the linger flag file
-	procs  []Proc
-	killed []int
+	// onHealth runs when the health check starts (a signal, in a test).
+	onHealth func()
+	procs    []Proc
+	killed   []int
 	// onKill runs as a process of the service's is killed: what it did
 	// last while it was still alive.
 	onKill  func(Proc)
@@ -211,7 +214,17 @@ func (h *fakeHost) RunRoot(stdout, _ io.Writer, binary string, args ...string) e
 	return nil
 }
 
-func (h *fakeHost) Health() bool { h.record("health"); return h.healthy }
+func (h *fakeHost) Health(ctx context.Context) bool {
+	h.record("health")
+	if h.onHealth != nil {
+		h.onHealth()
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return h.healthy
+}
 
 func (h *fakeHost) Trusted(string) error     { return nil }
 func (h *fakeHost) TrustedTree(string) error { return nil }
@@ -405,7 +418,7 @@ func newFixture(t *testing.T) *fixture {
 	// The release's source: layout 2, its unit, motd and scripts, tagged.
 	fx.origin = fx.path("origin")
 	fx.write(filepath.Join(fx.origin, "deploy", "layout"), "2\n", 0o644)
-	fx.write(filepath.Join(fx.origin, "deploy", "lens-layout2.service"), "[Unit]\nDescription=Lens (layout 2)\n", 0o644)
+	fx.write(filepath.Join(fx.origin, "deploy", "lens-layout2.service"), fx.unit(fx.o.User), 0o644)
 	fx.write(filepath.Join(fx.origin, "deploy", "motd"), "Lens box (new layout)\n", 0o644)
 	fx.write(filepath.Join(fx.origin, "scripts", "update.sh"), "#!/bin/sh\necho update\n", 0o755)
 	fx.write(filepath.Join(fx.origin, "scripts", "lib", "deploy.sh"), "# lib\n", 0o644)
@@ -902,14 +915,22 @@ func TestMigrateMovesAnOldBoxToReleaseFolders(t *testing.T) {
 	fx.mustRun(false)
 	fx.checkMigrated()
 	// The order the spec fixes: nothing stops before the new home is built,
-	// lens.service never starts before the end, the journal goes last.
+	// lens.service is unmasked only after everything else step 10 restores
+	// (the user manager, podman), then started and health-checked, and
+	// enabled last, once healthy; the journal goes last.
 	first := -1
+	n := len(fx.host.log)
+	tail := []string{"systemctl unmask -- lens.service", "systemctl daemon-reload", "systemctl start -- lens.service",
+		"health", "systemctl enable -- lens.service"}
+	if got := fx.host.log[n-len(tail):]; strings.Join(got, "|") != strings.Join(tail, "|") {
+		t.Errorf("step 10 ends %q, want %q", got, tail)
+	}
 	for i, l := range fx.host.log {
 		if strings.HasPrefix(l, "systemctl mask") && first < 0 {
 			first = i
 		}
-		if l == "systemctl start -- lens.service" && i != len(fx.host.log)-2 {
-			t.Errorf("lens.service started at %d of %d", i, len(fx.host.log))
+		if (l == "systemctl start -- lens.service" || l == "systemctl unmask -- lens.service") && i < n-len(tail) {
+			t.Errorf("%s at %d of %d, before the end", l, i, n)
 		}
 	}
 	if first < 0 {
@@ -1749,4 +1770,135 @@ func TestMigratePreflightRefusesAServiceMountOverWhatItReads(t *testing.T) {
 		fx.mustRun(false)
 		fx.checkMigrated()
 	})
+}
+
+// unit is the release's unit for the fixture's home, run as user.
+func (fx *fixture) unit(user string) string {
+	group := strconv.FormatUint(uint64(fx.acct.GID), 10)
+	if g, err := osuser.LookupGroupId(group); err == nil {
+		group = g.Name
+	}
+	return "[Unit]\nDescription=Lens (layout 2)\n[Service]\nUser=" + user + "\nGroup=" + group +
+		"\nWorkingDirectory=" + fx.o.App + "\nEnvironmentFile=" + fx.o.App + "/.env\nExecStart=" + fx.o.App +
+		"/bin/lens serve --addr 127.0.0.1:8808\nReadWritePaths=" + fx.o.App + " " + fx.o.StateDir + "\n"
+}
+
+// TestMigratePreflightRefusesAHomeOrAccountTheUnitDoesNotName: step 10
+// installs the release's unit unchanged, so a LENS_APP_DIR or LENS_APP_USER
+// it does not name is refused before anything changes, never found out
+// after the legacy home is retired.
+func TestMigratePreflightRefusesAHomeOrAccountTheUnitDoesNotName(t *testing.T) {
+	fx := newFixture(t)
+	fx.write(filepath.Join(fx.origin, "deploy", "lens-layout2.service"), fx.unit("someone-else"), 0o644)
+	gitIn(t, fx.origin, "commit", "--quiet", "-am", "a unit for another account")
+	gitIn(t, fx.origin, "tag", "-f", "-a", testTag, "-m", "lens "+testTag)
+	fx.commit = gitIn(t, fx.origin, "rev-parse", "HEAD")
+	fx.host.selfCommit = fx.commit
+	err := fx.run(false)
+	if err == nil || !strings.Contains(err.Error(), "User=someone-else, not "+fx.o.User) || !strings.Contains(err.Error(), "nothing changed") {
+		t.Fatalf("err = %v", err)
+	}
+	fx.unchanged()
+}
+
+// TestTheShippedUnitPassesTheDefaultHomeAndAccount: the real
+// deploy/lens-layout2.service names the defaults checkUnit compares with.
+func TestTheShippedUnitPassesTheDefaultHomeAndAccount(t *testing.T) {
+	o, err := OptionsFromEnv(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Migrator{o: o, acct: runner.Account{Name: "lens", GID: 4294967290}}
+	// The group's name: lens, as bootstrap creates it (no such gid here,
+	// so checkUnit falls back to the number; give it the name instead).
+	raw := readString(t, filepath.Join("..", "..", "deploy", "lens-layout2.service"))
+	path := filepath.Join(t.TempDir(), "unit")
+	if err := os.WriteFile(path, []byte(strings.Replace(raw, "Group=lens", "Group=4294967290", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(raw, "Group=lens\n") {
+		t.Fatal("the shipped unit does not say Group=lens")
+	}
+	if err := m.checkUnit(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMigrateResumeChecksTheDatabasePathsOfAnOperatorEnv: a .env the
+// operator wrote after step 6 stopped gets step 6's database checks before
+// resume carries on: a path left in the home outside managed-files/ is
+// refused, and the legacy default spelled relative (step 8 would read it as
+// a custom path and leave the database where it is) is refused with the
+// line to write instead.
+func TestMigrateResumeChecksTheDatabasePathsOfAnOperatorEnv(t *testing.T) {
+	for _, name := range []string{".env", ".env.shared"} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.host.crashAt = "step 2 done"
+			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+				t.Fatalf("run did not crash: %v", err)
+			}
+			path := filepath.Join(fx.o.App, name)
+			fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
+			fx.ownLegacy(path)
+			if err := fx.run(true); err == nil || !strings.Contains(err.Error(), "LENS_ACCESS_DB") {
+				t.Fatalf("resume did not stop at step 6: %v", err)
+			}
+			head := ""
+			if name == ".env" {
+				head = "OPENROUTER_API_KEY='k'\n"
+			}
+			for _, c := range []struct{ body, want string }{
+				{"LENS_ACCESS_DB=data/access.db\n", "LENS_ACCESS_DB=" + filepath.Join(fx.o.App, "data", "access.db")},
+				{"LENS_API_TOKEN_DB=data/api_tokens.db\n", "under the Lens home"},
+			} {
+				if err := testWriteConfig(path, []byte(head+c.body), int(fx.acct.GID)); err != nil {
+					t.Fatal(err)
+				}
+				if err := fx.run(true); err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), path) {
+					t.Fatalf("%q: resume took it: %v", c.body, err)
+				}
+			}
+			body := head + "LENS_ACCESS_DB=" + filepath.Join(fx.o.App, "data", "access.db") + "\n"
+			if err := testWriteConfig(path, []byte(body), int(fx.acct.GID)); err != nil {
+				t.Fatal(err)
+			}
+			fx.mustRun(true)
+		})
+	}
+}
+
+// TestMigrateInterruptedWhileLensStartsMasksItAgain: Ctrl-C, a dropped SSH
+// session or SIGTERM while step 10 waits for Lens's health check stops and
+// masks lens.service again, as a failed health check does, so neither a
+// reboot nor lens start brings up a Lens the migration has not finished
+// with; resume finishes it.
+func TestMigrateInterruptedWhileLensStartsMasksItAgain(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		t.Run(sig.String(), func(t *testing.T) {
+			fx := newFixture(t)
+			fx.host.onHealth = func() {
+				fx.host.onHealth = nil
+				if err := syscall.Kill(os.Getpid(), sig); err != nil {
+					t.Error(err)
+				}
+			}
+			err := fx.run(false)
+			if err == nil || !strings.Contains(err.Error(), "interrupted") {
+				t.Fatalf("err = %v", err)
+			}
+			if fx.host.units[lensUnit].active || !fx.host.units[lensUnit].masked {
+				t.Fatalf("lens.service after the interruption: %+v", *fx.host.units[lensUnit])
+			}
+			if _, err := os.Stat(fx.path("opt", ".lens-migrate", JournalName)); err != nil {
+				t.Fatal("the journal is gone")
+			}
+			fx.host.reboot()
+			if fx.host.units[lensUnit].active {
+				t.Fatal("lens.service came up after a reboot")
+			}
+			fx.mustRun(true)
+			fx.checkMigrated()
+		})
+	}
 }

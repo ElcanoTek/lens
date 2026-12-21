@@ -58,8 +58,8 @@ type Host interface {
 	RunService(ctx context.Context, user, app string, spec runner.Spec) (int, error)
 	// RunRoot runs a binary root trusts (a release's bin/lens) as root.
 	RunRoot(stdout, stderr io.Writer, binary string, args ...string) error
-	// Health is true once Lens answers /health.
-	Health() bool
+	// Health is true once Lens answers /health; it gives up when ctx ends.
+	Health(ctx context.Context) bool
 	// Trusted and TrustedTree are internal/trust's checks; VerifyRelease is
 	// internal/release's.
 	Trusted(path string) error
@@ -222,10 +222,10 @@ func (h realHost) RunRoot(stdout, stderr io.Writer, binary string, args ...strin
 // healthURL is the service's health endpoint (the unit binds it).
 const healthURL = "http://127.0.0.1:8808/health"
 
-func (h realHost) Health() bool {
+func (h realHost) Health(ctx context.Context) bool {
 	client := &http.Client{Timeout: 3 * time.Second}
 	for range 30 {
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, healthURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 		if err != nil {
 			return false
 		}
@@ -236,7 +236,11 @@ func (h realHost) Health() bool {
 				return true
 			}
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Second):
+		}
 	}
 	return false
 }

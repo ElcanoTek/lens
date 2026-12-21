@@ -81,6 +81,9 @@ var ResetConfigFields = []string{
 type envFilter struct {
 	// app is the Lens home: relative database paths resolve against it.
 	app string
+	// real is app with its parent's root-owned symlinks resolved
+	// (/opt -> /srv/opt): a path spelled through it is in the same home.
+	real string
 }
 
 // filtered is a carried file: its new bytes and what was left out.
@@ -242,6 +245,10 @@ func (f envFilter) dbPath(key, value string) (string, error) {
 		resolved = filepath.Join(f.app, resolved)
 	}
 	resolved = filepath.Clean(resolved)
+	if f.real != "" && f.real != f.app && atOrBelow(resolved, f.real) {
+		rel, _ := filepath.Rel(f.real, resolved)
+		resolved = filepath.Join(f.app, rel)
+	}
 	legacy := filepath.Join(f.app, "data", "access.db")
 	switch {
 	case key == "LENS_ACCESS_DB" && resolved == legacy:

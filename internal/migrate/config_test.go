@@ -148,6 +148,34 @@ func TestEnvFilterRefusesAStatementTheParserSkips(t *testing.T) {
 	}
 }
 
+// TestEnvFilterReadsTheHomeThroughItsResolvedParent: with /opt a symlink
+// root owns (/opt -> /srv/opt), a database setting may spell the home as
+// /srv/opt/lens. It is the same home: a path left under it is refused, the
+// legacy default is recognised (step 8 migrates it), and one in
+// managed-files/ is written as the home is spelled.
+func TestEnvFilterReadsTheHomeThroughItsResolvedParent(t *testing.T) {
+	f := envFilter{app: "/opt/lens", real: "/srv/opt/lens"}
+	cases := []struct{ key, value, want, err string }{
+		{"LENS_ACCESS_DB", "/srv/opt/lens/other.db", "", "under the Lens home"},
+		{"LENS_API_TOKEN_DB", "/srv/opt/lens/data/api_tokens.db", "", "under the Lens home"},
+		{"LENS_ACCESS_DB", "/srv/opt/lens/data/access.db", "/opt/lens/data/access.db", ""},
+		{"LENS_ACCESS_DB", "/srv/opt/lens/managed-files/a.db", "/opt/lens/managed-files/a.db", ""},
+		{"LENS_ACCESS_DB", "/srv/opt/lens-data/a.db", "/srv/opt/lens-data/a.db", ""},
+	}
+	for _, c := range cases {
+		got, err := f.dbPath(c.key, c.value)
+		if c.err != "" {
+			if err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Errorf("%s=%s: %q, err %v, want %q", c.key, c.value, got, err, c.err)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("%s=%s: %q %v, want %q", c.key, c.value, got, err, c.want)
+		}
+	}
+}
+
 func TestEnvFilterDatabasePaths(t *testing.T) {
 	cases := []struct{ key, value, want, err string }{
 		{"LENS_ACCESS_DB", "data/access.db", "/opt/lens/data/access.db", ""},
