@@ -117,6 +117,12 @@ deployed_is() {
 [[ -d "$APP_DIR" ]]      || die "no existing install at $APP_DIR"
 lens_lock "$@"
 
+# A box lens migrate-layout is part way through is finished by --resume
+# alone: an update could prune or replace the release its journal names.
+if lens_migration_pending "$APP_DIR"; then
+  lens_migration_refusal "$APP_DIR" >&2
+  die "not updating a box lens migrate-layout is part way through"
+fi
 # The new layout (F-127 redesign): $APP_DIR is root's (root-trusted), and
 # root reaches the service's files only by running a process as the service.
 # First answer from bash (no verified binary yet); the staged binary confirms

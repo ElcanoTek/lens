@@ -167,10 +167,23 @@ func safeName(s string) string {
 	}, s)
 }
 
+// dbPathError is a database setting that resolves under the Lens home
+// outside what migration carries: the database would be left in a retired
+// tree. Preflight refuses it while the old box can still be fixed the usual
+// way; at step 6 it is a stop with the way on.
+type dbPathError struct {
+	Key, Value, Resolved string
+}
+
+func (e *dbPathError) Error() string {
+	return fmt.Sprintf("%s=%q resolves to %s, under the Lens home but not in managed-files/: migration would leave that database in a retired tree",
+		e.Key, safeName(e.Value), e.Resolved)
+}
+
 // dbPath resolves a database path against the Lens home. The legacy default
 // (<home>/data/access.db) becomes that absolute path, so the access
 // database step finds it in the carried data/. A path elsewhere under the
-// home stops migration unless it is under managed-files/, which is carried
+// home is a *dbPathError unless it is under managed-files/, which is carried
 // whole: anything else there would be left in a retired tree. A path
 // outside the home is kept as written; only the service's processes use it.
 func (f envFilter) dbPath(key, value string) (string, error) {
@@ -186,9 +199,7 @@ func (f envFilter) dbPath(key, value string) (string, error) {
 	case atOrBelow(resolved, filepath.Join(f.app, "managed-files")):
 		return resolved, nil
 	case atOrBelow(resolved, f.app):
-		return "", fmt.Errorf("%s=%q resolves to %s, under the Lens home but not in managed-files/: migration would leave that "+
-			"database in a retired tree; move it (to /var/lib/lens, say), point %s at it, and run migrate-layout --resume",
-			key, safeName(value), resolved, key)
+		return "", &dbPathError{Key: key, Value: value, Resolved: resolved}
 	}
 	if !filepath.IsAbs(value) {
 		return resolved, nil

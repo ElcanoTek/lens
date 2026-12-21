@@ -16,7 +16,10 @@ commit="${1:-}"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: release-layout.sh <40-hex commit>" >&2; exit 2; }
 git cat-file -e "${commit}^{commit}" || { echo "release-layout.sh: ${commit} is not a commit here" >&2; exit 2; }
 
-entry="$(git ls-tree "$commit" -- deploy/layout)"
+# --full-tree: release.yml asks from dist/, and without it ls-tree takes
+# the path (and prints it) relative to the working directory, finding no
+# dist/deploy/layout. (<commit>:<path> below is from the root already.)
+entry="$(git ls-tree --full-tree "$commit" -- deploy/layout)"
 # "<mode> <type> <object>\t<path>": only a plain (or executable) file counts.
 tab=$'\t'
 re="^100(644|755) blob [0-9a-f]+${tab}deploy/layout\$"

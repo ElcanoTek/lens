@@ -296,6 +296,7 @@ lens_l2_activate() {
   bin="$(readlink -f -- "$bin")" && [[ -f "$bin" && -x "$bin" ]] \
     || { echo "no trusted binary to verify releases with" >&2; return 1; }
   # 1. Preflight.
+  if lens_migration_pending "$app"; then lens_migration_refusal "$app" >&2; return 1; fi
   lens_l2_verify "$bin" "$app" "$id" || { echo "releases/$id does not verify; nothing changed" >&2; return 1; }
   if lens_l2_unit_shadowed lens.service; then
     echo "${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/lens.service would override $L2_UNIT; remove it (or mask the unit with a link to /dev/null); nothing changed" >&2

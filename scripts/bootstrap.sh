@@ -96,6 +96,10 @@ INSTALL_SRC_DIR="$(lens_clean_dir "$INSTALL_SRC_DIR")"
 for dir in "$APP_DIR" "$INSTALL_SRC_DIR"; do
   [[ "$dir" == /* ]] || { echo "APP_DIR and LENS_SRC_DIR must be absolute paths: $dir" >&2; exit 1; }
 done
+if lens_migration_pending "$APP_DIR"; then
+  lens_migration_refusal "$APP_DIR" >&2
+  exit 1
+fi
 cd "$SRC_DIR"
 ENV_FILE="$APP_DIR/.env"
 CLI_TARGET="/usr/local/bin/lens"

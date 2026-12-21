@@ -30,7 +30,7 @@ func (m Mount) fuse() bool {
 
 // parseMountinfo reads /proc/self/mountinfo's lines: field 5 is the mount
 // point (octal-escaped), and after the " - " separator come the type, the
-// source and the super options.
+// source (possibly empty) and the super options.
 func parseMountinfo(data []byte) ([]Mount, error) {
 	var out []Mount
 	for _, line := range strings.Split(string(data), "\n") {
@@ -41,8 +41,12 @@ func parseMountinfo(data []byte) ([]Mount, error) {
 		if !ok {
 			return nil, fmt.Errorf("mountinfo line without a separator: %q", line)
 		}
-		f := strings.Fields(pre)
-		g := strings.Fields(post)
+		// Single spaces separate the fields, and only space, tab, newline
+		// and backslash are escaped: strings.Fields would also split on a
+		// carriage return (or any other space) inside a mount point and
+		// collapse an empty source field.
+		f := strings.Split(pre, " ")
+		g := strings.Split(post, " ")
 		if len(f) < 5 || len(g) < 1 {
 			return nil, fmt.Errorf("short mountinfo line: %q", line)
 		}

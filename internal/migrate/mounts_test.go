@@ -83,3 +83,30 @@ func TestParseSubIDs(t *testing.T) {
 		t.Error("range bounds")
 	}
 }
+
+// mountinfo separates its fields with single spaces and escapes only space,
+// tab, newline and backslash: a carriage return (or any other byte
+// strings.Fields would split on) stays in a mount point, and an empty
+// source is an empty field. Both must parse exactly.
+func TestParseMountinfoSplitsOnSingleSpacesOnly(t *testing.T) {
+	data := "41 22 0:50 / /opt/lens/a\rb rw,nosuid shared:5 - fuse.sshfs src\rx rw,user_id=998,group_id=998\n" +
+		"42 22 0:51 / /opt/lens/managed-files rw - fuse.x  rw,user_id=998,group_id=998\n" +
+		"43 22 0:52 / /opt/lens/sp\\040ace\vv rw - fuse.y \v rw,user_id=200001\n"
+	got, err := parseMountinfo([]byte(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Mount{
+		{Point: "/opt/lens/a\rb", FSType: "fuse.sshfs", UserID: 998},
+		{Point: "/opt/lens/managed-files", FSType: "fuse.x", UserID: 998},
+		{Point: "/opt/lens/sp ace\vv", FSType: "fuse.y", UserID: 200001},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d mounts: %+v", len(got), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("line %d: %+v, want %+v", i+1, got[i], want[i])
+		}
+	}
+}

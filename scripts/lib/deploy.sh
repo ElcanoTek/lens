@@ -217,6 +217,24 @@ lens_l2_installed() {
   [[ -f "$1/current/bin/lens" && -x "$1/current/bin/lens" ]]
 }
 
+# lens_migration_pending APP: true while lens migrate-layout has started on
+# APP and not finished: its journal (root's, beside the home, retired when
+# the migration ends) is there. Every release switch refuses then: only
+# migrate-layout --resume carries on from the journal, and an update or a
+# rollback in between could prune or replace the release it names.
+lens_migration_pending() {
+  local journal
+  journal="$(dirname -- "$1")/.lens-migrate/state.json"
+  [[ -e "$journal" || -L "$journal" ]]
+}
+
+# lens_migration_refusal APP: the message for a refused step.
+lens_migration_refusal() {
+  printf '%s\n' "lens migrate-layout has not finished on $1 (journal in $(dirname -- "$1")/.lens-migrate); nothing changed." \
+    "Finish it first: run the binary you migrated with again as root with --resume" \
+    "(./lens-linux-<arch> migrate-layout --resume, or lens migrate-layout --resume once lens --version names that release)."
+}
+
 # lens_migrate_procedure: what update.sh and bootstrap.sh print, and stop
 # with, on a box still on the old layout (a Lens home the service account
 # owns): releases from now on install only on the new layout, and the move is

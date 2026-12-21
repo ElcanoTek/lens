@@ -77,18 +77,26 @@ func TestReleaseLayoutReadsTheCommitsOwnMarker(t *testing.T) {
 	twenty := commit("22", func() { write(t, filepath.Join(dir, "deploy", "layout"), "22\n", 0o644) })
 	// The checkout itself says 2: only the commit asked about counts.
 	write(t, filepath.Join(dir, "deploy", "layout"), "2\n", 0o644)
+	// release.yml runs it from dist/ inside the checkout: the answer is the
+	// commit's, wherever in the work tree it is asked.
+	dist := filepath.Join(dir, "dist")
+	if err := os.Mkdir(dist, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	script := filepath.Join(repo(t), "scripts", "release-layout.sh")
 	for name, tc := range map[string]struct{ commit, want string }{
 		"no marker": {none, ""}, "layout 2": {two, "2"}, "layout 1": {one, ""}, "executable": {exe, "2"},
 		"symlink": {link, ""}, "directory": {sub, ""}, "22": {twenty, ""},
 	} {
-		cmd := exec.Command(script, tc.commit)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		out, err := cmd.Output()
-		if err != nil || strings.TrimSpace(string(out)) != tc.want {
-			t.Errorf("%s: %q %v, want %q", name, out, err, tc.want)
+		for _, cwd := range []string{dir, dist} {
+			cmd := exec.Command(script, tc.commit)
+			cmd.Dir = cwd
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			out, err := cmd.Output()
+			if err != nil || strings.TrimSpace(string(out)) != tc.want {
+				t.Errorf("%s from %s: %q %v, want %q", name, cwd, out, err, tc.want)
+			}
 		}
 	}
 	for _, bad := range []string{"", "HEAD", "main", strings.Repeat("f", 40)} {
@@ -175,4 +183,79 @@ func TestBootstrapRefusesAnOldLayoutHome(t *testing.T) {
 			}
 		})
 	}
+}
+
+// While lens migrate-layout is part way (its journal is beside the home),
+// every release switch refuses before it changes anything: an update or a
+// rollback in between could prune or replace the release the journal names,
+// and only migrate-layout --resume carries on from it.
+func TestEveryReleaseSwitchRefusesWhileAMigrationIsPartWay(t *testing.T) {
+	requireTools(t, "git", "flock")
+	plant := func(t *testing.T, app string) {
+		t.Helper()
+		write(t, filepath.Join(filepath.Dir(app), ".lens-migrate", "state.json"), `{"version":1}`, 0o600)
+	}
+	wantRefusal := func(t *testing.T, r result) {
+		t.Helper()
+		if r.code == 0 || !strings.Contains(r.stderr, "lens migrate-layout has not finished on") ||
+			!strings.Contains(r.stderr, "migrate-layout --resume") {
+			t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+		}
+		if strings.Contains(r.stdout, "▸") {
+			t.Fatalf("a step started:\n%s", r.stdout)
+		}
+	}
+	t.Run("update", func(t *testing.T) {
+		b := newUpdateBox(t)
+		plant(t, b.app)
+		wantRefusal(t, b.run(t))
+		for _, log := range []string{b.systemctlLog, b.migrateLog, b.caddyLog} {
+			if exists(log) {
+				t.Fatalf("%s was called:\n%s", filepath.Base(log), readFile(t, log))
+			}
+		}
+	})
+	t.Run("rollback", func(t *testing.T) {
+		dir := t.TempDir()
+		app := filepath.Join(dir, "lens")
+		tree(t, app, map[string]string{"releases/r1/bin/lens": "x", "releases/r2/bin/lens": "y"})
+		plant(t, app)
+		r := runCmd(t, []string{bashPath(t), filepath.Join(repo(t), "scripts/rollback.sh")}, extend(
+			"APP_DIR="+app, "LENS_UPDATE_TEST_NONROOT=1", "LENS_DEPLOY_TMP="+filepath.Join(dir, "deploy-tmp"),
+			"TERM=dumb", "TMPDIR="+filepath.Join(dir, "no-shared-tmp")))
+		wantRefusal(t, r)
+	})
+	t.Run("bootstrap", func(t *testing.T) {
+		dir := t.TempDir()
+		src, app := filepath.Join(dir, "src"), filepath.Join(dir, "lens")
+		for _, rel := range []string{"scripts/bootstrap.sh", "scripts/lib/deploy.sh", "scripts/lib/release.sh",
+			"scripts/lib/layout2.sh", "scripts/lib/hostname.sh", "scripts/lib/caddy-site.sh", "scripts/lib/dnscheck.sh",
+			"scripts/version.sh", "deploy/layout", "go.mod"} {
+			write(t, filepath.Join(src, rel), read(t, rel), 0o755)
+		}
+		tree(t, app, map[string]string{"releases/r1/bin/lens": "x"})
+		plant(t, app)
+		stubs := filepath.Join(dir, "stubs")
+		log := filepath.Join(dir, "calls.log")
+		for _, tool := range []string{"systemctl", "dnf", "useradd", "chown", "rsync", "git", "curl", "make", "go"} {
+			stub(t, stubs, tool, `echo "`+tool+` $*" >> "`+log+`"`)
+		}
+		r := runCmd(t, []string{bashPath(t), filepath.Join(src, "scripts/bootstrap.sh")}, extend(
+			"PATH="+stubs+":"+os.Getenv("PATH"), "LENS_UPDATE_TEST_NONROOT=1", "APP_DIR="+app,
+			"LENS_SRC_DIR="+filepath.Join(dir, "lens-src"), "LENS_DEPLOY_TMP="+filepath.Join(dir, "deploy-tmp"),
+			"LENS_BOOTSTRAP_NON_INTERACTIVE=1", "TERM=dumb", "TMPDIR="+filepath.Join(dir, "no-shared-tmp")))
+		wantRefusal(t, r)
+		if exists(log) {
+			t.Fatalf("bootstrap ran tools before refusing:\n%s", readFile(t, log))
+		}
+	})
+	t.Run("lens_l2_activate", func(t *testing.T) {
+		dir := t.TempDir()
+		app := filepath.Join(dir, "lens")
+		tree(t, app, map[string]string{"releases/v2026.12.21.1/bin/lens": "x"})
+		plant(t, app)
+		r := runCmd(t, []string{bashPath(t), "-c", `. "$1"; . "$2"; lens_l2_activate /bin/true "$3" v2026.12.21.1 deploy`, "test",
+			lib(t), filepath.Join(repo(t), "scripts/lib/layout2.sh"), app}, extend("TERM=dumb"))
+		wantRefusal(t, r)
+	})
 }

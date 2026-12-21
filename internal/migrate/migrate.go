@@ -358,6 +358,11 @@ func (m *Migrator) preflight() error {
 		_ = os.RemoveAll(newSrc)
 		return err
 	}
+	if err := m.checkDBPaths(newHome, id, legacyID); err != nil {
+		_ = os.RemoveAll(newHome)
+		_ = os.RemoveAll(newSrc)
+		return err
+	}
 	m.j.NewSrc, m.j.NewHome, m.j.Release, m.j.Commit, m.j.Step = newSrc, newHome, id, sha, 1
 	if err := m.store.ensureDir(); err != nil {
 		return err
@@ -366,6 +371,44 @@ func (m *Migrator) preflight() error {
 		return err
 	}
 	m.say("  staged releases/%s (%s) in %s", id, sha[:12], newHome)
+	return nil
+}
+
+// checkDBPaths reads the legacy .env and .env.shared as the service, with
+// the release just staged, before anything changes: a database setting that
+// migration would leave in a retired tree is refused here, while Lens still
+// runs on the old layout and the box can be fixed the ordinary way. Step 6
+// checks again (the service could change its files until the stop).
+func (m *Migrator) checkDBPaths(newHome, id string, legacyID FileID) error {
+	fd, err := unix.Open(m.o.App, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if (FileID{Dev: st.Dev, Ino: st.Ino}) != legacyID {
+		return fmt.Errorf("%s changed during preflight; nothing changed, run migrate-layout again", m.o.App)
+	}
+	bin := filepath.Join(newHome, "releases", id, "bin", "lens")
+	for _, name := range []string{".env", ".env.shared"} {
+		raw, found, _, err := m.readConfigAt(fd, m.o.App, name, bin, newHome)
+		if err != nil {
+			return err
+		}
+		if !found {
+			continue // step 6 says what is wrong with it
+		}
+		_, ferr := envFilter{app: m.o.App}.env(name, raw)
+		var de *dbPathError
+		if errors.As(ferr, &de) {
+			return fmt.Errorf("%s: %w. Nothing changed: move that database into %s as %s (it is carried whole), point %s at it "+
+				"in %s, restart Lens, and run migrate-layout --tag again",
+				filepath.Join(m.o.App, name), de, filepath.Join(m.o.App, "managed-files"), m.o.User, de.Key, filepath.Join(m.o.App, name))
+		}
+	}
 	return nil
 }
 
@@ -814,9 +857,6 @@ func (m *Migrator) stopAndClear() error {
 	if _, err := os.Lstat(filepath.Join(m.o.LingerDir, m.o.User)); err == nil {
 		return fmt.Errorf("linger is still on for %s", m.o.User)
 	}
-	if err := m.retireSpools(); err != nil {
-		return err
-	}
 	_, _ = m.h.Loginctl("terminate-user", "--", m.o.User)
 	if err := m.killAll(); err != nil {
 		return err
@@ -831,6 +871,12 @@ func (m *Migrator) stopAndClear() error {
 	// A FUSE daemon that died with its mount is gone; anything the detach
 	// shook loose is killed too.
 	if err := m.killAll(); err != nil {
+		return err
+	}
+	// Only now, with nothing of the service left to run crontab or at
+	// (both setuid), is what it queued retired: stopping crond and atd
+	// leaves their children and the service's other processes running.
+	if err := m.retireSpools(); err != nil {
 		return err
 	}
 	m.j.Cleared = true
@@ -1210,7 +1256,7 @@ func (m *Migrator) carry() error {
 		default:
 			kind = fmt.Sprintf("a directory of uid %d, not %s's", st.Uid, m.o.User)
 		}
-		if err := makeServiceDir(appFD, name, m.acct); err != nil {
+		if err := makeServiceDir(appFD, name, m.acct, m.h.Crash); err != nil {
 			return err
 		}
 		if kind != "missing" {
@@ -1226,30 +1272,57 @@ func (m *Migrator) carry() error {
 	return m.service(false, "internal", "service-modes", "--home", m.o.App)
 }
 
-// makeServiceDir makes an empty top-level service folder in the home (or
-// leaves the service's own one there): mkdirat, then fchown through a
-// descriptor opened without following a link (R2).
-func makeServiceDir(parent int, name string, acct runner.Account) error {
+// makeServiceDir makes an empty top-level service folder in a directory of
+// root's (the home, /var/lib), or leaves the service's own one there. It is
+// made under a temporary name, given to the service through a descriptor
+// opened without following a link (R2) and only then renamed into place, so
+// an interruption never leaves a root-owned folder at the real name: what
+// it can leave is the temporary one, empty, which the next run removes.
+func makeServiceDir(parent int, name string, acct runner.Account, crash func(string)) error {
 	var st unix.Stat_t
 	err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if err == nil {
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Uid == acct.UID {
 			return nil
 		}
-		return fmt.Errorf("%s in the new home is not the service's directory", name)
+		return fmt.Errorf("%s is there but is not the service's directory", name)
 	}
 	if !errors.Is(err, unix.ENOENT) {
 		return err
 	}
-	if err := unix.Mkdirat(parent, name, 0o750); err != nil {
+	tmp := "." + name + ".lens-new"
+	switch err := unix.Fstatat(parent, tmp, &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case errors.Is(err, unix.ENOENT):
+	case err != nil:
+		return err
+	case st.Mode&unix.S_IFMT != unix.S_IFDIR || (st.Uid != 0 && st.Uid != acct.UID):
+		return fmt.Errorf("%s is left from an earlier run but is not an empty folder of root's or the service's; remove it by hand", tmp)
+	default:
+		// Only root names things in this directory, and nothing of the
+		// service runs (stop and clear): an earlier run's, removed only
+		// when empty.
+		if err := unix.Unlinkat(parent, tmp, unix.AT_REMOVEDIR); err != nil {
+			return fmt.Errorf("removing %s left from an earlier run: %w", tmp, err)
+		}
+	}
+	if err := unix.Mkdirat(parent, tmp, 0o750); err != nil {
 		return err
 	}
-	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	crash("mkdir " + name)
+	fd, err := unix.Openat(parent, tmp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = unix.Close(fd) }()
-	return unix.Fchown(fd, int(acct.UID), int(acct.GID))
+	err = unix.Fchown(fd, int(acct.UID), int(acct.GID))
+	_ = unix.Close(fd)
+	if err != nil {
+		return err
+	}
+	crash("chown " + name)
+	if err := unix.Renameat2(parent, tmp, parent, name, unix.RENAME_NOREPLACE); err != nil {
+		return err
+	}
+	return unix.Fsync(parent)
 }
 
 // service runs the release's lens as the service through the runner, its
@@ -1294,8 +1367,12 @@ func (m *Migrator) configure() error {
 		case why != "missing":
 			rejected = append(rejected, name+": the whole file ("+why+")")
 		}
-		if ferr == nil {
+		var de *dbPathError
+		switch {
+		case ferr == nil:
 			rejected = append(rejected, f.rejected...)
+		case errors.As(ferr, &de) && written:
+			rejected = append(rejected, name+": the whole file ("+de.Key+" pointed into the legacy home; "+dst+" was written by hand)")
 		}
 		if written {
 			// Written by an earlier run, or by the operator (lens env edit)
@@ -1316,6 +1393,21 @@ func (m *Migrator) configure() error {
 				return fmt.Errorf("no usable .env to carry from the legacy home (%s); write one with: sudo lens env edit", why)
 			}
 			continue
+		}
+		if errors.As(ferr, &de) {
+			// Past the swap the legacy file can no longer be fixed where it
+			// is read from: the database moves as the service into the
+			// carried managed-files/, and the operator writes the new file.
+			rel, _ := filepath.Rel(m.o.App, de.Resolved)
+			from := filepath.Join(m.opt(), m.j.Legacy, rel)
+			into := filepath.Join(m.o.App, "managed-files")
+			how := "sudo lens env edit"
+			if name != ".env" {
+				how = "sudo env " + de.Key + "=" + filepath.Join(into, filepath.Base(from)) + " lens env set " + dst + " " + de.Key +
+					" (and any other key it should keep)"
+			}
+			return fmt.Errorf("%w. Move it as %s (sudo -u %s mv %s %s/), write %s with %s pointing there (%s), "+
+				"and run migrate-layout --resume", de, m.o.User, m.o.User, from, into, dst, de.Key, how)
 		}
 		if ferr != nil {
 			if name == ".env" {
@@ -1349,8 +1441,15 @@ func (m *Migrator) configure() error {
 // the service itself through the runner (lens internal export-config). found
 // is false when there is nothing usable, with why.
 func (m *Migrator) readLegacyConfig(name string) (data []byte, found bool, why string, err error) {
+	return m.readConfigAt(m.legacy, filepath.Join(m.opt(), m.j.Legacy), name, m.releaseBin(), m.o.App)
+}
+
+// readConfigAt reads dir/name, dir being the legacy home pinned as dirFD:
+// root itself for a file root wrote (exception d), else the service through
+// the runner, running bin with home as its Lens home.
+func (m *Migrator) readConfigAt(dirFD int, dir, name, bin, home string) (data []byte, found bool, why string, err error) {
 	var st unix.Stat_t
-	err = unix.Fstatat(m.legacy, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	err = unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if errors.Is(err, unix.ENOENT) {
 		return nil, false, "missing", nil
 	}
@@ -1358,7 +1457,7 @@ func (m *Migrator) readLegacyConfig(name string) (data []byte, found bool, why s
 		return nil, false, "", err
 	}
 	if rootWritten(st, m.h.RootUID()) {
-		fd, err := unix.Openat(m.legacy, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return nil, false, "", err
 		}
@@ -1381,8 +1480,8 @@ func (m *Migrator) readLegacyConfig(name string) (data []byte, found bool, why s
 		return raw, true, "", nil
 	}
 	var out, errb bytes.Buffer
-	code, err := m.h.RunService(context.Background(), m.o.User, m.o.App, runner.Spec{
-		Binary: m.releaseBin(), Args: []string{"internal", "export-config", "--", filepath.Join(m.opt(), m.j.Legacy, name)},
+	code, err := m.h.RunService(context.Background(), m.o.User, home, runner.Spec{
+		Binary: bin, Args: []string{"internal", "export-config", "--", filepath.Join(dir, name)},
 		Stdout: &out, Stderr: &errb, Timeout: 2 * time.Minute, MaxOutput: 4 * maxConfig,
 	})
 	if err != nil {
@@ -1461,7 +1560,7 @@ func (m *Migrator) accessDB() error {
 		return err
 	}
 	defer func() { _ = unix.Close(pfd) }()
-	if err := makeServiceDir(pfd, filepath.Base(m.o.StateDir), m.acct); err != nil {
+	if err := makeServiceDir(pfd, filepath.Base(m.o.StateDir), m.acct, m.h.Crash); err != nil {
 		return err
 	}
 	return m.h.RunRoot(m.o.Stdout, m.o.Stderr, m.releaseBin(), "internal", "migrate-access-db",
@@ -1496,6 +1595,18 @@ func (m *Migrator) start() error {
 	if err := m.h.Restorecon(false, unit); err != nil {
 		return err
 	}
+	// From the first unmask on, a failure stops lens.service and masks it
+	// again: until the journal is retired neither a reboot nor lens start
+	// may bring up a Lens the migration has not finished with. Resume masks
+	// and unmasks the rest again.
+	fail := func(err error) error {
+		_, _ = m.h.Systemctl("stop", "--", lensUnit)
+		if _, merr := m.h.Systemctl("mask", "--", lensUnit); merr != nil {
+			err = fmt.Errorf("%w; masking lens.service again failed too: %w", err, merr)
+		}
+		_, _ = m.h.Systemctl("daemon-reload")
+		return err
+	}
 	// Undo the stop and clear as recorded: unmask what was not masked
 	// before (firecrawl, retired from Lens, stays masked), linger, crond and
 	// atd, the user manager.
@@ -1504,14 +1615,14 @@ func (m *Migrator) start() error {
 			continue
 		}
 		if _, err := m.h.Systemctl("unmask", "--", u.Name); err != nil {
-			return fmt.Errorf("could not unmask %s: %w", u.Name, err)
+			return fail(fmt.Errorf("could not unmask %s: %w", u.Name, err))
 		}
 	}
 	if _, err := m.h.Systemctl("daemon-reload"); err != nil {
-		return err
+		return fail(err)
 	}
 	if _, err := m.h.Systemctl("enable", "--", lensUnit); err != nil {
-		return err
+		return fail(err)
 	}
 	if m.j.Linger {
 		if _, err := m.h.Loginctl("enable-linger", "--", m.o.User); err != nil {
@@ -1534,11 +1645,10 @@ func (m *Migrator) start() error {
 		m.warn("podman system migrate as %s: %v", m.o.User, err)
 	}
 	if _, err := m.h.Systemctl("start", "--", lensUnit); err != nil {
-		return fmt.Errorf("lens.service did not start: %w", err)
+		return fail(fmt.Errorf("lens.service did not start: %w", err))
 	}
 	if !m.h.Health() {
-		_, _ = m.h.Systemctl("stop", "--", lensUnit)
-		return errors.New("lens.service did not answer /health; it is stopped again (lens logs)")
+		return fail(errors.New("lens.service did not answer /health; it is stopped and masked again (lens logs)"))
 	}
 	return nil
 }

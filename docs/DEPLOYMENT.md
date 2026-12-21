@@ -912,14 +912,20 @@ What it does, in order (each step is recorded in a root-only journal,
    missing service account, a binary or tag that is not the release's, a tag
    without the layout-2 marker, a held deploy lock, and any mount on the home,
    a rollback tree or `/var/lib/lens` other than the service's own FUSE mounts
-   (those are detached in step 2). Leftovers of an earlier attempt are removed
-   when they are root's all the way down, and refused otherwise.
+   (those are detached in step 2). It reads `.env` and `.env.shared` as the
+   service with the staged release and refuses a database setting
+   (`LENS_ACCESS_DB`, `LENS_API_TOKEN_DB`) that resolves under the home
+   outside `managed-files/`, which would be left in a retired tree: move that
+   database into `managed-files/` as `lens`, point the setting there, restart
+   Lens and run `migrate-layout --tag` again. Leftovers of an earlier attempt
+   are removed when they are root's all the way down, and refused otherwise.
 2. **Stop and clear the service account**: `lens.service`, `firecrawl.service`,
    `crond`, `atd` and `user@<uid>` masked and stopped (crond and atd are
-   restarted at the end), linger off, the account's crontab and `at` jobs
-   moved to `/var/spool/.lens-retired/<stamp>/` (not restored), its
-   sessions ended, every process of it and of its subuid range killed, and
-   its FUSE mounts under the home detached. From here on nothing of `lens`
+   restarted at the end), linger off, its sessions ended, every process of it
+   and of its subuid range killed, its FUSE mounts under the home detached,
+   and only then, with nothing of it left to run `crontab` or `at`, the
+   account's crontab and `at` jobs moved to `/var/spool/.lens-retired/<stamp>/`
+   (not restored). From here on nothing of `lens`
    runs until step 10.
 3. **Swap**: the new home and the old one exchange names in one
    `RENAME_EXCHANGE`; the old home becomes `/opt/lens.legacy-<stamp>`.
@@ -929,7 +935,9 @@ What it does, in order (each step is recorded in a root-only journal,
 5. **Carry**: `managed-files/`, `data/`, `.local/`, `.config/` and `.cache/`
    are moved from the old home by rename (never copied or re-owned), but only
    when the service account owns them; anything else (a symlink, a root-owned
-   directory) stays behind and an empty one is made.
+   directory) stays behind and an empty one is made (under a temporary name,
+   given to the service, then renamed into place, so an interruption never
+   leaves a root-owned one).
 6. **Configuration**: `.env` and `config.json` are read as the service (a
    root-written `.env`, root 0600 with one link, root reads itself through
    the pinned old home), filtered to the keys and fields Lens uses
@@ -937,7 +945,11 @@ What it does, in order (each step is recorded in a root-only journal,
    elsewhere are dropped) and written `root:lens 0640`. What was dropped is
    listed by name, never value, in `/opt/lens/.env.rejected` (root 0600).
    With no usable `.env` it stops: write one with `sudo lens env edit`, then
-   resume.
+   resume. A database setting that has come to point into the old home
+   since preflight stops it with the way on: move the database as `lens` into
+   `/opt/lens/managed-files/`, write the file with the setting pointing there
+   (`sudo lens env edit` for `.env`, `sudo env KEY=<path> lens env set
+   /opt/lens/.env.shared KEY` for `.env.shared`), then resume.
 7. **Legacy CLI files**: the old home's top-level `input.csv`, `output.csv`,
    `progress.json` and `*.log` (what `lens run` left in its working
    directory) are copied as the service into `managed-files/legacy-cli/`.
@@ -950,7 +962,9 @@ What it does, in order (each step is recorded in a root-only journal,
 10. **Start**: the layout-2 unit installed in `/usr/local/lib/systemd/system`
     (the old `/etc/systemd/system/lens.service` is kept in the journal and
     removed), units unmasked, linger back on, `podman system migrate` as the
-    service when podman is set up, and Lens started and health-checked.
+    service when podman is set up, and Lens started and health-checked. If
+    it does not start or answer, `lens.service` is stopped and masked again,
+    so neither a reboot nor `lens start` brings it up before `--resume`.
 
 **If it stops** (a refusal, a crash, a power cut, a failed health check),
 Lens stays stopped. Fix what it says and run the same binary again with
@@ -961,7 +975,8 @@ journal recorded by inode (done when the moved inode is at its destination,
 not started when it is still at its source), and carries on from the next
 step. Once step 2 has finished the box never goes back to the old layout;
 running `migrate-layout` without `--resume` while a journal exists is
-refused.
+refused, and so are `lens update`, `lens rebuild`, `lens rollback` and
+`bootstrap.sh`, which could replace or prune the release the journal names.
 
 Afterwards:
 

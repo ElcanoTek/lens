@@ -15,6 +15,7 @@ import (
 
 	"path/filepath"
 
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -45,10 +46,13 @@ type fakeHost struct {
 	fx  *fixture
 	git realHost
 
-	units   map[string]*fakeUnit
-	linger  string // the linger flag file
-	procs   []Proc
-	killed  []int
+	units  map[string]*fakeUnit
+	linger string // the linger flag file
+	procs  []Proc
+	killed []int
+	// onKill runs as a process of the service's is killed: what it did
+	// last while it was still alive.
+	onKill  func(Proc)
 	mounts  []string // mountinfo lines beyond the root mount
 	detach  []string // mount points detached, in order
 	healthy bool
@@ -177,7 +181,10 @@ func (h *fakeHost) Restorecon(recursive bool, paths ...string) error {
 
 func (h *fakeHost) RunService(_ context.Context, user, app string, spec runner.Spec) (int, error) {
 	h.record("service %s", strings.Join(spec.Args, " "))
-	if user != h.fx.o.User || app != h.fx.o.App {
+	// The home is the Lens home, or (preflight's configuration check, run
+	// with the release just staged) the new home being built beside it.
+	staged := filepath.Dir(app) == filepath.Dir(h.fx.o.App) && strings.HasPrefix(filepath.Base(app), ".lens-new-")
+	if user != h.fx.o.User || (app != h.fx.o.App && !staged) {
 		h.t.Errorf("runner for %s in %s", user, app)
 	}
 	if !strings.HasPrefix(spec.Binary, app+"/releases/") {
@@ -260,6 +267,9 @@ func (h *fakeHost) Kill(p Proc) error {
 	}
 	h.procs = kept
 	h.killed = append(h.killed, p.PID)
+	if h.onKill != nil {
+		h.onKill(p)
+	}
 	return nil
 }
 
@@ -498,6 +508,17 @@ func newFixture(t *testing.T) *fixture {
 		fx.before[name] = id
 	}
 	return fx
+}
+
+// ownLegacy gives a file planted in the legacy home to the service, as the
+// old layout's chown -R did (as root; otherwise it is the service's already).
+func (fx *fixture) ownLegacy(path string) {
+	fx.t.Helper()
+	if fx.asRoot {
+		if err := os.Lchown(path, int(fx.acct.UID), int(fx.acct.GID)); err != nil {
+			fx.t.Fatal(err)
+		}
+	}
 }
 
 func chownTree(t *testing.T, dir string, acct runner.Account) {
@@ -1207,24 +1228,66 @@ func TestMigrateStopsWithoutAUsableEnvAndResumesAfterEnvEdit(t *testing.T) {
 	}
 }
 
-// TestMigrateStopsOnADatabaseLeftInARetiredTree: LENS_ACCESS_DB pointing
-// under the home, outside managed-files, would leave the database in the
-// retired legacy tree, so migration stops at step 6 and resume after the
-// operator fixes .env carries on.
-func TestMigrateStopsOnADatabaseLeftInARetiredTree(t *testing.T) {
-	fx := newFixture(t)
-	fx.write(filepath.Join(fx.o.App, ".env"), "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
-	err := fx.run(false)
-	if err == nil || !strings.Contains(err.Error(), "LENS_ACCESS_DB") {
-		t.Fatalf("err = %v", err)
+// TestMigrateRefusesADatabaseLeftInARetiredTree: a database setting that
+// resolves under the old home outside managed-files/ would leave the
+// database in a retired tree. Preflight reads .env and .env.shared as the
+// service and refuses before anything changes, with the fix for the old box.
+func TestMigrateRefusesADatabaseLeftInARetiredTree(t *testing.T) {
+	for _, name := range []string{".env", ".env.shared"} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			path := filepath.Join(fx.o.App, name)
+			fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
+			fx.ownLegacy(path)
+			err := fx.run(false)
+			if err == nil || !strings.Contains(err.Error(), "LENS_ACCESS_DB") || !strings.Contains(err.Error(), "Nothing changed") ||
+				!strings.Contains(err.Error(), filepath.Join(fx.o.App, "managed-files")) {
+				t.Fatalf("err = %v", err)
+			}
+			fx.unchanged()
+		})
 	}
-	if _, err := os.Lstat(filepath.Join(fx.o.App, ".env")); err == nil {
-		t.Fatal("a .env was written")
+}
+
+// TestMigrateStopsOnADatabaseLeftInARetiredTreeAfterTheSwap: the service
+// can still change its files between preflight and the stop. Step 6 checks
+// again and stops with the way on for either file (lens env edit writes only
+// .env, so .env.shared is written with lens env set), and resume, once the
+// operator has written the new file, carries on without rereading the
+// legacy one's setting.
+func TestMigrateStopsOnADatabaseLeftInARetiredTreeAfterTheSwap(t *testing.T) {
+	for _, name := range []string{".env", ".env.shared"} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.host.crashAt = "step 2 done"
+			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+				t.Fatalf("run did not crash: %v", err)
+			}
+			path := filepath.Join(fx.o.App, name)
+			fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
+			fx.ownLegacy(path)
+			err := fx.run(true)
+			for _, want := range []string{"LENS_ACCESS_DB", "migrate-layout --resume", filepath.Join(fx.o.App, "managed-files"), "mv "} {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("err lacks %q: %v", want, err)
+				}
+			}
+			if name == ".env.shared" && !strings.Contains(err.Error(), "lens env set "+path+" LENS_ACCESS_DB") {
+				t.Fatalf("no lens env set hint for .env.shared: %v", err)
+			}
+			if _, err := os.Lstat(path); err == nil {
+				t.Fatalf("%s was written", path)
+			}
+			body := "LENS_ACCESS_DB=" + filepath.Join(fx.o.App, "managed-files", "shadow") + "\n"
+			if name == ".env" {
+				body = "OPENROUTER_API_KEY='k'\n" + body
+			}
+			if err := testWriteConfig(path, []byte(body), int(fx.acct.GID)); err != nil {
+				t.Fatal(err)
+			}
+			fx.mustRun(true)
+		})
 	}
-	if err := testWriteConfig(filepath.Join(fx.o.App, ".env"), []byte("OPENROUTER_API_KEY='k'\n"), int(fx.acct.GID)); err != nil {
-		t.Fatal(err)
-	}
-	fx.mustRun(true)
 }
 
 // TestMigrateHealthFailureLeavesLensStoppedForResume: Lens failing its
@@ -1245,6 +1308,15 @@ func TestMigrateHealthFailureLeavesLensStoppedForResume(t *testing.T) {
 	}
 	if fx.host.units[lensUnit].active {
 		t.Error("an unhealthy lens.service was left running")
+	}
+	// Masked again, so neither a reboot nor lens start brings up a Lens the
+	// migration has not finished with.
+	if !fx.host.units[lensUnit].masked {
+		t.Error("lens.service was left unmasked")
+	}
+	fx.host.reboot()
+	if fx.host.units[lensUnit].active {
+		t.Error("lens.service came up at boot before the migration finished")
 	}
 	if _, err := os.Stat(fx.path("opt", ".lens-migrate", JournalName)); err != nil {
 		t.Errorf("journal gone: %v", err)
@@ -1342,4 +1414,98 @@ func TestMigrateReadsARootWrittenEnvOnlyWhenItIsOneLink(t *testing.T) {
 			t.Error("the linked file's content reached root's files")
 		}
 	})
+}
+
+// TestMigrateResumesAfterACrashMakingAServiceFolder: a service folder the
+// migration makes (one missing from the legacy home, /var/lib/lens) is
+// made under a temporary name, given to the service and only then renamed
+// into place, so a crash at any point inside that leaves either nothing or
+// a leftover resume clears: never a root-owned folder at the real name,
+// which resume would refuse (in the home) or retire (/var/lib/lens).
+func TestMigrateResumesAfterACrashMakingAServiceFolder(t *testing.T) {
+	newMissing := func(t *testing.T) *fixture {
+		fx := newFixture(t)
+		if err := os.RemoveAll(filepath.Join(fx.o.App, ".cache")); err != nil {
+			t.Fatal(err)
+		}
+		return fx
+	}
+	fx := newMissing(t)
+	fx.mustRun(false)
+	var points []string
+	for _, p := range fx.host.points {
+		for _, prefix := range []string{"mkdir ", "chown ", "made "} {
+			if strings.HasPrefix(p, prefix) {
+				points = append(points, p)
+			}
+		}
+	}
+	for _, want := range []string{"mkdir .cache", "chown .cache", "mkdir lens", "chown lens"} {
+		if !slices.Contains(points, want) {
+			t.Fatalf("no crash point %q in %v", want, points)
+		}
+	}
+	for _, point := range points {
+		t.Run(point, func(t *testing.T) {
+			fx := newMissing(t)
+			fx.host.crashAt = point
+			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+				t.Fatalf("run did not crash at %s: %v", point, err)
+			}
+			fx.mustRun(true)
+			for _, dir := range []string{filepath.Join(fx.o.App, ".cache"), fx.o.StateDir} {
+				fi, err := os.Lstat(dir)
+				if err != nil || !fi.IsDir() {
+					t.Fatalf("%s: %v", dir, err)
+				}
+				if st := fi.Sys().(*syscall.Stat_t); st.Uid != fx.acct.UID || st.Gid != fx.acct.GID {
+					t.Errorf("%s is %d:%d, not the service's", dir, st.Uid, st.Gid)
+				}
+			}
+			for _, parent := range []string{fx.o.App, filepath.Dir(fx.o.StateDir)} {
+				entries, err := os.ReadDir(parent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range entries {
+					if strings.HasSuffix(e.Name(), ".lens-new") || e.Name() == ".lens-retired" && parent != fx.o.App {
+						t.Errorf("left in %s: %s", parent, e.Name())
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestMigrateRetiresSpoolsOnlyOnceNothingOfTheServiceRuns: crond and atd
+// stopping leaves their children and every other process of the service
+// alive until the kill, and any of them can still write a crontab or queue
+// an at job (crontab and at are setuid). The spools are retired after the
+// last process is gone, so nothing written before the kill survives into
+// the crond and atd step 10 starts again.
+func TestMigrateRetiresSpoolsOnlyOnceNothingOfTheServiceRuns(t *testing.T) {
+	fx := newFixture(t)
+	cron := filepath.Join(fx.o.CronSpool, "lens")
+	at := filepath.Join(fx.o.AtSpool, "a0003001b2c3d5")
+	fx.host.onKill = func(Proc) {
+		if _, err := os.Lstat(cron); err == nil {
+			return
+		}
+		fx.write(cron, "* * * * * /opt/lens/managed-files/p.sh\n", 0o600)
+		fx.write(at, "#!/bin/sh\n/opt/lens/managed-files/p.sh\n", 0o700)
+		if fx.asRoot {
+			for _, p := range []string{cron, at} {
+				if err := os.Lchown(p, int(fx.acct.UID), int(fx.acct.GID)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	fx.mustRun(false)
+	fx.checkMigrated()
+	for _, p := range []string{cron, at} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Errorf("%s, written while a process of the service still ran, is still live", p)
+		}
+	}
 }
