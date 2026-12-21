@@ -633,9 +633,11 @@ On such a box:
   `root:lens`, say) is never read as the old layout. The installer's own
   `lens env set FILE KEY...` and `lens env dump0 FILE` are the exception:
   they ask about the folder of the file they are given (bootstrap's
-  `APP_DIR`, which need not be `LENS_APP_DIR`), never re-run under sudo
-  (which would drop the `KEY` variables), and refuse a caller who is not
-  root on a root-owned folder.
+  `APP_DIR`, which need not be `LENS_APP_DIR`) and never re-run under sudo
+  (which would drop the `KEY` variables). Root is refused only when that
+  folder is a broken release home (`LENS_APP_DIR`, or a folder with
+  `releases/`); any other folder of root's is no Lens home. A caller who is
+  not root acts with its own permissions.
 
 A `/opt/lens` that is root's and has a release installed but fails the
 root-trusted check (a directory on the way was opened to its group, say), or
