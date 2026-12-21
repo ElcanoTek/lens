@@ -114,12 +114,31 @@ func hasControl(s string) bool {
 	return false
 }
 
+// parseEnv reads a .env as Lens does (dotenv, no interpolation) and fails
+// on a statement dotenv skipped: like python-dotenv it drops a line it
+// cannot parse with no error (an unclosed quote swallows the lines after
+// it), so a broken file would be carried, or accepted, with settings
+// silently missing. The error names the line, never its text, which may
+// hold a secret.
+func parseEnv(raw []byte) ([]dotenv.Pair, error) {
+	pairs, err := dotenv.Values(bytes.NewReader(raw), false)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range dotenv.ParseBindings(string(raw)) {
+		if b.Error {
+			return nil, fmt.Errorf("line %d does not parse", b.Original.Line)
+		}
+	}
+	return pairs, nil
+}
+
 // env filters a legacy .env (data, read as text, never run): only
 // CarriedEnvKeys, only values without control characters, and the database
 // paths resolved against the Lens home (dbPath). It fails when a database
 // path names a place under the home that migration retires.
 func (f envFilter) env(name string, raw []byte) (filtered, error) {
-	pairs, err := dotenv.Values(bytes.NewReader(raw), false)
+	pairs, err := parseEnv(raw)
 	if err != nil {
 		return filtered{}, fmt.Errorf("%s does not parse: %w", name, err)
 	}

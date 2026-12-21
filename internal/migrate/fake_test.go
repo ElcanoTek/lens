@@ -1607,6 +1607,11 @@ func TestMigratePreflightRefusesWhatStep6CouldNotCarry(t *testing.T) {
 		{"invalid UTF-8 in .env", ".env", "OPENROUTER_API_KEY=k\n# caf\xe9\n", "does not parse"},
 		{"unwritable value", ".env", "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=\"/srv/it's\\\\x/access.db\"\n", "cannot write it"},
 		{"unwritable value in .env.shared", ".env.shared", "SCRAPER_VERBOSE=\"it's $x\"\n", "cannot write it"},
+		// dotenv skips a statement it cannot parse without an error (an
+		// unclosed quote swallows the lines after it), so this is refused
+		// by line, not carried with the settings missing.
+		{"unclosed quote in .env", ".env", "OPENROUTER_API_KEY=k\nAUTH_SIGNING_PUBKEY='abc\nSCRAPER_VERBOSE=1\n", "line 2 does not parse"},
+		{"unclosed quote in .env.shared", ".env.shared", "SCRAPER_VERBOSE=\"1\n", "line 1 does not parse"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1685,4 +1690,63 @@ func TestMigrateResumeTurnsOffALingerTurnedOnSinceTheFirstRun(t *testing.T) {
 	if _, err := os.Lstat(fx.host.linger); err == nil {
 		t.Error("linger is on; it was off before the migration")
 	}
+}
+
+// TestMigrateResumeRefusesAnOperatorEnvThatDoesNotParse: a .env the
+// operator wrote with lens env edit after step 6 stopped is checked before
+// resume carries on, a statement the parser skips included: systemd would
+// start Lens without that setting.
+func TestMigrateResumeRefusesAnOperatorEnvThatDoesNotParse(t *testing.T) {
+	fx := newFixture(t)
+	fx.host.crashAt = "step 2 done"
+	if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+		t.Fatalf("run did not crash: %v", err)
+	}
+	path := filepath.Join(fx.o.App, ".env")
+	fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
+	fx.ownLegacy(path)
+	if err := fx.run(true); err == nil || !strings.Contains(err.Error(), "LENS_ACCESS_DB") {
+		t.Fatalf("resume did not stop at step 6: %v", err)
+	}
+	if err := testWriteConfig(path, []byte("OPENROUTER_API_KEY='k\nLENS_ACCESS_DB=/var/lib/lens/access.db\n"), int(fx.acct.GID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.run(true); err == nil || !strings.Contains(err.Error(), "line 1 does not parse") || !strings.Contains(err.Error(), "lens env edit") {
+		t.Fatalf("resume took a .env that does not parse: %v", err)
+	}
+	if err := testWriteConfig(path, []byte("OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB=/var/lib/lens/access.db\n"), int(fx.acct.GID)); err != nil {
+		t.Fatal(err)
+	}
+	fx.mustRun(true)
+}
+
+// TestMigratePreflightRefusesAServiceMountOverWhatItReads: preflight reads
+// the home itself, .env and .env.shared as root before step 2 detaches the
+// service's FUSE mounts, so a mount of the service's there would have its
+// own daemon answer root (hang, fail, or fake a root-written .env). It is
+// refused, by its path, with nothing changed. A mount inside one of the
+// service's carried folders (podman's storage, managed-files) is not read
+// by root and is detached in step 2, as before.
+func TestMigratePreflightRefusesAServiceMountOverWhatItReads(t *testing.T) {
+	for _, rel := range []string{"", ".env", ".env.shared", "config.json", "bin"} {
+		t.Run("/"+rel, func(t *testing.T) {
+			fx := newFixture(t)
+			point := filepath.Join(fx.o.App, rel)
+			fx.host.mounts = []string{fuseLine(1, point, fx.acct.UID)}
+			err := fx.run(false)
+			if err == nil || !strings.Contains(err.Error(), "FUSE mounts cover what migration reads") ||
+				!strings.Contains(err.Error(), "("+point+")") || !strings.Contains(err.Error(), "nothing changed") {
+				t.Fatalf("err = %v", err)
+			}
+			fx.unchanged()
+		})
+	}
+	t.Run("inside a carried folder", func(t *testing.T) {
+		fx := newFixture(t)
+		point := filepath.Join(fx.o.App, ".local", "share", "containers", "storage", "overlay", "x", "merged")
+		fx.mkdir(point)
+		fx.host.mounts = []string{fuseLine(1, point, fx.acct.UID), fuseLine(2, filepath.Join(fx.o.App, "managed-files"), fx.acct.UID)}
+		fx.mustRun(false)
+		fx.checkMigrated()
+	})
 }

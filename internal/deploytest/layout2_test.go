@@ -1045,6 +1045,51 @@ func TestUpdateToTheTagOfASourceBuiltCommitSwitchesToTheSignedRelease(t *testing
 	b.assertOn(t, tag, sha)
 }
 
+// A signed release update on the release folders, the one an old-layout
+// test covered before migrate-layout made that path unreachable: it never
+// runs Go or make, and an automatic update refuses a latest release older
+// than the one the box runs (lens_release_older) before the service stops,
+// while naming that release with --tag rolls back to it.
+func TestASignedReleaseUpdateNeedsNoGoAndRefusesAnAutomaticDowngrade(t *testing.T) {
+	b := newL2Box(t)
+	requireTools(t, "sha256sum", "awk")
+	const older, newer = "v2026.12.20.1", "v2026.12.20.2"
+	f := newReleaseFixture(t, newer, strings.Repeat("0", 40))
+	write(t, filepath.Join(b.origin, "scripts/cosign.lock"), readFile(t, filepath.Join(f.root, "scripts/cosign.lock")), 0o644)
+	sha1 := b.commit(t, "release 1, with the fixture's cosign pinned")
+	b.git(t, b.origin, "tag", older)
+	sha2 := b.commit(t, "release 2")
+	b.git(t, b.origin, "tag", newer)
+	mustOK(t, "bootstrap from source", b.bootstrap(t, b.origin))
+	for _, tool := range []string{"go", "make"} {
+		stub(t, b.stubs, tool, "echo '"+tool+" must not run for a signed release' >&2; exit 1")
+	}
+	// The release binary reports its version, as a published one does.
+	binary := func(tag, sha string) []byte {
+		return []byte(strings.NewReplacer("lens test (@COMMIT@)", "lens "+strings.TrimPrefix(tag, "v")+" ("+sha+")",
+			"@COMMIT@", sha, "@REAL@", b.real).Replace(l2Lens))
+	}
+	kv := append(f.env(), "LENS_FROM_SOURCE=0", "LENS_DEPLOY_TMP="+filepath.Join(b.dir, "deploy-tmp"))
+
+	f.update(func(f *releaseFixture) { f.tag, f.commit, f.layout, f.binaryBody = newer, sha2, 2, binary(newer, sha2) })
+	mustOK(t, "signed update to the latest release", b.update(t, kv...))
+	b.assertOn(t, newer, sha2)
+
+	f.update(func(f *releaseFixture) { f.tag, f.commit, f.binaryBody = older, sha1, binary(older, sha1) })
+	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	r := b.update(t, kv...)
+	if r.code == 0 || !strings.Contains(r.stderr, "refusing automatic downgrade from 2026.12.20.2 to older release "+older) {
+		t.Fatalf("an automatic update to an older latest release was not refused (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops {
+		t.Fatalf("the refused downgrade stopped the service (%d stops, was %d)", got, stops)
+	}
+	b.assertOn(t, newer, sha2)
+
+	mustOK(t, "update --tag "+older, b.update(t, append(kv, "LENS_UPDATE_TAG="+older)...))
+	b.assertOn(t, older, sha1)
+}
+
 // A bootstrap re-run that reuses the root-only clone first brings it to
 // origin's default branch, as a fresh clone is, so root runs the newest
 // bootstrap.sh, not the one the last install or update left checked out.

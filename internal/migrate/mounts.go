@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -144,6 +145,32 @@ func guardedMounts(mounts []Mount, app, src, state string, ids serviceIDs) error
 		sort.Strings(bad)
 		return fmt.Errorf("these mounts are where migration moves the Lens home, its clone or its state: %s; "+
 			"move the data off them (or unmount them) first, nothing changed", strings.Join(bad, ", "))
+	}
+	return nil
+}
+
+// readThroughMounts refuses the service's FUSE mounts over what preflight
+// reads as root: the home itself and its top-level names other than the
+// service's carried folders (.env, .env.shared and the rest). Preflight runs
+// before step 2 stops the service and detaches its mounts, so through such a
+// mount the service's own daemon would answer root: hang the read, fail it,
+// or serve a .env that looks root-written. A mount inside a carried folder
+// (podman's storage under .local, managed-files) is not read by root and is
+// detached in step 2.
+func readThroughMounts(mounts []Mount, app string, ids serviceIDs) error {
+	var bad []string
+	for _, m := range mounts {
+		if !ids.serviceFUSE(m) {
+			continue
+		}
+		if m.Point == app || (filepath.Dir(m.Point) == app && !slices.Contains(carried, filepath.Base(m.Point))) {
+			bad = append(bad, m.Point)
+		}
+	}
+	if len(bad) > 0 {
+		sort.Strings(bad)
+		return fmt.Errorf("the service's FUSE mounts cover what migration reads before it stops the service (%s): "+
+			"unmount them first (fusermount -u PATH, as the service account), nothing changed", strings.Join(bad, ", "))
 	}
 	return nil
 }

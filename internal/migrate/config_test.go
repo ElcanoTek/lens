@@ -133,6 +133,21 @@ func TestEnvLineRefusesWhatAReaderEndsALineAt(t *testing.T) {
 	}
 }
 
+// TestEnvFilterRefusesAStatementTheParserSkips: dotenv drops a statement
+// it cannot parse with no error; the filter fails on it by line number (the
+// text itself may hold a secret), whatever the key.
+func TestEnvFilterRefusesAStatementTheParserSkips(t *testing.T) {
+	for _, body := range []string{
+		"OPENROUTER_API_KEY=k\nLD_PRELOAD='/x\n",
+		"OPENROUTER_API_KEY=k\nNOT A=STATEMENT\n",
+	} {
+		_, err := envFilter{app: "/opt/lens"}.env(".env", []byte(body))
+		if err == nil || !strings.Contains(err.Error(), ".env does not parse: line 2 does not parse") || strings.Contains(err.Error(), "/x") {
+			t.Errorf("%q: err %v", body, err)
+		}
+	}
+}
+
 func TestEnvFilterDatabasePaths(t *testing.T) {
 	cases := []struct{ key, value, want, err string }{
 		{"LENS_ACCESS_DB", "data/access.db", "/opt/lens/data/access.db", ""},

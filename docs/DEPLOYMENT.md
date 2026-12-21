@@ -931,11 +931,16 @@ What it does, in order (each step is recorded in a root-only journal,
    missing service account, a binary or tag that is not the release's, a tag
    without the layout-2 marker, a held deploy lock, and any mount on the home,
    a rollback tree or `/var/lib/lens` other than the service's own FUSE mounts
-   (those are detached in step 2), named as spelled or with `/opt`'s and
+   (those are detached in step 2), and a FUSE mount of the service's on the
+   home itself or on one of its top-level names outside `managed-files/`,
+   `data/`, `.local/`, `.config/` and `.cache/` (preflight reads the home and
+   `.env` as root before step 2, and through such a mount the service's own
+   daemon would answer; unmount it first), named as spelled or with `/opt`'s and
    `/var/lib`'s root-owned symlinks resolved, as `/proc/self/mountinfo` names
    them. It reads `.env` and `.env.shared` as the service with the staged
    release and runs step 6's filter on them, refusing a file that does not
-   parse, a value step 6 cannot write (below), and a database setting
+   parse (by line, including a statement Lens's `.env` reader would skip, such
+   as an unclosed quote, which would otherwise drop settings silently), a value step 6 cannot write (below), and a database setting
    (`LENS_ACCESS_DB`, `LENS_API_TOKEN_DB`) that resolves under the home
    outside `managed-files/`, which would be left in a retired tree: move that
    database into `managed-files/` as `lens`, point the setting there, restart

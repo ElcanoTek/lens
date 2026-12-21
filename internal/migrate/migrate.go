@@ -73,7 +73,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/ElcanoTek/lens/internal/dotenv"
 	"github.com/ElcanoTek/lens/internal/release"
 	"github.com/ElcanoTek/lens/internal/runner"
 )
@@ -361,6 +360,9 @@ func (m *Migrator) preflight() error {
 	}
 	for _, set := range [][]string{spelled, resolved} {
 		if err := guardedMounts(mounts, set[0], set[1], set[2], m.ids); err != nil {
+			return err
+		}
+		if err := readThroughMounts(mounts, set[0], m.ids); err != nil {
 			return err
 		}
 	}
@@ -1439,7 +1441,7 @@ func (m *Migrator) configure() error {
 				if err != nil {
 					return err
 				}
-				if _, err := dotenv.Values(bytes.NewReader(raw), false); err != nil {
+				if _, err := parseEnv(raw); err != nil {
 					return fmt.Errorf("%s does not parse: %w; fix it with: sudo lens env edit", dst, err)
 				}
 			}
@@ -1532,6 +1534,15 @@ func (m *Migrator) readConfigAt(dirFD int, dir, name, bin, home string) (data []
 		}
 		if !rootWritten(again, m.h.RootUID()) || again.Ino != st.Ino || again.Dev != st.Dev {
 			return nil, false, "it changed while being read", nil
+		}
+		// A FUSE file can claim any owner (the service's daemon would be
+		// answering): never root-written.
+		var fs unix.Statfs_t
+		if err := unix.Fstatfs(fd, &fs); err != nil {
+			return nil, false, "", err
+		}
+		if fs.Type == unix.FUSE_SUPER_MAGIC {
+			return nil, false, "it is on FUSE", nil
 		}
 		raw, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
 		if err != nil {

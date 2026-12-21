@@ -399,6 +399,38 @@ bin="$(lens_release_fetch %q "$tag" %q %q %q)"
 	}
 }
 
+// TestLensReleaseOlder: update's automatic downgrade check. TAG is older
+// than the VERSION a lens binary reports; a source build past a tag
+// (<version>+<n>.g<sha>, scripts/version.sh describe) is newer than that
+// tag, and an unstamped version (dev, test, git describe's own form)
+// compares as nothing, so it is never a downgrade.
+func TestLensReleaseOlder(t *testing.T) {
+	requireTools(t, "sort")
+	cases := []struct {
+		tag, version string
+		older        bool
+	}{
+		{"v2026.12.20.1", "2026.12.20.2", true},
+		{"v2026.12.19.9", "2026.12.20.1", true},
+		{"v2026.12.20.9", "2026.12.20.10", true},
+		{"v2026.12.20.1", "2026.12.20.1+2.gdeadbeef0000", true},
+		{"v2026.12.20.1", "2026.12.20.1", false},
+		{"v2026.12.20.2", "2026.12.20.1", false},
+		{"v2026.12.20.10", "2026.12.20.9", false},
+		{"v2026.12.20.2", "2026.12.20.1+3.gdeadbeef0000", false},
+		{"v2026.12.20.1", "2026.12.20.1+0.gdeadbeef0000", false},
+		{"v2026.12.20.1", "dev+gdeadbeef0000", false},
+		{"v2026.12.20.1", "test", false},
+		{"v2026.12.20.1", "v2026.12.20.1-2-gdeadbeef0000", false},
+	}
+	for _, c := range cases {
+		r := bash(t, `. "$1"; lens_release_older "$2" "$3"`, []string{filepath.Join(repo(t), "scripts/lib/release.sh"), c.tag, c.version})
+		if got := r.code == 0; got != c.older {
+			t.Errorf("lens_release_older %s %s = %v, want %v (%s)", c.tag, c.version, got, c.older, r.stderr)
+		}
+	}
+}
+
 func TestReleaseWorkflowContract(t *testing.T) {
 	wf := read(t, ".github/workflows/release.yml")
 	for _, want := range []string{
