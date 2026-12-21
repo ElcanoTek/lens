@@ -546,6 +546,23 @@ const maxGitConfig = 1 << 20
 // gitParseTimeout bounds the git that parses a config for gitConfigNames.
 const gitParseTimeout = 30 * time.Second
 
+// gitPath is where the trust check looks for git: the fixed system folders,
+// never the PATH its caller (root, under sudo or a shell) runs with, so
+// what parses a checkout's config as root is the system's git. (A variable
+// only so a test can stand for a box without git.)
+var gitPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// systemGit is git from gitPath's folders.
+func systemGit() (string, error) {
+	for _, dir := range filepath.SplitList(gitPath) {
+		p := filepath.Join(dir, "git")
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("git: not found in %s", gitPath)
+}
+
 // gitConfigNames returns the names of the variables a git config file sets,
 // in git's own spelling (section lowercased). git does the parsing: the
 // format has quoted subsection names, escapes and several section headers
@@ -555,13 +572,13 @@ const gitParseTimeout = 30 * time.Second
 // no system or global config is read. An error (git missing, a file git
 // cannot parse) is returned, and the caller fails closed.
 var gitConfigNames = func(data []byte) ([]string, error) {
-	git, err := exec.LookPath("git")
+	git, err := systemGit()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), gitParseTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, git, "config", "--file", "-", "--no-includes", "--null", "--name-only", "--list") //nolint:gosec // git from root's PATH, fixed argv; the config goes in on stdin, never as an argument
+	cmd := exec.CommandContext(ctx, git, "config", "--file", "-", "--no-includes", "--null", "--name-only", "--list") //nolint:gosec // git from the fixed system path, fixed argv; the config goes in on stdin, never as an argument
 	cmd.Dir = "/"
 	cmd.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME=/nonexistent", "LC_ALL=C"}
 	cmd.Stdin = bytes.NewReader(data)

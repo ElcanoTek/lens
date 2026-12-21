@@ -266,13 +266,12 @@ case "$*" in
       : > "`+b.caddyState()+`.killed"; kill -TERM "$PPID"
     fi ;;
 esac`)
-	// sha256sum fails without output when STUB_SHA256_FAIL is set.
-	realSHA, err := exec.LookPath("sha256sum")
-	if err != nil {
-		t.Skip("needs sha256sum")
-	}
-	stub(t, b.stubs, "sha256sum", `[ -z "$STUB_SHA256_FAIL" ] || exit 1
+	// sha256sum fails without output when STUB_SHA256_FAIL is set; the tests
+	// that set it ask for a real one themselves (requireTools).
+	if realSHA, err := exec.LookPath("sha256sum"); err == nil {
+		stub(t, b.stubs, "sha256sum", `[ -z "$STUB_SHA256_FAIL" ] || exit 1
 exec "`+realSHA+`" "$@"`)
+	}
 	// caddy validate passes unless STUB_CADDY_INVALID. Installed, but the
 	// update only reaches it on a box with a Caddyfile (b.withCaddyfile).
 	stub(t, b.stubs, "caddy", `echo "$*" >> "`+b.caddyLog+`"

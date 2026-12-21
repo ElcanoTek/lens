@@ -103,15 +103,54 @@ type realHost struct {
 	fileProtocol bool
 }
 
-// systemPath is the PATH root's tools run with, whatever the caller's.
+// systemPath is the PATH root's tools are found in and run with, whatever
+// the caller's.
 const systemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+// systemEnv is the whole environment root's tools run with: nothing of the
+// caller's (sudo's or a shell's) reaches them.
+func systemEnv() []string {
+	return []string{"PATH=" + systemPath, "HOME=/root", "LANG=C.UTF-8"}
+}
+
+// systemTool is name found in systemPath's folders only, never the caller's
+// PATH: exec.Command would look name up in the PATH migration was started
+// with before any environment of the child's applies.
+func systemTool(name string) (string, error) {
+	if strings.ContainsRune(name, '/') {
+		return "", fmt.Errorf("%s: a tool is named, not a path", name)
+	}
+	for _, dir := range filepath.SplitList(systemPath) {
+		p := filepath.Join(dir, name)
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("%s: not found in %s", name, systemPath)
+}
+
+// systemCommand is name from systemPath with args, run from / with
+// systemEnv (a caller replaces Env when the tool needs more, such as git's
+// hardening).
+func systemCommand(name string, args ...string) (*exec.Cmd, error) {
+	path, err := systemTool(name)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(context.Background(), path, args...) //nolint:gosec // a system tool from the fixed systemPath, argv only
+	cmd.Env = systemEnv()
+	cmd.Dir = "/"
+	return cmd, nil
+}
+
 func (h realHost) command(name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(context.Background(), name, args...) //nolint:gosec // fixed system tools, argv only
+	cmd, err := systemCommand(name, args...)
+	if err != nil {
+		return "", err
+	}
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	err := cmd.Run()
-	if err != nil {
+	if err := cmd.Run(); err != nil {
 		return out.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err,
 			runner.Sanitize(strings.TrimSpace(errb.String())))
 	}
@@ -153,9 +192,11 @@ func (h realHost) Git(dir string, args ...string) (string, error) {
 		}
 		full = append([]string{"-c", "safe.directory=" + resolved, "-C", resolved}, args...)
 	}
-	cmd := exec.CommandContext(context.Background(), "git", full...) //nolint:gosec // git in root's own clone, hardened settings
+	cmd, err := systemCommand("git", full...)
+	if err != nil {
+		return "", err
+	}
 	cmd.Env = h.gitEnv()
-	cmd.Dir = "/"
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
@@ -169,9 +210,11 @@ func (h realHost) Describe(clone string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cmd := exec.CommandContext(context.Background(), "bash", filepath.Join(resolved, "scripts", "version.sh"), "--repo", resolved, "describe") //nolint:gosec // the root-only clone's own helper
+	cmd, err := systemCommand("bash", filepath.Join(resolved, "scripts", "version.sh"), "--repo", resolved, "describe")
+	if err != nil {
+		return "", err
+	}
 	cmd.Env = h.gitEnv()
-	cmd.Dir = "/"
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
@@ -190,15 +233,17 @@ lens_ensure_go
 lens_build "$2" "$3" "$4"`
 
 func (h realHost) Build(clone, tree, commit, describe string) error {
-	cmd := exec.CommandContext(context.Background(), "bash", "-c", buildScript, "lens-build", clone, tree, commit, describe) //nolint:gosec // the root-only clone's own helper
-	cmd.Dir = "/"
+	cmd, err := systemCommand("bash", "-c", buildScript, "lens-build", clone, tree, commit, describe)
+	if err != nil {
+		return err
+	}
 	cmd.Stdout, cmd.Stderr = h.stderr, h.stderr
 	return cmd.Run()
 }
 
 func (h realHost) Restorecon(recursive bool, paths ...string) error {
-	if _, err := exec.LookPath("restorecon"); err != nil {
-		return nil
+	if _, err := systemTool("restorecon"); err != nil {
+		return nil //nolint:nilerr // no SELinux tools: nothing to relabel
 	}
 	args := []string{"-F"}
 	if recursive {
@@ -212,8 +257,20 @@ func (h realHost) RunService(ctx context.Context, user, app string, spec runner.
 	return runner.New(user, app).Run(ctx, spec)
 }
 
+// RunRoot runs binary as root, which must be releases/<id>/bin/lens of a
+// sealed release that verifies (root-trusted, its MANIFEST exact) right
+// before it runs, with systemEnv.
 func (h realHost) RunRoot(stdout, stderr io.Writer, binary string, args ...string) error {
-	cmd := exec.CommandContext(context.Background(), binary, args...) //nolint:gosec // a release binary root verified
+	rel := filepath.Dir(filepath.Dir(binary))
+	if !filepath.IsAbs(binary) || filepath.Base(binary) != "lens" || filepath.Base(filepath.Dir(binary)) != "bin" ||
+		filepath.Base(filepath.Dir(rel)) != "releases" || !release.ValidID(filepath.Base(rel)) {
+		return fmt.Errorf("root runs only a release's bin/lens, not %s", binary)
+	}
+	if err := release.Verify(rel); err != nil {
+		return fmt.Errorf("root runs only a release that verifies: %w", err)
+	}
+	cmd := exec.CommandContext(context.Background(), binary, args...) //nolint:gosec // a sealed release's binary, verified just now
+	cmd.Env = systemEnv()
 	cmd.Dir = "/"
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	return cmd.Run()

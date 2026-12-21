@@ -308,6 +308,7 @@ func TestUpdateStopsWhenItCannotAskWhetherCaddyRuns(t *testing.T) {
 // update stops with the Caddyfile unchanged instead of skipping validation.
 func TestUpdateStopsWhenItCannotChecksumTheCaddyfile(t *testing.T) {
 	b := newL2CaddyBox(t)
+	requireTools(t, "sha256sum")
 	b.withCaddyfile(t, preAdminCaddyfile)
 	r := b.caddyUpdate(t, "STUB_SHA256_FAIL=1")
 	if r.code == 0 || !strings.Contains(r.stderr, "could not compare") {

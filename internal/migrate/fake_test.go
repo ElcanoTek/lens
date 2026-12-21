@@ -208,6 +208,12 @@ func (h *fakeHost) RunService(_ context.Context, user, app string, spec runner.S
 
 func (h *fakeHost) RunRoot(stdout, _ io.Writer, binary string, args ...string) error {
 	h.record("root %s %s", filepath.Base(binary), strings.Join(args, " "))
+	// Root runs only a sealed release's binary, as the real RunRoot does.
+	rel := filepath.Dir(filepath.Dir(binary))
+	if filepath.Base(binary) != "lens" || filepath.Base(filepath.Dir(binary)) != "bin" ||
+		filepath.Base(filepath.Dir(rel)) != "releases" || h.VerifyRelease(rel) != nil {
+		h.t.Errorf("root asked to run %s, not a sealed release's bin/lens", binary)
+	}
 	if len(args) == 1 && args[0] == "--version" {
 		fmt.Fprintf(stdout, "lens src (%s)\n", h.selfCommit)
 	}
@@ -395,8 +401,12 @@ func newFixture(t *testing.T) *fixture {
 			}
 		}
 		acct, err := runner.LookupAccount("nobody")
-		if err != nil {
+		var unknown osuser.UnknownUserError
+		switch {
+		case errors.As(err, &unknown):
 			t.Skip("no nobody account")
+		case err != nil:
+			t.Fatalf("looking up nobody: %v", err)
 		}
 		fx.acct = runner.Account{Name: "lens", UID: acct.UID, GID: acct.GID}
 	} else {
@@ -1932,5 +1942,21 @@ func TestMigratePreflightReadsTheLegacyConfigOnlyAsTheService(t *testing.T) {
 		if !slices.Contains(fx.host.log[:stop], "service internal export-config -- "+filepath.Join(fx.o.App, name)) {
 			t.Errorf("preflight did not ask the service for %s; root read it while the service ran", name)
 		}
+	}
+}
+
+// TestMigrateReportsAPodmanItCannotCheck: only a missing podman means there
+// is nothing for podman system migrate to do; one root cannot stat (an I/O
+// or permission error) is reported, not taken for absent.
+func TestMigrateReportsAPodmanItCannotCheck(t *testing.T) {
+	fx := newFixture(t)
+	file := fx.path("not-a-dir")
+	fx.write(file, "", 0o644)
+	old := podmanPath
+	podmanPath = filepath.Join(file, "podman")
+	t.Cleanup(func() { podmanPath = old })
+	fx.mustRun(false)
+	if !strings.Contains(fx.err.String(), "checking for podman at "+podmanPath) {
+		t.Fatalf("the unreadable podman was not reported:\n%s", fx.err.String())
 	}
 }

@@ -691,16 +691,21 @@ func (m *Migrator) buildHome(clone, sha string) (home, id string, err error) {
 			return fail(fmt.Errorf("build failed: %w", err))
 		}
 		binary, id = filepath.Join(tree, "bin", "lens"), "src-"+sha[:12]+"-"+m.j.Stamp
-		var out bytes.Buffer
-		if err := m.h.RunRoot(&out, io.Discard, binary, "--version"); err != nil || !strings.Contains(out.String(), sha) {
-			return fail(fmt.Errorf("the built bin/lens does not report %s (got %q): %w", sha[:12], runner.Sanitize(out.String()), err))
-		}
 	}
 	if !release.ValidID(id) {
 		return fail(fmt.Errorf("not a release id: %q", id))
 	}
 	if err := m.stage(home, id, clone, sha, binary); err != nil {
 		return fail(err)
+	}
+	if m.o.Tag == "" {
+		// Root runs the build only once it is a sealed release that
+		// verifies (RunRoot refuses anything else), never from the tree.
+		var out bytes.Buffer
+		staged := filepath.Join(home, "releases", id, "bin", "lens")
+		if err := m.h.RunRoot(&out, io.Discard, staged, "--version"); err != nil || !strings.Contains(out.String(), sha) {
+			return fail(fmt.Errorf("the built bin/lens does not report %s (got %q): %w", sha[:12], runner.Sanitize(out.String()), err))
+		}
 	}
 	if err := os.RemoveAll(work); err != nil {
 		return fail(err)
@@ -1865,6 +1870,10 @@ func (m *Migrator) start() error {
 	return nil
 }
 
+// podmanPath is where podmanMigrate looks for podman (the runner's own
+// path; a variable so a test can point it at a path that cannot be read).
+var podmanPath = runner.PodmanPath
+
 // podmanMigrate runs `podman system migrate` as the service through the
 // runner, only when podman is installed, the service's user manager runs
 // and it has subordinate uids and gids.
@@ -1873,8 +1882,11 @@ func (m *Migrator) podmanMigrate() error {
 	if err != nil || len(subuid) == 0 || len(subgid) == 0 {
 		return err
 	}
-	if _, err := os.Stat(runner.PodmanPath); err != nil {
-		return nil //nolint:nilerr // no podman: nothing to migrate
+	switch _, err := os.Stat(podmanPath); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil // no podman: nothing to migrate
+	case err != nil:
+		return fmt.Errorf("checking for podman at %s: %w", podmanPath, err)
 	}
 	u, err := m.showUnit(m.userUnit())
 	if err != nil || u.Active != "active" {

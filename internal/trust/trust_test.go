@@ -564,7 +564,9 @@ func TestTreeCheckRefusesAConfigWhenGitIsMissing(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, ".git/config"), []byte("[core]\n\tbare = false\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", t.TempDir())
+	old := gitPath
+	gitPath = t.TempDir()
+	t.Cleanup(func() { gitPath = old })
 	requireUntrusted(t, c.checkTree("/opt/lens-src"), "/opt/lens-src/.git/config", "git cannot parse")
 }
 
@@ -768,5 +770,27 @@ func TestRealProcPathsAreUntrusted(t *testing.T) {
 	defer f.Close()
 	for _, p := range []string{"/proc", "/proc/self/fd/" + fmt.Sprint(f.Fd()), "/dev/stdin", "/dev/fd/0"} {
 		requireUntrusted(t, Check(p), "/proc", "procfs")
+	}
+}
+
+// TestGitConfigNamesRunsTheSystemGit: the git that parses a checkout's
+// config as root is found in the fixed system folders, never through the
+// PATH the trust check was started with.
+func TestGitConfigNamesRunsTheSystemGit(t *testing.T) {
+	dir := t.TempDir()
+	ran := filepath.Join(dir, "ran")
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\necho planted > "+ran+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	names, err := gitConfigNames([]byte("[core]\n\tbare = false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("a git from the caller's PATH parsed the config")
+	}
+	if len(names) != 1 || names[0] != "core.bare" {
+		t.Fatalf("names = %q", names)
 	}
 }

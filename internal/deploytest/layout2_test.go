@@ -43,6 +43,7 @@ case "$1" in
       check-trusted)
         if [ "${LENS_TEST_DISTRUST:-}" = "@COMMIT@" ]; then echo "$3: not root-trusted (test)" >&2; exit 1; fi
         exec "@REAL@" "$@" ;;
+      check-trusted-tree) [ -z "${TRUST_LOG:-}" ] || echo "$*" >> "$TRUST_LOG"; exec "@REAL@" "$@" ;;
       migrate-access-db) shift 2; echo "migrate $*" >> "$MIGRATE_LOG" ;;
       podman) shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "podman $* (.local: $l)" >> "$MIGRATE_LOG" ;;
       *) exec "@REAL@" "$@" ;;
@@ -55,6 +56,7 @@ esac
 // the real binary (REAL_LENS, from the environment). SETUID_BUILD makes the
 // build emit a setuid binary.
 const l2Makefile = "build:\n" +
+	"\tif [ -n \"$(FAIL_BUILD)\" ]; then echo 'build failed (FAIL_BUILD)' >&2; exit 1; fi\n" +
 	"\tmkdir -p bin\n" +
 	"\tsed -e 's/@COMMIT@/$(COMMIT)/' -e 's|@REAL@|$(REAL_LENS)|' l2-lens.sh > bin/lens\n" +
 	"\tchmod 755 bin/lens\n" +
@@ -219,13 +221,14 @@ esac`)
 	stub(t, b.stubs, "restorecon", `case "$*" in
   *`+b.caddyfile()+`*) [ -z "$STUB_RESTORECON_FAIL" ] || { echo "restorecon: Could not set context for $*: Operation not permitted" >&2; exit 1; } ;;
 esac`)
-	// sha256sum fails without output when STUB_SHA256_FAIL is set.
-	realSHA, err := exec.LookPath("sha256sum")
-	if err != nil {
-		t.Skip("needs sha256sum")
-	}
-	stub(t, b.stubs, "sha256sum", `[ -z "$STUB_SHA256_FAIL" ] || exit 1
+	// sha256sum fails without output when STUB_SHA256_FAIL is set. Without
+	// a real one there is nothing to wrap: the scripts' own lookup fails as
+	// it would on such a box, and the tests that set STUB_SHA256_FAIL ask
+	// for it themselves (requireTools).
+	if realSHA, err := exec.LookPath("sha256sum"); err == nil {
+		stub(t, b.stubs, "sha256sum", `[ -z "$STUB_SHA256_FAIL" ] || exit 1
 exec "`+realSHA+`" "$@"`)
+	}
 	// caddy validate passes unless STUB_CADDY_INVALID. Installed, but the
 	// update only reaches it on a box with a Caddyfile (b.withCaddyfile).
 	stub(t, b.stubs, "caddy", `echo "$*" >> "`+b.caddyLog+`"
@@ -1071,12 +1074,28 @@ func TestASignedReleaseUpdateNeedsNoGoAndRefusesAnAutomaticDowngrade(t *testing.
 	}
 	kv := append(f.env(), "LENS_FROM_SOURCE=0", "LENS_DEPLOY_TMP="+filepath.Join(b.dir, "deploy-tmp"))
 
-	f.update(func(f *releaseFixture) { f.tag, f.commit, f.layout, f.binaryBody = newer, sha2, 2, binary(newer, sha2) })
+	// A download that does not match the signed SHA256SUMS stops before the
+	// service is touched, and the box stays on the release it runs.
+	source, sourceSha := b.link(t, "current"), b.git(t, b.src, "rev-parse", "HEAD")
+	f.update(func(f *releaseFixture) {
+		f.tag, f.commit, f.layout, f.binaryBody, f.tamperBin = newer, sha2, 2, binary(newer, sha2), true
+	})
+	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	if r := b.update(t, kv...); r.code == 0 || !strings.Contains(r.stderr, "lens-linux-amd64 does not match the signed SHA256SUMS") ||
+		!strings.Contains(r.stderr, "live install untouched") {
+		t.Fatalf("an update with a tampered release binary was not refused for it (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops {
+		t.Fatalf("the service was stopped before the tampered binary was refused (%d stops, was %d)", got, stops)
+	}
+	b.assertOn(t, source, sourceSha)
+
+	f.update(func(f *releaseFixture) { f.tamperBin = false })
 	mustOK(t, "signed update to the latest release", b.update(t, kv...))
 	b.assertOn(t, newer, sha2)
 
 	f.update(func(f *releaseFixture) { f.tag, f.commit, f.binaryBody = older, sha1, binary(older, sha1) })
-	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	stops = strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
 	r := b.update(t, kv...)
 	if r.code == 0 || !strings.Contains(r.stderr, "refusing automatic downgrade from 2026.12.20.2 to older release "+older) {
 		t.Fatalf("an automatic update to an older latest release was not refused (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
@@ -1088,6 +1107,65 @@ func TestASignedReleaseUpdateNeedsNoGoAndRefusesAnAutomaticDowngrade(t *testing.
 
 	mustOK(t, "update --tag "+older, b.update(t, append(kv, "LENS_UPDATE_TAG="+older)...))
 	b.assertOn(t, older, sha1)
+}
+
+// A source build that fails stops the update before anything the box runs
+// is touched: the service is never stopped, current, previous, the unit,
+// the CLI and the instance's data are as they were, and no release folder
+// or staging tree is left behind.
+func TestUpdateBuildFailureLeavesTheLiveInstallUntouched(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	b.seedInstanceData(t)
+	r1, sha1 := b.link(t, "current"), b.git(t, b.src, "rev-parse", "HEAD")
+	before, err := os.ReadDir(filepath.Join(b.app, "releases"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.commit(t, "release 2, which does not build")
+	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	r := b.update(t, "FAIL_BUILD=1")
+	if r.code == 0 || !strings.Contains(r.stderr, "build failed (FAIL_BUILD)") || !strings.Contains(r.stderr, "live install untouched") {
+		t.Fatalf("a failed build did not stop the update (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops {
+		t.Fatalf("a failed build stopped the service (%d stops, was %d)", got, stops)
+	}
+	b.assertOn(t, r1, sha1)
+	b.assertInstanceData(t, "the failed build")
+	after, err := os.ReadDir(filepath.Join(b.app, "releases"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("a failed build left release folders: %v (was %v)", after, before)
+	}
+	if left, _ := filepath.Glob(filepath.Join(b.dir, "*.staging*")); len(left) != 0 {
+		t.Fatalf("a failed build left staging: %v", left)
+	}
+}
+
+// lens rebuild (LENS_UPDATE_NO_PULL=1, signed releases by default) of a
+// current release whose commit carries no release tag builds that commit
+// from source instead of failing on the missing tag.
+func TestRebuildOfAnUntaggedReleaseFallsBackToSource(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	sha := b.git(t, b.src, "rev-parse", "HEAD")
+	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	r := b.update(t, "LENS_FROM_SOURCE=0", "LENS_UPDATE_NO_PULL=1")
+	mustOK(t, "rebuild of an untagged release", r)
+	if !strings.Contains(r.stdout, "has no release tag; building current checkout from source") {
+		t.Fatalf("the rebuild did not fall back to a source build:\n%s", r.stdout)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops+1 {
+		t.Fatalf("the rebuild did not switch to its build (%d stops, was %d)", got, stops)
+	}
+	cur := b.link(t, "current")
+	if !strings.HasPrefix(cur, "src-"+sha[:12]+"-") {
+		t.Fatalf("current is %q after the rebuild, want a source release of %s", cur, sha[:12])
+	}
+	b.assertOn(t, cur, sha)
 }
 
 // A bootstrap re-run that reuses the root-only clone first brings it to

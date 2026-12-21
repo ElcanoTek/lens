@@ -22,16 +22,31 @@ func TestUpdateWithATrailingSlashStagesInTheHome(t *testing.T) {
 			b := newL2Box(t)
 			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
 			sha2 := b.commit(t, "release 2")
-			mustOK(t, "update", b.update(t, "APP_DIR="+b.app+suffix, "LENS_SRC_DIR="+b.src+suffix))
+			// The clone is told by --repo as lens update tells it, spelled
+			// with the suffix too (an unsuffixed --repo would override
+			// LENS_SRC_DIR and leave its spelling untested).
+			trustLog := filepath.Join(t.TempDir(), "trust.log")
+			mustOK(t, "update", runCmd(t, []string{bashPath(t), filepath.Join(b.app, "current/scripts/update.sh"), "--repo", b.src + suffix},
+				env(b.env("APP_DIR="+b.app+suffix, "LENS_SRC_DIR="+b.src+suffix, "TRUST_LOG="+trustLog)...)))
 			b.assertOn(t, b.link(t, "current"), sha2)
-			// Nothing named from the home's spelling beside it (lens.*,
-			// .lens*: staging, snapshots, binaries) or inside its parent.
+			// Root checks the clone, and names it, as filepath.Clean spells
+			// it (lens_clean_dir), not as it was given.
+			if got := readFile(t, trustLog); !strings.Contains(got, "check-trusted-tree "+b.src+"\n") || strings.Contains(got, b.src+suffix) {
+				t.Errorf("root's check of the clone:\n%s", got)
+			}
+			if got := b.git(t, b.src, "rev-parse", "HEAD"); got != sha2 {
+				t.Errorf("the clone is at %s, want %s", got, sha2)
+			}
+			// Nothing named from the home's or the clone's spelling beside
+			// them (lens.*, .lens*, lens-src.*: staging, snapshots,
+			// binaries) or inside their parent.
 			ents, err := os.ReadDir(b.dir)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, e := range ents {
-				if strings.HasPrefix(e.Name(), "lens.") || strings.HasPrefix(e.Name(), ".lens") {
+				if strings.HasPrefix(e.Name(), "lens.") || strings.HasPrefix(e.Name(), ".lens") ||
+					strings.HasPrefix(e.Name(), filepath.Base(b.src)+".") {
 					t.Errorf("beside the home: %s", e.Name())
 				}
 			}

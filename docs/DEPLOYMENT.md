@@ -918,7 +918,13 @@ The binary must report that tag and the tag's commit, and sit on a
 root-trusted path; it becomes the release's `bin/lens`. (`--from-source`
 instead builds origin's default branch in a fresh root-only clone, stamped
 by its `scripts/version.sh describe` as bootstrap and update stamp a source
-build.) Lens is down from step 2 until step 10.
+build, with the default Go proxy and checksum database: the build gets none
+of the caller's environment. Root runs the built `bin/lens` only once it is
+sealed into its release folder and verifies.) Every tool migration runs as
+root (`systemctl`, `git`, `bash`, `restorecon`, ...) is taken from the fixed
+system `PATH`, never the caller's, and runs with a fixed environment; it
+runs a `lens` binary only as a release folder's `bin/lens` that verifies
+right before it runs. Lens is down from step 2 until step 10.
 
 What it does, in order (each step is recorded in a root-only journal,
 `/opt/.lens-migrate/state.json`, before the next starts):
