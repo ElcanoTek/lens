@@ -18,6 +18,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/ElcanoTek/lens/internal/config"
+
 	"github.com/ElcanoTek/lens/internal/auth"
 	"github.com/ElcanoTek/lens/internal/dotenv"
 )
@@ -490,5 +492,50 @@ func TestServiceModesDropsGroupAndOtherWrite(t *testing.T) {
 	var st syscall.Stat_t
 	if err := syscall.Stat("/tmp", &st); err == nil && st.Mode&0o002 == 0 {
 		t.Error("the link target's mode changed")
+	}
+}
+
+// TestConfigJSONCarriesWhatConfigLoadAccepts: a value config.Load reads
+// (a whole-number float for an int, null for the default) is carried, and
+// a renamed key under its new name, so a migrated box keeps the tuning it
+// ran with; what Load refuses is still left behind.
+func TestConfigJSONCarriesWhatConfigLoadAccepts(t *testing.T) {
+	raw := `{"concurrent_sessions": 4.0, "llm_max_tokens": 2.5, "firecrawl_follow_redirects": false, "llm_fallback_model": null}`
+	f, err := configJSON([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Parse(f.data, "config.json")
+	if len(cfg.Warnings) != 0 || cfg.ConcurrentSessions != 4 || cfg.RetryFollowRedirect || cfg.LLMFallbackModel != "" {
+		t.Errorf("carried %s, which loads as sessions %d, follow %v, fallback %q (%v)",
+			f.data, cfg.ConcurrentSessions, cfg.RetryFollowRedirect, cfg.LLMFallbackModel, cfg.Warnings)
+	}
+	rej := strings.Join(f.rejected, "\n")
+	if !strings.Contains(rej, "llm_max_tokens (not a int") || !strings.Contains(rej, "firecrawl_follow_redirects (carried as retry_follow_redirects)") {
+		t.Errorf("rejected:\n%s", rej)
+	}
+	// The explicit new key wins, as in config.Load.
+	f, err = configJSON([]byte(`{"retry_follow_redirects": true, "firecrawl_follow_redirects": false}`))
+	if err != nil || !config.Parse(f.data, "config.json").RetryFollowRedirect {
+		t.Errorf("both keys: carried %s (%v)", f.data, err)
+	}
+}
+
+// TestMainAnswersHelpAndNamesAStrayArgument: --help prints the usage and
+// the procedure on stdout and exits 0; a stray argument is named.
+func TestMainAnswersHelpAndNamesAStrayArgument(t *testing.T) {
+	var out, errb strings.Builder
+	if code := Main([]string{"--help"}, &out, &errb, nil); code != 0 || !strings.Contains(out.String(), "usage: lens migrate-layout") ||
+		!strings.Contains(out.String(), "--resume") || errb.Len() != 0 {
+		t.Errorf("--help = %d\nstdout:\n%s\nstderr:\n%s", code, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := Main([]string{"--tag", "v2026.12.21.1", "extra"}, &out, &errb, nil); code != 2 || !strings.Contains(errb.String(), `unexpected argument "extra"`) {
+		t.Errorf("stray argument = %d, stderr %q", code, errb.String())
+	}
+	errb.Reset()
+	if code := Main([]string{"--bogus"}, &out, &errb, nil); code != 2 || !strings.Contains(errb.String(), "usage: lens migrate-layout") {
+		t.Errorf("bad flag = %d, stderr %q", code, errb.String())
 	}
 }

@@ -956,7 +956,9 @@ What it does, in order (each step is recorded in a root-only journal,
    (`LENS_ACCESS_DB`, `LENS_API_TOKEN_DB`) that resolves under the home
    outside `managed-files/`, which would be left in a retired tree: move that
    database into `managed-files/` as `lens`, point the setting there, restart
-   Lens and run `migrate-layout --tag` again. Leftovers of an earlier attempt
+   Lens and run `migrate-layout --tag` again. It also refuses a
+   `/var/lib/lens` that is a directory or symbolic link the service does not
+   own (step 8, below). Leftovers of an earlier attempt
    are removed when they are root's all the way down, and refused otherwise.
 2. **Stop and clear the service account**: `lens.service`, `firecrawl.service`,
    `crond`, `atd` and `user@<uid>` masked and stopped (crond and atd are
@@ -983,7 +985,10 @@ What it does, in order (each step is recorded in a root-only journal,
    the pinned old home, now that the service is dead and its mounts
    detached), filtered to the keys and fields Lens uses
    (`LD_PRELOAD`, `LENS_HOME`, `LENS_BOOTSTRAP_*`, paths and images pointing
-   elsewhere are dropped) and written `root:lens 0640`. Each value is
+   elsewhere are dropped) and written `root:lens 0640`. A `config.json` value
+   is kept whenever Lens's own loader accepts it (`4.0` where a whole number
+   is expected, `null` for the default), and the old
+   `firecrawl_follow_redirects` is carried as `retry_follow_redirects`. Each value is
    written `KEY='value'`, or `KEY="value"` when it has a single quote, the
    forms systemd's `EnvironmentFile`, the access database step's shell-word
    reader and Lens's dotenv all read the same; a value with a backslash, or
@@ -1000,9 +1005,16 @@ What it does, in order (each step is recorded in a root-only journal,
    the legacy home; the message names the path), write the file with the setting pointing there
    (`sudo lens env edit` for `.env`, `sudo env KEY=<path> lens env set
    /opt/lens/.env.shared KEY` for `.env.shared`), then resume. A file you
-   write there is never rewritten, but resume checks it as step 6 would have
-   written it: it must parse, and a database setting must not point into the
-   home outside `managed-files/` and must be spelled as step 6 writes it
+   write there is never rewritten, but resume holds it to what step 6 writes:
+   it must be root's, in group `lens`, `0640` with one link (as `lens env
+   edit`, `lens env set` and `lens config edit` write it); a `.env` must
+   parse, set only the keys step 6 carries, and write each value as step 6
+   does (`KEY='value'`, `KEY="value"` for a value with a single quote, or
+   `KEY=value` for a value of letters, digits and `_.,:/@%+=-` only: no
+   spaces around `=`, no `export`, nothing after the value, which systemd,
+   the shell and Lens would each read differently); a database setting must
+   not point into the home outside `managed-files/` and must be spelled as
+   step 6 writes it
    (the legacy default as `/opt/lens/data/access.db`, not `data/access.db`,
    which step 8 would take for a custom path). A setting that spells the home
    through `/opt`'s resolved symlink (`/srv/opt/lens/...`) is read as the home. A
@@ -1012,9 +1024,15 @@ What it does, in order (each step is recorded in a root-only journal,
 7. **Legacy CLI files**: the old home's top-level `input.csv`, `output.csv`,
    `progress.json` and `*.log` (what `lens run` left in its working
    directory) are copied as the service into `managed-files/legacy-cli/`.
-8. **Access database**: `lens migrate-access-db` as the service; a
-   `/var/lib/lens` the service does not own (after `podman unshare chgrp`,
-   say) is retired on its own filesystem and a fresh one made.
+8. **Access database**: `lens migrate-access-db` as the service. A
+   `/var/lib/lens` that is a directory or symbolic link the service does not
+   own (after `podman unshare chgrp`, say) stops the migration, at preflight
+   with nothing changed or here with Lens stopped: Lens's live access
+   database may be in it, and replacing it would seed a fresh one from the
+   old home's older copy (revoked users allowed again). Look at what it holds;
+   if it is Lens's, give it to the service (`sudo chown -hR lens:
+   /var/lib/lens`), otherwise move it aside, then run again. A stray file
+   there is retired on its own filesystem and a fresh directory made.
 9. **Retire** the old home into `/opt/.lens-retired/<stamp>/` with the
    journal (root 0700; nothing reads them; remove them when you are done
    looking).

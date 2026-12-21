@@ -4,6 +4,7 @@
 package migrate
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -46,12 +47,23 @@ func Main(args []string, stdout, stderr io.Writer, writeConfig func(path string,
 	fromSource := fs.Bool("from-source", false, "build origin's default branch in the root-only clone instead")
 	resume := fs.Bool("resume", false, "carry on with the migration the journal records")
 	repo := fs.String("repo-url", DefaultRepoURL, "where to clone from (offline tests)")
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: lens migrate-layout --tag vYYYY.MM.DD.N | --from-source | --resume")
-		fmt.Fprintln(stderr, "")
-		fmt.Fprintln(stderr, Procedure)
+	usage := func(w io.Writer) {
+		fmt.Fprintln(w, "usage: lens migrate-layout --tag vYYYY.MM.DD.N | --from-source | --resume")
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, Procedure)
 	}
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+	// Parse reports a bad flag itself; --help is answered below, on stdout.
+	fs.Usage = func() {}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			usage(stdout)
+			return 0
+		}
+		usage(stderr)
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "lens migrate-layout: unexpected argument %q (it takes only flags; see lens migrate-layout --help)\n", fs.Arg(0))
 		return 2
 	}
 	if *resume && (*tag != "" || *fromSource) {

@@ -1385,9 +1385,11 @@ func TestMigrateHealthFailureLeavesLensStoppedForResume(t *testing.T) {
 	fx.checkMigrated()
 }
 
-// TestMigrateRetiresAForeignStateDirectory: a /var/lib/lens that is not the
-// service's own directory (a subuid's, after podman unshare chgrp; a file)
-// is retired on its filesystem, never chowned, and a fresh one made.
+// TestMigrateRetiresAForeignStateDirectory: a stray non-directory at
+// /var/lib/lens (a file, which no database is in) is retired on its
+// filesystem, never chowned, and a fresh one made. A directory or link
+// that is not the service's stops instead
+// (TestMigrateStopsAtAStateDirectoryThatIsNotTheServices).
 func TestMigrateRetiresAForeignStateDirectory(t *testing.T) {
 	fx := newFixture(t)
 	fx.write(fx.o.StateDir, "not a directory", 0o644)
@@ -1958,5 +1960,183 @@ func TestMigrateReportsAPodmanItCannotCheck(t *testing.T) {
 	fx.mustRun(false)
 	if !strings.Contains(fx.err.String(), "checking for podman at "+podmanPath) {
 		t.Fatalf("the unreadable podman was not reported:\n%s", fx.err.String())
+	}
+}
+
+// TestMigrateStopsAtAStateDirectoryThatIsNotTheServices: a /var/lib/lens
+// that is a directory or link but not the service's own may hold Lens's
+// live access database (moved there before, its owner changed since).
+// Replacing it would have the access database step seed a fresh one from
+// the old home's copy, an older allowlist. Preflight refuses it with
+// nothing changed; at step 8 (it changed after preflight) Lens stays
+// stopped; either way it is left as it was, and once the operator has
+// dealt with it the migration finishes.
+func TestMigrateStopsAtAStateDirectoryThatIsNotTheServices(t *testing.T) {
+	type plant struct {
+		name, want string
+		make       func(fx *fixture)
+		fix        func(fx *fixture)
+	}
+	plants := []plant{{
+		name: "symlink", want: "is a symbolic link",
+		make: func(fx *fixture) {
+			live := fx.path("srv", "lensdb")
+			fx.write(filepath.Join(live, "access.db"), "live", 0o600)
+			if err := os.Symlink(live, fx.o.StateDir); err != nil {
+				t.Fatal(err)
+			}
+		},
+		fix: func(fx *fixture) {
+			if err := os.Remove(fx.o.StateDir); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}}
+	if os.Geteuid() == 0 {
+		plants = append(plants, plant{
+			name: "root's directory", want: "may hold Lens's live access database",
+			make: func(fx *fixture) {
+				fx.write(filepath.Join(fx.o.StateDir, "access.db"), "live", 0o600)
+				if err := os.Chown(fx.o.StateDir, 0, 0); err != nil {
+					t.Fatal(err)
+				}
+			},
+			fix: func(fx *fixture) {
+				for _, p := range []string{fx.o.StateDir, filepath.Join(fx.o.StateDir, "access.db")} {
+					if err := os.Lchown(p, int(fx.acct.UID), int(fx.acct.GID)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		})
+	}
+	untouched := func(fx *fixture, p plant) {
+		t.Helper()
+		if got := readString(t, filepath.Join(fx.o.StateDir, "access.db")); got != "live" {
+			t.Errorf("%s: the live database now reads %q", p.name, got)
+		}
+		for _, l := range fx.host.log {
+			if strings.Contains(l, "migrate-access-db") {
+				t.Errorf("%s: the access database step ran: %s", p.name, l)
+			}
+		}
+	}
+	for _, p := range plants {
+		t.Run("preflight, "+p.name, func(t *testing.T) {
+			fx := newFixture(t)
+			p.make(fx)
+			err := fx.run(false)
+			if err == nil || !strings.Contains(err.Error(), p.want) || !strings.Contains(err.Error(), "Nothing changed") {
+				t.Fatalf("run: %v", err)
+			}
+			if _, err := os.Lstat(fx.path("opt", ".lens-migrate", JournalName)); err == nil {
+				t.Error("a journal was written")
+			}
+			untouched(fx, p)
+			p.fix(fx)
+			fx.mustRun(false)
+			fx.checkMigrated()
+		})
+		t.Run("step 8, "+p.name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.host.crashAt = "step 7 done"
+			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+				t.Fatalf("run did not crash: %v", err)
+			}
+			p.make(fx)
+			err := fx.run(true)
+			if err == nil || !strings.Contains(err.Error(), p.want) || !strings.Contains(err.Error(), "Lens stays stopped") {
+				t.Fatalf("resume: %v", err)
+			}
+			if fx.host.units[lensUnit].active {
+				t.Error("lens.service is running")
+			}
+			untouched(fx, p)
+			p.fix(fx)
+			fx.mustRun(true)
+			fx.checkMigrated()
+		})
+	}
+}
+
+// TestMigrateResumeHoldsAnOperatorFileToStep6sRules: a .env or config.json
+// the operator wrote after step 6 stopped is held to what step 6 writes:
+// root's, the service's group, 0640, one link; in a .env, only the keys
+// migration carries, each value in a form systemd, the shell and Lens read
+// alike. Otherwise resume stops before step 6 is recorded done (step 8 or
+// the service would read another value), names the key, never the value,
+// and once the file is dealt with the migration finishes.
+func TestMigrateResumeHoldsAnOperatorFileToStep6sRules(t *testing.T) {
+	const good = "OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB=/var/lib/lens/access.db\n"
+	type tc struct {
+		name, file, body, want string
+		after                  func(t *testing.T, path string)
+	}
+	cases := []tc{
+		{"unquoted space", ".env", "OPENROUTER_API_KEY=sk two\n", "OPENROUTER_API_KEY is not written the way", nil},
+		{"lens env set's escape", ".env", "OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB='/srv/client\\'s/access.db'\n", "LENS_ACCESS_DB is not written the way", nil},
+		{"mid-path hash", ".env", "OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB=/srv/a#b/access.db\n", "LENS_ACCESS_DB is not written the way", nil},
+		{"backslash", ".env", "OPENROUTER_API_KEY=\"sk\\\\x\"\n", "has a backslash", nil},
+		{"export", ".env", "export OPENROUTER_API_KEY='k'\n", "OPENROUTER_API_KEY is not written the way", nil},
+		{"trailing comment", ".env", "OPENROUTER_API_KEY='k' # the key\n", "OPENROUTER_API_KEY is not written the way", nil},
+		{"carriage return", ".env", "OPENROUTER_API_KEY='k'\r\n", "OPENROUTER_API_KEY is not written the way", nil},
+		{"a key migration drops", ".env", good + "LD_PRELOAD='/tmp/x.so'\n", "sets LD_PRELOAD, which is not a service setting", nil},
+		{"no value", ".env", good + "SCRAPER_VERBOSE\n", "SCRAPER_VERBOSE has no value", nil},
+		{"group or other readable", ".env", good, "with mode 0640", func(t *testing.T, path string) {
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a second link", ".env", good, "one link", func(t *testing.T, path string) {
+			if err := os.Link(path, path+".copy"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"config.json readable by all", "config.json", "{}\n", "lens config edit", func(t *testing.T, path string) {
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	if os.Geteuid() == 0 {
+		cases = append(cases, tc{"not root's", ".env", good, "not a file of root's", func(t *testing.T, path string) {
+			if err := os.Chown(path, 1234, -1); err != nil {
+				t.Fatal(err)
+			}
+		}})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.host.crashAt = "step 5 done"
+			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+				t.Fatalf("run did not crash: %v", err)
+			}
+			path := filepath.Join(fx.o.App, c.file)
+			if err := testWriteConfig(path, []byte(c.body), int(fx.acct.GID)); err != nil {
+				t.Fatal(err)
+			}
+			if c.after != nil {
+				c.after(t, path)
+			}
+			err := fx.run(true)
+			if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "--resume") {
+				t.Fatalf("resume: %v", err)
+			}
+			if strings.Contains(err.Error(), "sk two") || strings.Contains(err.Error(), `sk\`) {
+				t.Errorf("the error shows the value: %v", err)
+			}
+			if fx.host.units[lensUnit].active {
+				t.Error("lens.service is running")
+			}
+			// The operator takes the file away: step 6 carries the legacy
+			// one, as on a first run.
+			_ = os.Remove(path + ".copy")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			fx.mustRun(true)
+			fx.checkMigrated()
+		})
 	}
 }

@@ -287,9 +287,11 @@ func (c *Config) apply(raw []byte) error {
 	}
 
 	// Firecrawl was removed: keep old config.json files working.
-	if legacy, ok := doc["firecrawl_follow_redirects"]; ok {
-		if _, explicit := doc["retry_follow_redirects"]; !explicit {
-			doc["retry_follow_redirects"] = legacy
+	for old, key := range RenamedKeys {
+		if legacy, ok := doc[old]; ok {
+			if _, explicit := doc[key]; !explicit {
+				doc[key] = legacy
+			}
 		}
 	}
 	for key := range doc {
@@ -345,6 +347,31 @@ func (c *Config) apply(raw []byte) error {
 		}
 	}
 	return nil
+}
+
+// RenamedKeys are config.json keys read under a newer name: the old key's
+// value is used when the new key is not set.
+var RenamedKeys = map[string]string{"firecrawl_follow_redirects": "retry_follow_redirects"}
+
+// CheckValue reports whether raw, config.json's value for key, is one Load
+// accepts for that key: the same lenient conversion (a whole-number float
+// for an int), and null always accepted. An unknown key is an error.
+func CheckValue(key string, raw json.RawMessage) error {
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	t := reflect.TypeFor[Config]()
+	for i := 0; i < t.NumField(); i++ {
+		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != key {
+			continue
+		}
+		if value == nil {
+			return nil
+		}
+		return assign(reflect.New(t.Field(i).Type).Elem(), value)
+	}
+	return fmt.Errorf("%s is not a config.json key", key)
 }
 
 // nullDisables are the keys whose JSON null turns the feature off, as None

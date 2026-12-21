@@ -75,6 +75,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/ElcanoTek/lens/internal/dotenv"
 	"github.com/ElcanoTek/lens/internal/release"
 	"github.com/ElcanoTek/lens/internal/runner"
 )
@@ -370,6 +371,9 @@ func (m *Migrator) preflight() error {
 	}
 	legacyID, err := m.legacyHome()
 	if err != nil {
+		return err
+	}
+	if _, err := m.stateDir("Nothing changed", "again"); err != nil {
 		return err
 	}
 	if err := m.sweep(); err != nil {
@@ -1474,6 +1478,9 @@ func (m *Migrator) checkWrittenEnv(name, dst string) error {
 	if name != ".env" {
 		how = "sudo env KEY=value lens env set " + dst + " KEY"
 	}
+	if err := m.checkWrittenOwner(dst, how); err != nil {
+		return err
+	}
 	raw, err := readNoFollow(dst, maxConfig)
 	if err != nil {
 		return err
@@ -1482,13 +1489,35 @@ func (m *Migrator) checkWrittenEnv(name, dst string) error {
 	if err != nil {
 		return fmt.Errorf("%s does not parse: %w; fix it with: %s", dst, err, how)
 	}
+	// Each statement as step 6 writes one: a key Lens's service reads, and
+	// the value in a form systemd, the shell and Lens all read as the same
+	// bytes (portableStatement). Only the key and line are named: a value
+	// may be a secret.
+	for _, b := range dotenv.ParseBindings(string(raw)) {
+		if b.Key == nil {
+			continue
+		}
+		key, at := safeName(*b.Key), fmt.Sprintf("%s line %d", dst, b.Original.Line)
+		switch {
+		case !inList(*b.Key, CarriedEnvKeys):
+			return fmt.Errorf("%s sets %s, which is not a service setting migration writes; remove it with: %s, "+
+				"then run migrate-layout --resume (set it after the migration if Lens needs it)", at, key, how)
+		case b.Value == nil:
+			return fmt.Errorf("%s: %s has no value (no =); fix it with: %s, then run migrate-layout --resume", at, key, how)
+		}
+		if _, ok := envLine(*b.Key, *b.Value); !ok {
+			return fmt.Errorf("%s: %w; change the value with: %s, then run migrate-layout --resume", at, &unwritableError{Key: key}, how)
+		}
+		if !portableStatement(b.Original.String, *b.Key, *b.Value) {
+			return fmt.Errorf("%s: %s is not written the way migration writes it, so systemd, the shell and Lens could each "+
+				"read a different value. Write it as %s='value' (%s=\"value\" for a value with a single quote): no spaces "+
+				"around =, no export, nothing after the value; fix it with: %s, then run migrate-layout --resume", at, key, key, key, how)
+		}
+	}
 	f := m.envFilter()
 	for _, p := range pairs {
 		if (p.Key != "LENS_ACCESS_DB" && p.Key != "LENS_API_TOKEN_DB") || p.Value == nil {
 			continue
-		}
-		if hasControl(*p.Value) {
-			return fmt.Errorf("%s: %s has a control character or line break; fix it with: %s, then run migrate-layout --resume", dst, p.Key, how)
 		}
 		v, err := f.dbPath(p.Key, *p.Value)
 		if err != nil {
@@ -1501,6 +1530,41 @@ func (m *Migrator) checkWrittenEnv(name, dst string) error {
 		}
 	}
 	return nil
+}
+
+// checkWrittenOwner holds a configuration file already in the new home to
+// the owner and mode step 6 gives the files it writes: a regular file of
+// root's (the writer's), in the service's group, 0640, one link. The
+// service reads it through its group; anything else could be changed by
+// someone else or not read by the service at all.
+func (m *Migrator) checkWrittenOwner(dst, how string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(dst, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() || st.Gid != m.acct.GID ||
+		st.Mode&0o7777 != 0o640 || st.Nlink != 1 {
+		return fmt.Errorf("%s is not a file of root's in group %s with mode 0640 and one link (it is uid %d, gid %d, "+
+			"mode %06o, %d links), as migration writes it; write it with: %s (which sets both), then run migrate-layout --resume",
+			dst, m.o.User, st.Uid, st.Gid, st.Mode, st.Nlink, how)
+	}
+	return nil
+}
+
+// portableStatement reports whether text, one statement as a .env holds it,
+// is written so systemd's EnvironmentFile, POSIX shell words and Lens's
+// dotenv read key and value alike: exactly envLine's form, or KEY=value
+// unquoted for a value of characters none of them treats specially.
+// Leading blank lines and indentation are allowed; nothing may follow the
+// value but the line's end.
+func portableStatement(text, key, value string) bool {
+	text = strings.TrimLeft(text, " \t\n")
+	text = strings.TrimSuffix(text, "\n")
+	if line, ok := envLine(key, value); ok && text == strings.TrimSuffix(line, "\n") {
+		return true
+	}
+	return text == key+"="+value && strings.Trim(value,
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:/@%+=-") == ""
 }
 
 // ── step 6: configuration ─────────────────────────────────────────────────
@@ -1546,13 +1610,15 @@ func (m *Migrator) configure() error {
 			ferr, found = nil, false
 		}
 		if written {
-			// Written by an earlier run, or by the operator (lens env edit)
-			// after one stopped here: never rewritten, but checked as
-			// step 6 would have written it.
-			if name != "config.json" {
-				if err := m.checkWrittenEnv(name, dst); err != nil {
+			// Written by an earlier run, or by the operator (lens env edit,
+			// lens config edit) after one stopped here: never rewritten,
+			// but held to what step 6 would have written.
+			if name == "config.json" {
+				if err := m.checkWrittenOwner(dst, "sudo lens config edit"); err != nil {
 					return err
 				}
+			} else if err := m.checkWrittenEnv(name, dst); err != nil {
+				return err
 			}
 			continue
 		}
@@ -1730,14 +1796,11 @@ func (m *Migrator) accessDB() error {
 	if err := m.h.Trusted(parent); err != nil {
 		return err
 	}
-	var st unix.Stat_t
-	err := unix.Lstat(m.o.StateDir, &st)
+	keep, err := m.stateDir("Lens stays stopped and masked", "--resume")
 	switch {
-	case errors.Is(err, unix.ENOENT):
 	case err != nil:
 		return err
-	case st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Uid == m.acct.UID:
-	default:
+	case !keep:
 		dir, err := m.retiredDir(parent)
 		if err != nil {
 			return err
@@ -1745,8 +1808,7 @@ func (m *Migrator) accessDB() error {
 		if err := m.renameOnce("retire:state", unix.AT_FDCWD, m.o.StateDir, m.o.StateDir, filepath.Join(dir, filepath.Base(m.o.StateDir)), false); err != nil {
 			return err
 		}
-		m.j.note(fmt.Sprintf("%s was not a directory of %s's: retired to %s (its database stays there for recovery) and a fresh one made",
-			m.o.StateDir, m.o.User, dir))
+		m.j.note(fmt.Sprintf("%s was not a directory: retired to %s and a fresh one made", m.o.StateDir, dir))
 	}
 	pfd, err := unix.Open(parent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -1758,6 +1820,45 @@ func (m *Migrator) accessDB() error {
 	}
 	return m.h.RunRoot(m.o.Stdout, m.o.Stderr, m.releaseBin(), "internal", "migrate-access-db",
 		"--app-dir", m.o.App, "--state-dir", m.o.StateDir, "--user", m.o.User)
+}
+
+// stateDir says what step 8 does with what is at the state directory's
+// path: keep is true when there is nothing there or it is the service's own
+// directory, false for a stray non-directory, which step 8 retires. A
+// directory or a symbolic link that is not the service's own is an error:
+// Lens's live access database may be in it (a box whose database already
+// moved there, its owner changed since, say by podman unshare), and
+// replacing it would have migrate-access-db seed the new one from the old
+// home's copy, an older allowlist. stopped says what state the box is left
+// in, and again how to carry on. The look is a statx that sends a FUSE
+// daemon nothing, as legacyHome's: preflight runs it while the service is
+// still up.
+func (m *Migrator) stateDir(stopped, again string) (keep bool, err error) {
+	var sx unix.Statx_t
+	err = unix.Statx(unix.AT_FDCWD, m.o.StateDir, unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC,
+		unix.STATX_TYPE|unix.STATX_UID, &sx)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+	switch uint32(sx.Mode) & unix.S_IFMT {
+	case unix.S_IFDIR:
+		if sx.Uid == m.acct.UID {
+			return true, nil
+		}
+		return false, fmt.Errorf("%s is a directory owned by uid %d, not %s's, and may hold Lens's live access database, "+
+			"so migration will not replace it. %s. Look at what it holds (sudo ls -la %s): if it is Lens's, give it to "+
+			"the service (sudo chown -hR %s: %s; -h and -R follow no link); if nothing in it is Lens's, move it aside "+
+			"(sudo mv %s %s.old). Then run migrate-layout %s",
+			m.o.StateDir, sx.Uid, m.o.User, stopped, m.o.StateDir, m.o.User, m.o.StateDir, m.o.StateDir, m.o.StateDir, again)
+	case unix.S_IFLNK:
+		return false, fmt.Errorf("%s is a symbolic link and may lead to Lens's live access database, so migration will not "+
+			"replace it. %s. Put the directory it names there instead (as %s's), or remove the link if nothing behind it "+
+			"is Lens's, then run migrate-layout %s", m.o.StateDir, stopped, m.o.User, again)
+	}
+	return false, nil
 }
 
 // ── step 9: retire the legacy home ────────────────────────────────────────

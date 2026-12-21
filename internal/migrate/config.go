@@ -264,14 +264,26 @@ func (f envFilter) dbPath(key, value string) (string, error) {
 	return value, nil
 }
 
-// configJSON filters a legacy config.json: only CarriedConfigFields, each
-// only when it decodes as config.Config's field does. Anything else (an
+// configJSON filters a legacy config.json: only CarriedConfigFields (a
+// renamed key under its new name), each only when config.Load would accept
+// its value (config.CheckValue). Anything else (an
 // unknown or legacy key, a path, command, image or port field, a value of
 // the wrong type) is left out and listed.
 func configJSON(raw []byte) (filtered, error) {
 	var in map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return filtered{rejected: []string{"config.json: the whole file (not a JSON object: " + safeName(err.Error()) + ")"}}, nil
+	}
+	var rejected []string
+	// A renamed key is carried under its new name, as config.Load reads it.
+	for old, key := range config.RenamedKeys {
+		if v, ok := in[old]; ok {
+			if _, explicit := in[key]; !explicit {
+				in[key] = v
+				delete(in, old)
+				rejected = append(rejected, "config.json: "+old+" (carried as "+key+")")
+			}
+		}
 	}
 	fields := configFieldTypes()
 	keys := make([]string, 0, len(in))
@@ -280,7 +292,6 @@ func configJSON(raw []byte) (filtered, error) {
 	}
 	sort.Strings(keys)
 	out := map[string]json.RawMessage{}
-	var rejected []string
 	for _, k := range keys {
 		typ, known := fields[k]
 		switch {
@@ -291,12 +302,14 @@ func configJSON(raw []byte) (filtered, error) {
 			rejected = append(rejected, "config.json: "+safeName(k)+" (not a tuning field migration carries)")
 			continue
 		}
-		v := reflect.New(typ)
-		if err := json.Unmarshal(in[k], v.Interface()); err != nil {
-			rejected = append(rejected, "config.json: "+k+" (not a "+typ.String()+")")
+		// Decoded as config.Load decodes it (a whole-number float for an
+		// int, null for the default), so what Lens accepted is carried.
+		if err := config.CheckValue(k, in[k]); err != nil {
+			rejected = append(rejected, "config.json: "+k+" (not a "+typ.String()+": "+safeName(err.Error())+")")
 			continue
 		}
-		if s, ok := v.Elem().Interface().(string); ok && hasControl(s) {
+		var s string
+		if json.Unmarshal(in[k], &s) == nil && hasControl(s) {
 			rejected = append(rejected, "config.json: "+k+" (its value has a control character)")
 			continue
 		}
