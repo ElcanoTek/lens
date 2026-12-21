@@ -64,6 +64,8 @@ type l2Box struct {
 	dir, origin, src, app, units, etcUnits, cli, motd, state, stubs, real string
 	migrateLog, systemctlLog, healthFails, user                           string
 	gid                                                                   int
+	// seededEnv is .env as seedInstanceData found it.
+	seededEnv string
 }
 
 // newL2Box is a scratch box with nothing installed: an origin repository
@@ -271,6 +273,53 @@ func mustOK(t *testing.T, what string, r result) {
 // are that release's, the home is root-trusted and the release verifies (the
 // real binary's checks), .env is root:<service group> 0640, and the
 // service's folders are the service's.
+// seedInstanceData puts a job history in managed-files and an access
+// database in the state folder, both the service's, as a box in use has,
+// and notes the .env bootstrap wrote.
+func (b *l2Box) seedInstanceData(t *testing.T) {
+	t.Helper()
+	b.seededEnv = readFile(t, filepath.Join(b.app, ".env"))
+	if !strings.Contains(b.seededEnv, "AUTH_SIGNING_PUBKEY=") {
+		t.Fatalf(".env has no AUTH_SIGNING_PUBKEY:\n%s", b.seededEnv)
+	}
+	u, err := user.Lookup(b.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, _ := strconv.Atoi(u.Uid)
+	for path, data := range map[string]string{
+		filepath.Join(b.app, "managed-files/outputs/_jobs.json"): instanceJobs,
+		filepath.Join(b.state, "access.db"):                      instanceAccessDB,
+	} {
+		write(t, path, data, 0o600)
+		for p := path; p != b.app && p != filepath.Dir(b.state); p = filepath.Dir(p) {
+			if err := os.Lchown(p, uid, b.gid); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+const (
+	instanceJobs     = `{"jobs":[{"id":"job-1","status":"done"}]}`
+	instanceAccessDB = "access database contents"
+)
+
+// assertInstanceData fails unless the job history, the access database and
+// .env are as seedInstanceData left them.
+func (b *l2Box) assertInstanceData(t *testing.T, after string) {
+	t.Helper()
+	if got := readFile(t, filepath.Join(b.app, "managed-files/outputs/_jobs.json")); got != instanceJobs {
+		t.Fatalf("after %s the job history is %q", after, got)
+	}
+	if got := readFile(t, filepath.Join(b.state, "access.db")); got != instanceAccessDB {
+		t.Fatalf("after %s the access database is %q", after, got)
+	}
+	if got := readFile(t, filepath.Join(b.app, ".env")); got != b.seededEnv {
+		t.Fatalf("after %s .env changed:\n%s\nwas:\n%s", after, got, b.seededEnv)
+	}
+}
+
 func (b *l2Box) assertOn(t *testing.T, id, commit string) {
 	t.Helper()
 	if got := b.link(t, "current"); got != id {
@@ -400,11 +449,15 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
 	r1 := b.link(t, "current")
 	b.assertOn(t, r1, sha1)
+	// The instance's data lives outside the release folders: every update,
+	// rebuild, switch back and rollback below leaves it as it was.
+	b.seedInstanceData(t)
 
 	sha2 := b.commit(t, "release 2")
 	mustOK(t, "update 2", b.update(t))
 	r2 := b.link(t, "current")
 	b.assertOn(t, r2, sha2)
+	b.assertInstanceData(t, "update 2")
 	if b.link(t, "previous") != r1 {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r1)
 	}
@@ -413,6 +466,7 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	mustOK(t, "update 3", b.update(t))
 	r3 := b.link(t, "current")
 	b.assertOn(t, r3, sha3)
+	b.assertInstanceData(t, "update 3")
 	if b.link(t, "previous") != r2 {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r2)
 	}
@@ -428,6 +482,7 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	if b.link(t, "previous") != r2 {
 		t.Fatalf("a rebuild moved previous to %q", b.link(t, "previous"))
 	}
+	b.assertInstanceData(t, "the rebuild")
 
 	// A forced health failure: back on r3, previous r2.
 	sha4 := b.commit(t, "release 4")
@@ -443,6 +498,7 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	if b.link(t, "previous") != r2 {
 		t.Fatalf("after the failed update previous is %q, want %q", b.link(t, "previous"), r2)
 	}
+	b.assertInstanceData(t, "the switch back")
 	if b.git(t, b.src, "rev-parse", "HEAD") != sha4 {
 		t.Fatal("the failed update did not leave the clone on release 4 (the case below)")
 	}
@@ -459,6 +515,7 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	// lens rollback: onto previous, which it clears.
 	mustOK(t, "rollback", b.rollback(t))
 	b.assertOn(t, r2, sha2)
+	b.assertInstanceData(t, "the rollback")
 	if b.link(t, "previous") != "" {
 		t.Fatalf("rollback left previous at %q", b.link(t, "previous"))
 	}
@@ -475,6 +532,7 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	if b.link(t, "previous") != r2 {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r2)
 	}
+	b.assertInstanceData(t, "the update after the rollback")
 }
 
 // lens rollback checks previous with the current release's binary, never
@@ -870,12 +928,14 @@ func TestSubmitOnAClosedHomeReRunsUnderSudo(t *testing.T) {
 	if err := os.Chmod(home, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	nobody, err := user.Lookup("nobody")
+	// The caller is the box's service account: not root, and outside the
+	// home's group (root).
+	caller, err := user.Lookup(b.user)
 	if err != nil {
-		t.Skip("no nobody account")
+		t.Fatal(err)
 	}
-	uid, _ := strconv.Atoi(nobody.Uid)
-	gid, _ := strconv.Atoi(nobody.Gid)
+	uid, _ := strconv.Atoi(caller.Uid)
+	gid, _ := strconv.Atoi(caller.Gid)
 	r := runCmd(t, []string{lens, "submit", filepath.Join(op, "sites.csv")},
 		env("PATH="+filepath.Join(op, "stubs")+":/usr/bin:/bin", "LENS_APP_DIR="+home, "LENS_APP_USER=root", "HOME="+op),
 		func(c *exec.Cmd) {

@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ElcanoTek/lens/internal/release"
 	"github.com/ElcanoTek/lens/internal/runner/runnertest"
@@ -503,5 +505,47 @@ func TestBrokenLayoutOnRealFolders(t *testing.T) {
 	}
 	if h.brokenLayout() == nil || h.newLayout() {
 		t.Fatal("a current link with a trailing slash is not refused")
+	}
+}
+
+// A root-owned FIFO where the home should be, or a link to one, is not a
+// home that holds files (the scripts' find lists nothing below a
+// non-directory), and the check answers at once: it never opens the FIFO,
+// which would wait for a writer and hang every root command.
+func TestRootHomeHoldsFilesNeverBlocksOnAFIFO(t *testing.T) {
+	runnertest.RequireRoot(t)
+	dir := t.TempDir()
+	fifo, link := filepath.Join(dir, "lens"), filepath.Join(dir, "link")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fifo, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{fifo, link} {
+		done := make(chan bool, 1)
+		go func() { done <- rootHomeHoldsFiles(p) }()
+		select {
+		case got := <-done:
+			if got {
+				t.Errorf("%s: a FIFO reads as a home that holds files", p)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: the check blocked on a FIFO", p)
+		}
+	}
+	// A root-owned directory still answers as before.
+	home := filepath.Join(dir, "home")
+	if err := os.Mkdir(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rootHomeHoldsFiles(home) {
+		t.Error("an empty directory holds files")
+	}
+	if err := os.WriteFile(filepath.Join(home, ".env"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !rootHomeHoldsFiles(home) {
+		t.Error("a directory with .env holds no files")
 	}
 }

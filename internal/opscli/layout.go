@@ -181,20 +181,28 @@ func currentRelease(app string) (string, error) {
 }
 
 // rootHomeHoldsFiles reports whether app (followed when it is a link, as
-// the scripts do) is root's and holds anything besides lost+found: the
-// scripts' root-owned home that is not empty (lens_home_holds_files). A
-// directory root cannot list counts as holding files, so the check fails
-// closed.
+// the scripts do) is a root-owned directory holding anything besides
+// lost+found: the scripts' root-owned home that is not empty
+// (lens_home_holds_files). Anything that is not a directory holds nothing,
+// as the scripts' find lists nothing below it, and is never opened: a FIFO
+// would wait for a writer. A root-owned directory that cannot be listed
+// counts as holding files, so the check fails closed.
 func rootHomeHoldsFiles(app string) bool {
 	var st syscall.Stat_t
-	if err := syscall.Stat(app, &st); err != nil || st.Uid != 0 {
+	if err := syscall.Stat(app, &st); err != nil || st.Uid != 0 || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		return false
 	}
-	f, err := os.Open(app) //nolint:gosec // a directory listing, nothing read from it
+	// O_DIRECTORY refuses whatever took the directory's place since the
+	// stat, and O_NONBLOCK keeps even that open from waiting on a FIFO.
+	fd, err := syscall.Open(app, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return true
+		return !errors.Is(err, syscall.ENOTDIR) && !errors.Is(err, syscall.ENOENT)
 	}
+	f := os.NewFile(uintptr(fd), app)
 	defer func() { _ = f.Close() }()
+	if err := syscall.Fstat(fd, &st); err != nil || st.Uid != 0 {
+		return err != nil
+	}
 	for {
 		names, err := f.Readdirnames(16)
 		for _, n := range names {
