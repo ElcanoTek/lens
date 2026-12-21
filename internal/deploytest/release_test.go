@@ -175,6 +175,8 @@ type releaseFixture struct {
 	wrongTag   bool
 	wrongSHA   bool
 	failVerify bool
+	// layout, when non-zero, is the "layout" release.json declares.
+	layout int
 }
 
 func (f *releaseFixture) update(fn func(*releaseFixture)) {
@@ -245,11 +247,15 @@ esac
 		tamperBin := f.tamperBin
 		tamperJSON := f.tamperJSON
 		failVerify := f.failVerify
+		layout := ""
+		if f.layout != 0 {
+			layout = fmt.Sprintf(`,"layout":%d`, f.layout)
+		}
 		f.mu.Unlock()
 
 		binDigest := sha256Hex(binBytes)
-		relJSON := []byte(fmt.Sprintf(`{"schema":1,"tag":%q,"version":%q,"commit":%q,"built_at":"2026-11-07T00:00:00Z","binaries":{"lens-linux-amd64":%q,"lens-linux-arm64":%q}}`+"\n",
-			relTag, strings.TrimPrefix(relTag, "v"), relCommit, binDigest, binDigest))
+		relJSON := []byte(fmt.Sprintf(`{"schema":1,"tag":%q,"version":%q,"commit":%q,"built_at":"2026-11-07T00:00:00Z"%s,"binaries":{"lens-linux-amd64":%q,"lens-linux-arm64":%q}}`+"\n",
+			relTag, strings.TrimPrefix(relTag, "v"), relCommit, layout, binDigest, binDigest))
 		jsonDigest := sha256Hex(relJSON)
 		sums := []byte(fmt.Sprintf("%s  lens-linux-amd64\n%s  lens-linux-arm64\n%s  release.json\n",
 			binDigest, binDigest, jsonDigest))

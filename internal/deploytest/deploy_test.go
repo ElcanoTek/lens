@@ -116,7 +116,7 @@ func TestBootstrapBuildsOutsideTheServiceTree(t *testing.T) {
 		strings.Contains(src, `"$APP_DIR/deploy/`) {
 		t.Error("bootstrap.sh builds in, or copies root's binary from, the service-owned tree")
 	}
-	if build, chown := strings.Index(src, `lens_build "$PRIV_DIR/tree"`), strings.Index(src, `chown -R "$APP_USER:$APP_USER" "$APP_DIR"`+"\nelse\n"); build < 0 || chown < build {
+	if build, chown := strings.Index(src, `lens_build "$PRIV_DIR/tree"`), strings.Index(src, `"$INSTALL_SRC_DIR/" "$APP_DIR/"`+"\nchown -R \"$APP_USER:$APP_USER\" \"$APP_DIR\""); build < 0 || chown < build {
 		t.Error("bootstrap.sh hands $APP_DIR to the service user before building root's binary")
 	}
 }
@@ -605,8 +605,12 @@ func TestUpdateScriptMigrationContract(t *testing.T) {
 		t.Error("the Python venv must be retired after the health check, never before")
 	}
 	// The build fails before anything live is touched.
-	if strings.Index(src, `lens_build "$STAGING"`) > strings.Index(src, `systemctl stop "$SERVICE"`) {
+	if strings.Index(src, `lens_build "$STAGING"`) > strings.Index(src, "trap rollback EXIT\nsystemctl stop \"$SERVICE\"") {
 		t.Error("the staging build must precede the service stop")
+	}
+	// So does staging a release folder, on the new layout.
+	if strings.Index(src, `lens_l2_stage "$staged_bin"`) > strings.Index(src, `systemctl stop "$SERVICE"`) {
+		t.Error("the release must be staged before the service stops")
 	}
 	if strings.Contains(src, "python") || strings.Contains(src, " uv ") {
 		t.Error("update.sh must not need Python or uv")

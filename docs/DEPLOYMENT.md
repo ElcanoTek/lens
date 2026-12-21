@@ -485,45 +485,164 @@ Commands that need root re-run themselves under `sudo`; `lens token`,
 An operator needs sudo rights but not a root shell. `lens --help` lists every
 command.
 
-### The new layout (root-owned `/opt/lens`)
+### The new layout (root-owned `/opt/lens` with release folders)
 
 A box whose `/opt/lens` passes the root-trusted check (`lens internal
 check-trusted /opt/lens`: every component from `/` root's, closed to group and
-others, no ACL) and has a release installed (`bin/lens`) is on the new layout
-(a root-owned but empty `/opt/lens`, made by hand or a mounted volume, takes the
-old path, as a missing one does): `/opt/lens` is root's, and only
-`managed-files/`, `data/`, podman's `.local`, `.config` and `.cache`, and
-`/var/lib/lens` are the service's. No box is on it yet: fresh installs move to
-it in a later release, existing boxes through a migration command. On such a
-box root never works inside the service's directories itself; it runs a
-process as the service through one runner (the service's uid and groups, a
-clean environment, no terminal, piped output with control characters removed,
-a timeout):
+others, no ACL) and holds release folders (a `current` link whose
+`bin/lens` exists) is on the new layout (a root-owned but empty `/opt/lens`,
+made by hand or a mounted volume, takes the old path, as a missing one does):
 
-- `lens token`, `lens access`, `lens submit` (from a non-root operator they
-  re-run under sudo first, then go through the runner) and the access-database
-  migration in `lens update` and bootstrap (`lens internal migrate-access-db`,
-  which also makes `/var/lib/lens` when missing);
-- `.env` is root's (`root:lens 0640`): `lens env set`, `lens env edit` and the
-  update's `AUTH_SIGNING_PUBKEY` prompt write it as a temp file renamed into
-  place;
-- the unit installed is `deploy/lens-layout2.service`, which has no
-  `StateDirectory=` (systemd would re-own `/var/lib/lens` recursively as root
-  on every start).
+```
+/opt/lens/                    root:root 0755   the Lens home and WorkingDirectory
+  releases/<id>/              root:root 0755   sealed: bin/lens scripts/ deploy/ REVISION MANIFEST
+  current, previous           root symlinks    -> releases/<id>, replaced by rename
+  bin                         root symlink     -> current/bin (the unit keeps /opt/lens/bin/lens)
+  .env  .env.shared config.json  root:lens 0640  written only by root, by rename
+  .lens-retired/              root:root 0700   releases that no longer verified, kept for a look
+  managed-files/ .local/ .config/ .cache/  lens:lens  the service's
+/opt/lens-src/                root:root 0700   root-only git clone
+/usr/local/lib/systemd/system/lens.service     the current release's deploy/lens-layout2.service
+/usr/local/bin/lens, /etc/motd                 copies from the current release
+```
+
+`<id>` is the release tag, or `src-<sha12>-<utc>` for a source build. A release
+is staged in a root-only `releases/.incoming-XXXXXX` from the signed binary (or
+a build in the root-only clone) plus the clone's `scripts/` and `deploy/` at
+the release's commit, sealed (`lens internal release-seal`: modes made 0644 or
+0755, a setuid or setgid file, a symlink or a hard link refused, and a
+`MANIFEST` with every file's sha256 and mode written last) and renamed into
+place. Nothing writes into an existing release: one that already exists is
+reused when it verifies (`lens internal release-verify`) and is otherwise moved
+into the root-only `/opt/lens/.lens-retired/` (inside the home, so the move
+is a rename on the home's own filesystem, never a copy). Every release must
+say it is layout 2: a signed `release.json` with `"layout": 2`, or a source
+checkout whose `deploy/layout` says `2`. No published release says so yet, so no box is on this layout; fresh
+installs and a migration command for existing boxes come in a later release.
+
+On such a box:
+
+- `lens update`, `lens rebuild`, `lens host` and `lens rollback` run the
+  current release's own `scripts/` from its `releases/<id>` folder, once the
+  root-owned CLI has verified that whole release (every helper a script
+  sources runs as root too). An operator's command re-runs under sudo before
+  it touches anything, so the 0700 clone needs no access. An update from
+  source refuses a branch whose commit has no `deploy/layout` saying 2 before
+  the clone moves to it. `update.sh` checks the clone is
+  root-only all the way down before root runs git in it, stages the target as a
+  new release, then hands over to the staged release's own `update.sh`, which
+  runs the podman steps and then switches to it (below). After a successful
+  update every release but `current` and `previous` is deleted.
+  `lens rebuild` rebuilds the current release's commit (its `REVISION`), not
+  whatever the clone was left on, so it never redeploys a release that an
+  update or `lens rollback` just switched away from. The service's folders are
+  made before podman runs as the service.
+- Every switch between releases (an update, a bootstrap re-run, a fresh
+  install, `lens rollback`) is one function, `lens_l2_activate` in
+  `scripts/lib/layout2.sh`, so all of them keep the same order:
+  1. Preflight, changing nothing: a binary root already trusts verifies the
+     target release, and no unit file in `/etc/systemd/system` shadows the
+     one installed. A failure here leaves the service running.
+  2. Only then is the service stopped and the access database migrated (as
+     the service). The migration waits for systemd to answer that the
+     service is inactive, failed or not loaded; any other answer, or none
+     (systemctl cannot reach systemd), stops the switch here. If this step
+     fails, nothing has switched and the service is started again.
+  3. `current` moves to the target, and the release it leaves stays
+     reachable as `previous` (unless both were built from the same commit,
+     so `lens rebuild` keeps the rollback target); the target's unit, CLI
+     and motd are installed, the service starts, and `/health` is checked.
+  4. On any failure in 2 or 3 (or an interrupt) it switches back, once
+     systemd answers that the service stopped (otherwise `current` stays
+     where it is and the reason is printed). The release to return to is
+     verified first, and one that no longer verifies is never switched
+     back to: the service is left stopped and the reason printed. Otherwise `current`, `previous`, the unit and the
+     CLI are put back and it is started and health-checked. Older releases
+     are pruned only after the new one is healthy.
+- `lens rollback` checks `previous` with the current release's binary (never
+  `previous`'s own, which runs as root only once it verifies), switches to it
+  as above and, once it is healthy, clears `previous` (a second rollback
+  refuses). A rollback whose target fails its health check switches back to
+  the release it left, with `previous` as it was. There are no snapshots of a
+  live tree.
+- `lens config edit` edits a copy of `config.json` in root's
+  `/run/lens-deploy` (starting from the defaults when there is none) and writes
+  back only a JSON object, `root:lens 0640`, by rename. `lens env edit` does the
+  same for `.env`. Either takes effect after `lens restart`.
+- Bootstrap makes its clone first: it reuses `/opt/lens-src` only when the
+  current release's binary finds it root-only all the way down and git sees
+  no change in it (an edited or untracked file would be staged into the
+  release), and then first brings it to the tip of origin's default branch, as
+  a fresh clone is (a clone left on an older tag would otherwise run that
+  tag's `bootstrap.sh`); otherwise it
+  clones afresh into `/opt/.lens-src-new-XXXXXX` (`git clone` as root, then
+  0700), moves the old one into `/opt/.lens-retired/`. Either way it re-runs the clone's
+  own `bootstrap.sh`, only when the clone says layout 2 (an older
+  `bootstrap.sh` would sync a tree over the home), and that script sources
+  every helper before it moves the clone to the release it installs.
+- `lens update` says "nothing to update" only when the live release is
+  already the target: on release folders `current` must name a release of
+  that commit with `bin` going through it, not only `.deployed-revision`.
+  It compares the target, and lists incoming commits, against the commit the
+  box runs (the current release's), not the clone's `HEAD`, which a switch
+  back or `lens rollback` leaves on the release that was left.
+- `lens migrate-access-db` stops only root on a broken home; the service half
+  that `lens internal migrate-access-db` runs is not root and acts on nothing
+  of root's.
+- `lens submit` by an operator who is not root re-runs under sudo before it
+  looks at a root-owned home, as the other operator commands do. The clone's own `HEAD` never
+  picks the target: it is `--tag`, else the latest release, or with
+  `--from-source` the tip of origin's default branch. A fresh install builds
+  the home in a root-only `/opt/.lens-new-XXXXXX` and renames it to
+  `/opt/lens` once it holds a current release, so `/opt/lens` cannot be a
+  mount point (bootstrap stops and says so; mount the volume at `/opt`). A
+  re-run switches as `lens update` does: the service keeps running until the
+  preflight checks pass, and a new release that fails its health check is
+  switched away from.
+- Root never works inside the service's directories itself; it runs a process
+  as the service through one runner (the service's uid and groups, a clean
+  environment, no terminal, piped output with control characters removed, a
+  timeout): `lens token`, `lens access`, `lens submit` (from a non-root
+  operator they re-run under sudo first), the access-database migration
+  (`lens internal migrate-access-db`, which also makes `/var/lib/lens` when
+  missing) and podman (`lens internal podman`). Root makes the service's
+  missing top-level folders empty (`lens internal service-dirs`) and never
+  goes below them.
+- The unit (`deploy/lens-layout2.service`) has no `StateDirectory=`: systemd
+  would re-own `/var/lib/lens` recursively as root on every start. It is
+  installed in `/usr/local/lib/systemd/system`, so `/etc/systemd/system` stays
+  free for a mask; a unit file there stops the update.
+- `lens run`, `lens manage` and `lens serve` refuse to run as root (the
+  dashboard is the service's, started by systemd), and so does
+  `lens migrate-access-db` (root's form is `lens internal migrate-access-db`,
+  which runs the migration as the service). They ask about the home they
+  really use, not only `LENS_APP_DIR`: `LENS_HOME` or the working directory,
+  and the folders of the paths `--env-file`, `--legacy` and `--target` name,
+  each made absolute and asked with every folder above it (so a working
+  directory or path inside the home counts as the home).
+- An operator who is not root decides nothing on a root-owned `/opt/lens`:
+  `update`, `rebuild`, `rollback`, `host`, `env`, `config`, `token` and
+  `access` re-run under sudo first, so a home closed to the operator (a 0750
+  `root:lens`, say) is never read as the old layout.
 
 A `/opt/lens` that is root's and has a release installed but fails the
-root-trusted check (a directory on the way was opened to its group, say) is
-neither: `lens update` and bootstrap stop before changing anything in it, since
-the old path would hand the tree to the service. Fix the path's permissions,
-or `chown -R lens:lens /opt/lens` to keep the old layout. So is a root-owned
-`/opt/lens` that holds files but no `bin/lens` (an install that stopped part
-way): put the release back with
-`install -D -o root -g root -m 0755 /usr/local/bin/lens /opt/lens/bin/lens` and
-re-run. Bootstrap itself never leaves that state: on the new layout it replaces
-`bin/lens` by a rename, so the release is never missing. Every release file
-bootstrap and `lens update` install there is root's and closed to group and
-other write, whatever modes the checkout had (one built under umask 0002), so
-the runner's check of `bin/lens` holds after an update.
+root-trusted check (a directory on the way was opened to its group, say), or
+has no release folders, or has release folders but no current release (a
+missing or dangling `current`, or one not written exactly as
+`releases/<id>`: a trailing slash or an absolute path reaches the same files
+but the switch, the switch back and pruning cannot read it), is neither:
+`lens update` and bootstrap stop before changing anything in it, since the
+old path would hand the tree to the service.
+Whenever such a home holds files, every `lens` command that acts on the home as root
+(`update`, `rebuild`, `rollback`, `host`, `env`, `config`, `submit`, `token`,
+`access`, `migrate-access-db`, and root's `run` and `manage`) refuses too,
+rather than taking the old path.
+Fix the path's permissions, or `chown -R lens:lens /opt/lens` to keep the old
+layout. So is a root-owned `/opt/lens` that holds files but no release at all
+(an install that stopped part way; an empty one, or one with only
+`lost+found`, takes the old path): move it aside and re-run bootstrap.
+Bootstrap itself never leaves that state, since it builds a fresh home beside
+`/opt/lens` and renames it into place.
 
 `lens token` and `lens access` refuse a service account that is root
 (`LENS_APP_USER=root`, which the sudo re-run carries), as the runner does.
@@ -539,6 +658,8 @@ Every other box keeps the behaviour described above.
 | `lens logs` | `journalctl -fu lens.service` |
 | `lens logs [args…]` | Passes arguments straight to journalctl, e.g. `lens logs -n 200 --since -1h` |
 | `lens update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade] [--from-source]` | Fetch, verify and stage the signed release binary (or build from source with `--from-source`), restart, health check; restore the previous release on failure |
+| `lens rollback` | New layout only: switch back to the previous release folder, restart, health check |
+| `lens config edit` | New layout only: edit `config.json` as a copy, written back `root:lens 0640` |
 | `lens doctor [--json] [--strict] [--public-url https://HOST]` | Read-only diagnostics; exit 1 on failures (also warnings with `--strict`) |
 | `lens host check` | Refresh DNF metadata and show package updates |
 | `lens host update [--yes]` | Upgrade packages from enabled DNF repositories |

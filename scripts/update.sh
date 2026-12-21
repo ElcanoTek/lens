@@ -12,6 +12,16 @@
 # installs the Go toolchain itself, snapshots the Python venv with the code so
 # a failed health check brings the Python release back, and retires the venv
 # only once the Go release has answered /health.
+#
+# On the new layout (F-127 redesign: a root-trusted Lens home with release
+# folders, scripts/lib/layout2.sh) the run has two halves. The current
+# release's copy of this script fetches and verifies the target in the
+# root-only clone (--repo, never this script's own location) and stages it
+# as a new, sealed releases/<id>; it then re-executes the staged release's
+# own copy (LENS_UPDATE_STAGED=<id>), which switches current to it,
+# installs its unit and CLI, restarts and health-checks, and on failure
+# switches back. Nothing is rsynced into or out of the home and no snapshot
+# of it is taken: rollback is a switch between release folders.
 
 set -euo pipefail
 # Every root step starts from umask 022, whatever the caller's shell had:
@@ -55,15 +65,23 @@ while [[ $# -gt 0 ]]; do
       RELEASE_TAG="$2"; EXPLICIT_TAG=1; export LENS_UPDATE_TAG="$2"; shift 2 ;;
     --tag=*)
       RELEASE_TAG="${1#--tag=}"; EXPLICIT_TAG=1; export LENS_UPDATE_TAG="$RELEASE_TAG"; shift ;;
+    --repo)
+      [[ $# -ge 2 && -n "${2:-}" ]] || { echo "--repo requires the source clone's path" >&2; exit 2; }
+      SRC_DIR="$2"; shift 2 ;;
     --help|-h) echo 'Usage: lens update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade] [--from-source] (or lens rebuild [--from-source] to deploy the current checkout)'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 set -- "${ORIG_ARGS[@]}"
+# The libraries beside this script: on the old layout this script is the
+# clone's own ($SRC_DIR/scripts), on the new one a release folder's.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/deploy.sh
-. "$SRC_DIR/scripts/lib/deploy.sh"
+. "$SCRIPT_DIR/lib/deploy.sh"
 # shellcheck source=lib/release.sh
-. "$SRC_DIR/scripts/lib/release.sh"
+. "$SCRIPT_DIR/lib/release.sh"
+# shellcheck source=lib/layout2.sh
+. "$SCRIPT_DIR/lib/layout2.sh"
 # One spelling for root's own paths: no trailing slash (lens_clean_dir).
 SRC_DIR="$(lens_clean_dir "$SRC_DIR")"
 APP_DIR="$(lens_clean_dir "$APP_DIR")"
@@ -81,6 +99,20 @@ warn() { printf '%s! %s%s\n' "$c_yellow" "$*" "$c_reset" >&2; }
 die()  { printf '%s✗ %s%s\n' "$c_red" "$*" "$c_reset" >&2; exit 1; }
 
 [[ $EUID -eq 0 || "${LENS_UPDATE_TEST_NONROOT:-0}" == 1 ]] || die "run as root: sudo lens update"
+# deployed_is SHA: the live install already runs SHA, so there is nothing to
+# update. .deployed-revision says so on the old layout. On the release
+# folders current must also name a release built from SHA, with bin going
+# through it: a current an operator pointed back by hand, or a bin link that
+# went missing, leaves .deployed-revision behind, and the update repairs them.
+deployed_is() {
+  local cur
+  [[ "$(cat "$APP_DIR/.deployed-revision" 2>/dev/null || true)" == "$1" ]] || return 1
+  [[ "$NEW_LAYOUT" == 1 ]] || return 0
+  cur="$(lens_l2_target "$APP_DIR" current)"
+  [[ -n "$cur" && "$(readlink -- "$APP_DIR/bin" 2>/dev/null)" == current/bin ]] || return 1
+  [[ "$(lens_l2_revision "$APP_DIR" "$cur" 2>/dev/null)" == "$1" ]]
+}
+
 [[ -d "$SRC_DIR/.git" ]] || die "no source checkout at $SRC_DIR"
 [[ -d "$APP_DIR" ]]      || die "no existing install at $APP_DIR"
 lens_lock "$@"
@@ -97,12 +129,49 @@ case "$layout_rc" in
   1) ;;
   *) die "stopping before anything changes" ;;
 esac
+# Set only by this script, when the current release's copy hands the
+# install to the copy in the release it just staged.
+STAGED_ID="${LENS_UPDATE_STAGED:-}"
+[[ -z "$STAGED_ID" || "$NEW_LAYOUT" == 1 ]] || die "LENS_UPDATE_STAGED is only for a home with release folders"
+if [[ "$NEW_LAYOUT" == 1 ]]; then
+  # Every release must say it is layout 2 (R4): one published before the
+  # release folders is refused at its signed release.json.
+  export LENS_RELEASE_NEED_LAYOUT2=1
+  # The current release's binary, root's: every directory to it passed
+  # the root-trusted check, and so must the file itself.
+  CUR_BIN="$(lens_l2_current_bin "$APP_DIR")" \
+    || die "$APP_DIR/current/bin/lens is not root-trusted; stopping before anything changes"
+  # Root runs git only in a clone nobody but root can write (R5).
+  if [[ -z "$STAGED_ID" ]]; then
+    "$CUR_BIN" internal check-trusted-tree "$SRC_DIR" \
+      || die "the source clone $SRC_DIR is not root-only (see above); stopping before anything changes"
+  fi
+fi
 
+if [[ -z "$STAGED_ID" ]]; then # the fetch: the staged release's copy skips it
 step "1/4  Fetching latest"
 cd "$SRC_DIR"
 git() { lens_git "$SRC_DIR" "$@"; }
 before_sha="$(git rev-parse HEAD)"
 [[ -z "$(git status --porcelain)" ]] || die "source checkout has local changes — commit or stash them first"
+if [[ "$NEW_LAYOUT" == 1 && "${LENS_UPDATE_NO_PULL:-0}" == "1" && -z "${LENS_UPDATE_BASE_SHA:-}" ]]; then
+  # lens rebuild rebuilds the current release's commit. The clone's HEAD is
+  # whatever the last update left, which after a switch back or lens
+  # rollback is the release that failed.
+  cur_rev="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)")" && [[ "$cur_rev" =~ ^[0-9a-f]{40}$ ]] \
+    || die "$APP_DIR/current has no REVISION to rebuild"
+  git checkout --quiet --detach "$cur_rev" || die "the current release's commit ${cur_rev:0:12} is not in $SRC_DIR"
+fi
+if [[ "$NEW_LAYOUT" == 1 && -z "${LENS_UPDATE_BASE_SHA:-}" ]]; then
+  # What the box runs is the current release's commit, not the clone's
+  # HEAD: a switch back or lens rollback leaves the clone on the release
+  # that was left. "Nothing to update" and the incoming commits are asked
+  # of the live commit (kept as the clone's HEAD when the clone lacks it).
+  live_rev="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)" 2>/dev/null || true)"
+  if [[ "$live_rev" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$live_rev^{commit}" 2>/dev/null; then
+    before_sha="$live_rev"
+  fi
+fi
 
 if [[ "$FROM_SOURCE" != "1" ]]; then
   if [[ "${LENS_UPDATE_REEXEC:-0}" == "1" ]]; then
@@ -167,7 +236,7 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
       warn "rolling back from deployed commit ${deployed_sha:0:12} to ancestor release $RELEASE_TAG (${after_sha:0:12})"
     fi
 
-    if [[ -z "${LENS_UPDATE_BASE_SHA:-}" && "$before_sha" == "$after_sha" && "$(cat "$APP_DIR/.deployed-revision" 2>/dev/null || true)" == "$after_sha" ]]; then
+    if [[ -z "${LENS_UPDATE_BASE_SHA:-}" && "$before_sha" == "$after_sha" ]] && deployed_is "$after_sha"; then
       ok "already on $RELEASE_TAG (${after_sha:0:12}) — nothing to update"; exit 0
     fi
     if [[ "$before_sha" != "$after_sha" ]]; then
@@ -191,7 +260,9 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
     git checkout --quiet --detach "refs/tags/$RELEASE_TAG"
     ok "checked out verified release $RELEASE_TAG (${after_sha:0:12})"
 
-    if [[ "$checkout_before_tag" != "$after_sha" ]] && ! git diff --no-ext-diff --no-textconv --quiet "$checkout_before_tag" "$after_sha" -- scripts/update.sh scripts/lib/deploy.sh scripts/lib/release.sh; then
+    # On the new layout the staged release's own copy takes over after
+    # staging, whatever changed.
+    if [[ "$NEW_LAYOUT" != 1 && "$checkout_before_tag" != "$after_sha" ]] && ! git diff --no-ext-diff --no-textconv --quiet "$checkout_before_tag" "$after_sha" -- scripts/update.sh scripts/lib/deploy.sh scripts/lib/release.sh; then
       warn "update.sh changed in this release — re-executing the verified release script"
       exec env LENS_UPDATE_NO_PULL=1 LENS_UPDATE_REEXEC=1 LENS_UPDATE_YES=1 \
         LENS_UPDATE_BASE_SHA="$before_sha" LENS_UPDATE_TAG="$RELEASE_TAG" LENS_FROM_SOURCE=0 \
@@ -217,7 +288,9 @@ else
   elif [[ "$current_branch" != "HEAD" ]]; then
     target_branch="$current_branch"
   else
-    mapfile -t matching < <(git branch --points-at HEAD --format='%(refname:short)')
+    # Local branches only: `git branch --points-at` also lists the detached
+    # HEAD itself, as "(HEAD detached at …)".
+    mapfile -t matching < <(git for-each-ref --points-at HEAD --format='%(refname:short)' refs/heads/)
     if [[ ${#matching[@]} -eq 1 ]]; then
       target_branch="${matching[0]}"
       warn "HEAD is detached — recovering tracked branch '$target_branch'"
@@ -232,8 +305,14 @@ else
   fi
   target_ref="origin/$target_branch"
   after_sha="$(git rev-parse "$target_ref")"
+  # On the release folders the target must know them, asked of the commit
+  # before the clone moves to it: a refused branch never becomes the one
+  # later updates follow, nor its bootstrap.sh the clone's.
+  if [[ "$NEW_LAYOUT" == 1 ]] && ! lens_l2_commit_layout "$SRC_DIR" "$after_sha"; then
+    die "$target_ref (${after_sha:0:12}) predates the layout-2 release folders (no deploy/layout saying 2); the clone is unchanged, live install untouched"
+  fi
 
-  if [[ "$before_sha" == "$after_sha" && "$(cat "$APP_DIR/.deployed-revision" 2>/dev/null || true)" == "$after_sha" ]]; then
+  if [[ "$before_sha" == "$after_sha" ]] && deployed_is "$after_sha"; then
     ok "already on ${after_sha:0:12} — nothing to update"; exit 0
   fi
   say; printf '%s  incoming commits:%s\n' "$c_dim" "$c_reset"
@@ -261,12 +340,13 @@ else
   # old inode across the checkout above), so a fix to update.sh itself
   # would otherwise only take effect on the NEXT update. If this update
   # changed update.sh, re-exec the fresh copy in rebuild-only mode.
-  if ! git diff --no-ext-diff --no-textconv --quiet "$before_sha" "$after_sha" -- scripts/update.sh scripts/lib/deploy.sh scripts/lib/release.sh; then
+  if [[ "$NEW_LAYOUT" != 1 ]] && ! git diff --no-ext-diff --no-textconv --quiet "$before_sha" "$after_sha" -- scripts/update.sh scripts/lib/deploy.sh scripts/lib/release.sh; then
     warn "update.sh changed in this update — re-executing the new version"
     exec env LENS_UPDATE_NO_PULL=1 LENS_UPDATE_YES=1 LENS_FROM_SOURCE="$FROM_SOURCE" \
       LENS_UPDATE_BASE_SHA="$before_sha" bash "$SRC_DIR/scripts/update.sh"
   fi
 fi
+fi # end of the fetch
 
 # ── 1b. unified-auth key ─────────────────────────────────────────────────
 # Lens verifies the elcano_auth cookie with the auth service's PUBLIC key
@@ -301,9 +381,38 @@ ensure_auth_pubkey() {
   fi
 }
 # On the new layout .env is root's (root:lens 0640) and is written only
-# through `lens env set` from the verified staged binary, after staging
-# (ensure_auth_pubkey_root below).
+# through `lens env set` from the staged release's binary, after staging
+# (ensure_auth_pubkey_root).
 if [[ "$NEW_LAYOUT" != 1 ]]; then ensure_auth_pubkey; fi
+
+# ── unified-auth key, new layout ─────────────────────────────────────────
+# As ensure_auth_pubkey, but .env is root's: read it with the verified
+# binary BIN, and write it the one way root writes configuration (lens env
+# set: a temp file in $APP_DIR, root:lens 0640, renamed into place).
+ensure_auth_pubkey_root() {
+  local bin="$1" found="" f v pubkey_in
+  for f in "$APP_DIR/.env.shared" "$APP_DIR/.env"; do
+    [[ -f "$f" ]] || continue
+    v="$(lens_env_value "$bin" "$f" AUTH_SIGNING_PUBKEY)"
+    [[ -n "$v" ]] && found="$v"
+  done
+  [[ -n "$found" ]] && return 0
+  warn "AUTH_SIGNING_PUBKEY is not set: Lens can't verify the elcano_auth"
+  warn "cookie, so every request will redirect to auth in a loop until it is."
+  if [[ -t 0 ]]; then
+    printf '%s?%s Paste it now (run `auth pubkey` on the auth host; blank to skip): ' "$c_cyan" "$c_reset"
+    read -r pubkey_in
+    if [[ -n "$pubkey_in" ]]; then
+      AUTH_SIGNING_PUBKEY="$pubkey_in" LENS_APP_USER="$APP_USER" "$bin" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY \
+        || die "could not write AUTH_SIGNING_PUBKEY to $APP_DIR/.env; live install untouched"
+      ok "AUTH_SIGNING_PUBKEY written to $APP_DIR/.env"
+    else
+      warn "skipped; set it later with: lens env edit   (then: lens restart)"
+    fi
+  else
+    warn "non-interactive; set it with: lens env edit   (then: lens restart)"
+  fi
+}
 
 # ── 1c. rootless podman for deep scrapes ─────────────────────────────────
 # Heals boxes bootstrapped before deep-scrape support: system users get no
@@ -344,7 +453,7 @@ ensure_rootless_podman() {
     fi
   fi
 }
-ensure_rootless_podman
+if [[ "$NEW_LAYOUT" != 1 ]]; then ensure_rootless_podman; fi
 
 # ── 1d. Caddy's global options ───────────────────────────────────────────
 # Bootstrap writes `admin off` and `servers { protocols h1 h2 }` into the
@@ -452,9 +561,10 @@ ensure_caddy_global() {
     warn "$CADDYFILE is not a regular file — left alone; lens doctor shows what its global block needs"
     return 0
   fi
-  # The checked-out release's helper: sourced here, after the checkout.
+  # The checked-out release's helper: sourced here, after the checkout (on
+  # the new layout, the staged release's own).
   # shellcheck source=lib/caddy-site.sh
-  . "$SRC_DIR/scripts/lib/caddy-site.sh"
+  . "$CADDY_SITE_LIB"
   local dir rc=0 out line before after state running
   local skip="(LENS_UPDATE_SKIP_CADDY=1 skips this step)"
   # The exit trap from here on; a signal exits through it too.
@@ -527,7 +637,97 @@ ensure_caddy_global() {
   caddy_done
   ok "Caddy: admin API off and HTTP/1.1 + HTTP/2 only in $CADDYFILE's global block; Caddy restarted"
 }
-ensure_caddy_global
+if [[ "$NEW_LAYOUT" != 1 ]]; then
+  CADDY_SITE_LIB="$SRC_DIR/scripts/lib/caddy-site.sh"
+  ensure_caddy_global
+fi
+
+# ── the new layout ───────────────────────────────────────────────────────
+if [[ "$NEW_LAYOUT" == 1 && -z "$STAGED_ID" ]]; then
+  step "2/4  Staging release"
+  lens_l2_sweep "$APP_DIR"
+  [[ -d "$APP_DIR/releases" && ! -L "$APP_DIR/releases" ]] || die "$APP_DIR/releases is missing"
+  # Root-only work space inside releases/ (0700): the signed download or
+  # the source build; never a path the service can reach.
+  WORK="$(mktemp -d "$APP_DIR/releases/.build-XXXXXX")"
+  trap 'rm -rf "$WORK"' EXIT
+  if [[ "$FROM_SOURCE" == "1" ]]; then
+    lens_l2_src_layout "$SRC_DIR" \
+      || die "${after_sha:0:12} predates the layout-2 release folders (no deploy/layout saying 2); refusing to build it here; live install untouched"
+    lens_ensure_go || die "could not install the Go toolchain (dnf install golang make); live install untouched"
+    describe="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" describe 2>/dev/null || git describe --tags --always --dirty 2>/dev/null || printf '%s' "${after_sha:0:12}")"
+    rsync -a "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$WORK/tree/"
+    lens_build "$WORK/tree" "$after_sha" "$describe" || die "build failed; live install untouched"
+    staged_bin="$WORK/tree/bin/lens"
+    release_id="$(lens_l2_source_id "$after_sha")"
+  else
+    staged_bin="$(lens_release_fetch "$SRC_DIR" "$RELEASE_TAG" "$WORK/release" "$LENS_COSIGN_CACHE" "$after_sha")" \
+      || die "signed release verification failed for $RELEASE_TAG; live install untouched"
+    release_id="$RELEASE_TAG"
+  fi
+  # Both must hold: the binary exits 0 and names the commit.
+  built="$("$staged_bin" --version 2>/dev/null)" || die "staged bin/lens --version failed (printed: ${built:-nothing}); live install untouched"
+  [[ "$built" == *"$after_sha"* ]] || die "staged bin/lens does not report ${after_sha:0:12} (got: ${built:-nothing}); live install untouched"
+  lens_l2_stage "$staged_bin" "$APP_DIR" "$release_id" "$SRC_DIR" "$after_sha" "$staged_bin" \
+    || die "could not stage releases/$release_id (see above); live install untouched"
+  rm -rf "$WORK"
+  trap - EXIT
+  ok "staged releases/$release_id: $built"
+  # The rest runs from the staged release's own, sealed copy. The summary
+  # starts from what is deployed, whatever the clone held before the fetch.
+  exec env LENS_UPDATE_STAGED="$release_id" \
+    LENS_UPDATE_BASE_SHA="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)" 2>/dev/null || printf '%s' "$before_sha")" \
+    bash "$APP_DIR/releases/$release_id/scripts/update.sh" --repo "$SRC_DIR"
+fi
+if [[ "$NEW_LAYOUT" == 1 ]]; then
+  lens_l2_valid_id "$STAGED_ID" || die "not a release id: $STAGED_ID"
+  REL="$APP_DIR/releases/$STAGED_ID"
+  [[ "$SCRIPT_DIR" -ef "$REL/scripts" ]] || die "the install half must run from $REL/scripts"
+  NEW_BIN="$REL/bin/lens"
+  lens_l2_verify "$CUR_BIN" "$APP_DIR" "$STAGED_ID" || die "releases/$STAGED_ID does not verify; live install untouched"
+  "$NEW_BIN" internal check-trusted "$APP_DIR" \
+    || die "the layout checks disagree about $APP_DIR (releases/$STAGED_ID does not trust it); live install untouched"
+  after_sha="$(lens_l2_revision "$APP_DIR" "$STAGED_ID")"
+  before_sha="${LENS_UPDATE_BASE_SHA:-$after_sha}"
+  # shellcheck disable=SC2034  # read by lens_l2_activate (lib/layout2.sh)
+  L2_UNIT="${LENS_L2_UNIT_DIR:-/usr/local/lib/systemd/system}/lens.service"
+  ensure_auth_pubkey_root "$NEW_BIN"
+  CADDY_SITE_LIB="$SCRIPT_DIR/lib/caddy-site.sh"
+  ensure_caddy_global
+  # Podman steps run after staging, as the service, through the runner,
+  # once the service's folders exist: its HOME is root's, so podman could
+  # not make .local, .config or .cache itself.
+  "$NEW_BIN" internal service-dirs --app-dir "$APP_DIR" --user "$APP_USER" \
+    || die "could not make the service's folders; live install untouched"
+  if [[ "${LENS_UPDATE_SKIP_DEEP:-0}" != "1" ]]; then lens_l2_podman "$NEW_BIN" "$APP_DIR" "$APP_USER"; fi
+
+  step "3/4  Switching + restarting + health check"
+  # lens_l2_activate (scripts/lib/layout2.sh) holds the order: preflight,
+  # then stop and the access database step (as the service), switch, start,
+  # health check, and on any failure a switch back to the release that was
+  # current, verified first.
+  [[ -n "$(lens_l2_target "$APP_DIR" current)" ]] || die "$APP_DIR/current does not name a release; live install untouched"
+  lens_l2_activate "$CUR_BIN" "$APP_DIR" "$STAGED_ID" deploy \
+    "$NEW_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER" \
+    || die "update to releases/$STAGED_ID failed (see above)"
+  ok "lens /health → 200 on releases/$STAGED_ID"
+
+  step "4/4  Pruning older releases"
+  lens_l2_prune "$NEW_BIN" "$APP_DIR" || warn "could not prune every older release"
+
+  say
+  printf '%s═══════════════════════════════════════════════%s\n' "$c_green" "$c_reset"
+  printf '%s ✓ Updated %s → %s%s\n' "$c_bold" "${before_sha:0:12}" "${after_sha:0:12}" "$c_reset"
+  printf '%s═══════════════════════════════════════════════%s\n' "$c_green" "$c_reset"
+  say
+  say "  Release:   ${c_dim}$APP_DIR/releases/$STAGED_ID${c_reset}"
+  if [[ -n "$(lens_l2_target "$APP_DIR" previous)" ]]; then
+    say "  Previous:  ${c_dim}$APP_DIR/releases/$(lens_l2_target "$APP_DIR" previous) (lens rollback)${c_reset}"
+  fi
+  say "  Logs:      ${c_dim}lens logs${c_reset}"
+  say "  Diagnose:  ${c_dim}lens doctor${c_reset}"
+  exit 0
+fi
 
 step "2/4  Building staging release"
 # Stage beside $APP_DIR, not in /tmp: a tree built under /tmp keeps its
@@ -541,11 +741,7 @@ STAGING="$(mktemp -d "${APP_DIR}.staging.XXXXXX")"
 # copy of the new binary that root executes and installs as the CLI.
 PRIV_DIR="$(mktemp -d "${APP_DIR}.deploybin.XXXXXX")"
 trap 'rm -rf "$STAGING" "$PRIV_DIR"' EXIT
-# On the new layout every release file is closed to group and other write
-# (LENS_LAYOUT2_MODES): the checkout may have been built under umask 0002.
-STAGE_MODES=()
-if [[ "$NEW_LAYOUT" == 1 ]]; then STAGE_MODES=("${LENS_LAYOUT2_MODES[@]}"); fi
-rsync -a "${STAGE_MODES[@]}" "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$STAGING/"
+rsync -a "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$STAGING/"
 if [[ "$FROM_SOURCE" == "1" ]]; then
   # go + make from dnf when missing (a first Go migration of a Python box has
   # neither). GOTOOLCHAIN=auto then fetches go.mod's pinned release into the
@@ -567,64 +763,20 @@ built="$("$STAGING/bin/lens" --version 2>/dev/null || true)"
 # below the service user owns $STAGING and could swap its bin/ entry, so
 # nothing root executes may come from there.
 install -m 0755 "$STAGING/bin/lens" "$PRIV_DIR/lens"
-# The verified binary confirms bash's answer about the layout; a release that
-# predates the check reads as the old layout, so it is refused on a new one.
-staged_new=0
-if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then staged_new=1; fi
-[[ "$staged_new" == "$NEW_LAYOUT" ]] \
-  || die "the layout checks disagree about $APP_DIR (bash: $NEW_LAYOUT, $built: $staged_new); live install untouched"
+# The verified binary confirms bash's answer about the layout (old, here:
+# the new layout left above).
+if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then
+  die "the layout checks disagree about $APP_DIR (bash: old layout, $built: release folders); live install untouched"
+fi
 # Likewise every file root installs into the system: the unit (its
 # directives run as root) and the motd.
 install -d -m 0755 "$PRIV_DIR/deploy"
 install -m 0644 "$STAGING/deploy/lens.service" "$STAGING/deploy/motd" "$PRIV_DIR/deploy/"
-if [[ "$NEW_LAYOUT" == 1 ]]; then
-  # The new layout's unit has no StateDirectory=; it replaces root's copy of
-  # lens.service.
-  install -m 0644 "$STAGING/deploy/lens-layout2.service" "$PRIV_DIR/deploy/" \
-    || die "this release has no deploy/lens-layout2.service for the new layout; live install untouched"
-  mv -f -- "$PRIV_DIR/deploy/lens-layout2.service" "$PRIV_DIR/deploy/lens.service"
-fi
 chown -R "$BIN_OWNER" "$PRIV_DIR"
-if [[ "$NEW_LAYOUT" == 1 ]]; then
-  # Root's tree stays root's: the release files are root's, and the home
-  # stays enterable (rsync -a gives $APP_DIR the staging tree's own mode).
-  chown -R "$BIN_OWNER" "$STAGING"
-  chmod 0755 "$STAGING"
-else
-  chown -R "$APP_USER:$APP_USER" "$STAGING"
-  chown -R "$BIN_OWNER" "$STAGING/bin"
-fi
+chown -R "$APP_USER:$APP_USER" "$STAGING"
+chown -R "$BIN_OWNER" "$STAGING/bin"
 ok "staging release ready: $built"
 
-# ── unified-auth key, new layout ─────────────────────────────────────────
-# As ensure_auth_pubkey, but .env is root's: read it with the verified
-# binary, and write it the one way root writes configuration (lens env set:
-# a temp file in $APP_DIR, root:lens 0640, renamed into place).
-ensure_auth_pubkey_root() {
-  local found="" f v pubkey_in
-  for f in "$APP_DIR/.env.shared" "$APP_DIR/.env"; do
-    [[ -f "$f" ]] || continue
-    v="$(lens_env_value "$PRIV_DIR/lens" "$f" AUTH_SIGNING_PUBKEY)"
-    [[ -n "$v" ]] && found="$v"
-  done
-  [[ -n "$found" ]] && return 0
-  warn "AUTH_SIGNING_PUBKEY is not set: Lens can't verify the elcano_auth"
-  warn "cookie, so every request will redirect to auth in a loop until it is."
-  if [[ -t 0 ]]; then
-    printf '%s?%s Paste it now (run `auth pubkey` on the auth host; blank to skip): ' "$c_cyan" "$c_reset"
-    read -r pubkey_in
-    if [[ -n "$pubkey_in" ]]; then
-      AUTH_SIGNING_PUBKEY="$pubkey_in" LENS_APP_USER="$APP_USER" "$PRIV_DIR/lens" env set "$APP_DIR/.env" AUTH_SIGNING_PUBKEY \
-        || die "could not write AUTH_SIGNING_PUBKEY to $APP_DIR/.env; live install untouched"
-      ok "AUTH_SIGNING_PUBKEY written to $APP_DIR/.env"
-    else
-      warn "skipped; set it later with: lens env edit   (then: lens restart)"
-    fi
-  else
-    warn "non-interactive; set it with: lens env edit   (then: lens restart)"
-  fi
-}
-if [[ "$NEW_LAYOUT" == 1 ]]; then ensure_auth_pubkey_root; fi
 
 step "3/4  Swapping + restarting"
 BACKUP="$(mktemp -d "${APP_DIR}.rollback.XXXXXX")"
@@ -665,19 +817,12 @@ trap rollback EXIT
 systemctl stop "$SERVICE"
 # Persistent auth state lives in $STATE_DIR (/var/lib/lens), outside the release tree.
 # Stopped first so no session or allowlist write lands between the online
-# backup and the restart on the new database. On the new layout root only
-# makes $STATE_DIR when it is missing (the unit no longer has systemd make
-# it) and runs the migration as the service, through the runner; it then
-# rewrites .env's legacy default itself.
-if [[ "$NEW_LAYOUT" == 1 ]]; then
-  migrate=("$PRIV_DIR/lens" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER")
-else
-  migrate=("$PRIV_DIR/lens" migrate-access-db
-    --legacy "$APP_DIR/data/access.db"
-    --target "$STATE_DIR/access.db"
-    --env-file "$APP_DIR/.env"
-    --owner "$APP_USER")
-fi
+# backup and the restart on the new database.
+migrate=("$PRIV_DIR/lens" migrate-access-db
+  --legacy "$APP_DIR/data/access.db"
+  --target "$STATE_DIR/access.db"
+  --env-file "$APP_DIR/.env"
+  --owner "$APP_USER")
 if ! "${migrate[@]}"; then
   systemctl start "$SERVICE" 2>/dev/null || true
   die "could not prepare persistent Lens access database; previous service restarted"
@@ -687,7 +832,7 @@ fi
 # (data), rootless podman's storage/config under the service user's home
 # (.local/.config/.cache hold the pre-seeded Chrome image) and a Python-era
 # .venv, which stays until the new release is healthy.
-rsync -a --delete "${STAGE_MODES[@]}" "${LENS_STATE_EXCLUDES[@]}" \
+rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" \
   "$STAGING/" "$APP_DIR/"
 chown -R "$BIN_OWNER" "$APP_DIR/bin"
 if command -v restorecon >/dev/null 2>&1; then

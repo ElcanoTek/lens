@@ -203,7 +203,7 @@ func newUpdateBoxIn(t *testing.T, dir string) updateBox {
 
 	// Source checkout: the real deploy scripts + unit, a fake build.
 	for _, rel := range []string{
-		"scripts/update.sh", "scripts/lib/deploy.sh", "scripts/lib/release.sh", "scripts/lib/caddy-site.sh",
+		"scripts/update.sh", "scripts/lib/deploy.sh", "scripts/lib/release.sh", "scripts/lib/layout2.sh", "scripts/lib/caddy-site.sh",
 		"scripts/version.sh", "scripts/cosign.lock", "deploy/lens.service", "deploy/lens-layout2.service", "deploy/motd",
 	} {
 		write(t, filepath.Join(b.src, rel), read(t, rel), 0o755)

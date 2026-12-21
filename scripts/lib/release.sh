@@ -190,8 +190,20 @@ lens_release_verify_manifest() {
     grep -Eq "\"commit\"[[:space:]]*:[[:space:]]*\"${commit}\"" "$tmp/release.json" \
       || { echo "the signed release.json does not name commit ${commit} for ${tag} — the tag in this checkout was moved; refusing it" >&2; rc=1; }
   fi
+  if [[ "$rc" == 0 ]]; then lens_release_layout_ok "$tag" "$tmp/release.json" || rc=1; fi
   rm -rf "$tmp"
   return "$rc"
+}
+
+# lens_release_layout_ok TAG RELEASE_JSON: with LENS_RELEASE_NEED_LAYOUT2=1
+# (a box with release folders), the signed release.json must say
+# "layout": 2. Every release published before the release folders does
+# not, and its CLI, unit and scripts must never come back to such a box.
+lens_release_layout_ok() {
+  [[ "${LENS_RELEASE_NEED_LAYOUT2:-0}" == 1 ]] || return 0
+  grep -Eq '"layout"[[:space:]]*:[[:space:]]*2([^0-9]|$)' "$2" && return 0
+  echo "release $1 predates the layout-2 release folders (its signed release.json does not say \"layout\": 2); refusing it on a box that has them" >&2
+  return 1
 }
 
 # lens_release_fetch ROOT TAG DIR [CACHE] [COMMIT] — download and verify TAG's
@@ -242,6 +254,7 @@ lens_release_fetch() {
     grep -Eq "\"commit\"[[:space:]]*:[[:space:]]*\"${commit}\"" "$tmp/release.json" \
       || { echo "the signed release.json does not name commit ${commit} for ${tag} — refusing it" >&2; rc=1; }
   fi
+  if [[ "$rc" == 0 ]]; then lens_release_layout_ok "$tag" "$tmp/release.json" || rc=1; fi
   [[ "$rc" == 0 ]] && { lens_release_verify_blob "$cosign" "$tmp/lens-linux-${arch}" || rc=1; }
   if [[ "$rc" == 0 ]]; then
     chmod 0755 "$tmp/lens-linux-${arch}"

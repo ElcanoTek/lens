@@ -93,16 +93,21 @@ jobs:
       # binaries built as the runner user.
       - name: Service runner and its users (as root)
         run: |
-          for pkg in runner runner/runnertest submit auth deploytest; do
+          for pkg in runner runner/runnertest submit auth opscli deploytest; do
             go test -c -o "$RUNNER_TEMP/${pkg//\//-}.test" "./internal/$pkg"
           done
           go test -c -o "$RUNNER_TEMP/lens.test" ./cmd/lens
-          for pkg in runner runner/runnertest submit auth; do
+          go build -o "$RUNNER_TEMP/lens-bin" ./cmd/lens
+          # opscli: root verifies the whole current release before it runs
+          # any of its scripts (a real seal, a real trust check).
+          for pkg in runner runner/runnertest submit auth opscli; do
             (cd "internal/$pkg" && sudo "$RUNNER_TEMP/${pkg//\//-}.test" -test.count=1 -test.v)
           done
           (cd cmd/lens && sudo "$RUNNER_TEMP/lens.test" -test.count=1 -test.v)
-          (cd internal/deploytest && sudo "$RUNNER_TEMP/deploytest.test" -test.count=1 -test.v \
-            -test.run 'TestUpdateOnTheNewLayout|TestUpdateStopsWhenTheLayoutChecksDisagree|TestUpdateHonoursLensAppUser|TestAnEmptyRootOwnedHomeTakesTheOldPath|TestAHomeBehindARootSymlinkIsTheNewLayout|TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy|TestLensPrebinaryTrusted|TestBootstrapKeepsANewLayoutHomeRoots|TestAnInterruptedBootstrapLeavesTheNewLayoutRecognised|TestARootHomeWithFilesButNoReleaseStopsTheDeploy|TestBootstrapSeedsTheCloneAsRootsOnTheNewLayout')
+          # The release-folder cases (layout2_test.go) drive bootstrap,
+          # update and rollback end to end with the real binary built above.
+          (cd internal/deploytest && sudo LENS_TEST_LENS_BIN="$RUNNER_TEMP/lens-bin" LENS_TEST_REQUIRE_MOUNT=1 "$RUNNER_TEMP/deploytest.test" -test.count=1 -test.v \
+            -test.run 'TestUpdateHonoursLensAppUser|TestARootHomeWithFilesButNoReleaseStopsTheDeploy|TestAnEmptyRootOwnedHomeTakesTheOldPath|TestAHomeBehindARootSymlinkIsTheNewLayout|TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy|TestLensPrebinaryTrusted|TestBootstrapInstallsReleaseFolders|TestUpdatesAndRollbackSwitchReleaseFolders|TestUpdateRefusesACloneThatIsNotRootOnly|TestStagingReusesAValidReleaseAndRetiresACorruptOne|TestASetuidBuildFailsTheUpdate|TestUpdateRefusesATagThatPredatesLayout2|TestRollbackVerifiesPreviousWithTheCurrentBinary|TestUpdateMakesTheServiceFoldersBeforePodman|TestBootstrapRefusesACloneWithoutTheLayoutMarker|TestBootstrapRerunTakesTheLatestReleaseNotTheClonesTag|TestABrokenReleaseHomeStopsTheDeploy|TestUpdateRefusesABranchThatPredatesLayout2|TestBootstrapReclonesACloneWithoutTheLayoutMarker|TestRetireOnAHomeThatIsItsOwnMount|TestBootstrapFromSourceRefusesAPreLayout2MainBeforeTheCloneMoves|TestBootstrapRefusesAFreshHomeThatIsAMountPoint|TestBootstrapReclonesADirtyClone|TestBootstrapRerunSwitchesBackWhenHealthFails|TestASwitchBackVerifiesTheReleaseItReturnsTo|TestBootstrapRerunStopsTheServiceOnlyAfterPreflight|TestAFailedRollbackSwitchesBack|TestBootstrapRerunRunsTheNewestBootstrap|TestSubmitOnAClosedHomeReRunsUnderSudo|TestUpdateComparesWithTheLiveReleaseNotTheClone|TestActivationStopsWhenSystemdCannotSayTheServiceStopped|TestAStagedBinaryWhoseVersionFailsIsRefused|TestUpdateStopsWhenTheStagedReleaseDistrustsTheHome|TestASwitchBackWaitsForTheServiceToStop|TestAnInterruptedReleaseSwitchNeverReadsAsTheOldLayout')
 
       # The T check's cases that need files another uid owns (a non-root
       # symlink or directory, a root:<group> 0775 parent) can only be built

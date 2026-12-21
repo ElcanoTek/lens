@@ -8,7 +8,10 @@
 //
 //	lens start|stop|restart|status|logs   systemd / journald for lens.service
 //	lens update|rebuild|host               exec scripts/{update,host}.sh from the source checkout
+//	                                       (the current release's, on the new layout)
+//	lens rollback                          switch back to the previous release (new layout)
 //	lens env show|edit                     redacted view / safe edit of /opt/lens/.env
+//	lens config edit                       safe edit of /opt/lens/config.json (new layout)
 //	lens tls status|reload|restart         Caddy controls
 //	lens doctor                            read-only diagnostics (internal/doctor)
 //
@@ -80,8 +83,20 @@ type CLI struct {
 	Chmod    func(path string, mode os.FileMode) error
 	Doctor   func(args []string) int
 	// Trusted is the root-trusted path check (trust.Check); a Lens home it
-	// passes is on the new layout.
+	// passes that also has a release installed is on the new layout.
 	Trusted func(path string) error
+	// ReleaseInstalled reports whether a Lens home has a current release.
+	ReleaseInstalled func(app string) bool
+	// RootHomeHoldsFiles reports whether a Lens home is root's and holds
+	// anything besides lost+found (BrokenLayout).
+	RootHomeHoldsFiles func(app string) bool
+	// HomeIsRoots reports whether a Lens home is root's, or closed to this
+	// caller: either way only root can tell its layout (rootDecides).
+	HomeIsRoots func(app string) bool
+	// CurrentRelease resolves app/current to its releases/<id> folder and
+	// verifies all of it (release.Verify) before root runs any of its
+	// scripts.
+	CurrentRelease func(app string) (string, error)
 	// Fchown changes an open file's owner (root's configuration writes).
 	Fchown func(f *os.File, uid, gid int) error
 	// RunAsService runs a step as the service account (the runner, R6).
@@ -99,22 +114,26 @@ type CLI struct {
 // New returns a CLI wired to the real machine.
 func New() *CLI {
 	c := &CLI{
-		Getenv:     os.Getenv,
-		LookupEnv:  os.LookupEnv,
-		Geteuid:    os.Geteuid,
-		LookupUser: lookupUser,
-		Executable: executable,
-		Exec:       execReplace,
-		LookPath:   exec.LookPath,
-		Chown:      os.Chown,
-		Chmod:      os.Chmod,
-		Doctor:     doctor.Main,
-		Trusted:    trust.Check,
-		Fchown:     func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) },
-		DeployTmp:  "/run/lens-deploy",
-		Stdin:      os.Stdin,
-		Stdout:     os.Stdout,
-		Stderr:     os.Stderr,
+		Getenv:             os.Getenv,
+		LookupEnv:          os.LookupEnv,
+		Geteuid:            os.Geteuid,
+		LookupUser:         lookupUser,
+		Executable:         executable,
+		Exec:               execReplace,
+		LookPath:           exec.LookPath,
+		Chown:              os.Chown,
+		Chmod:              os.Chmod,
+		Doctor:             doctor.Main,
+		Trusted:            trust.Check,
+		ReleaseInstalled:   releaseInstalled,
+		RootHomeHoldsFiles: rootHomeHoldsFiles,
+		HomeIsRoots:        homeIsRoots,
+		CurrentRelease:     currentRelease,
+		Fchown:             func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) },
+		DeployTmp:          "/run/lens-deploy",
+		Stdin:              os.Stdin,
+		Stdout:             os.Stdout,
+		Stderr:             os.Stderr,
 	}
 	c.Run = c.runChild
 	c.RunAsService = c.runAsService
@@ -123,7 +142,8 @@ func New() *CLI {
 
 // Main runs operator command cmd with args against the real machine and
 // returns the process exit status. cmd is one of start, stop, restart,
-// status, logs, update, rebuild, host, env, tls, doctor or help.
+// status, logs, update, rebuild, rollback, host, env, config, tls, doctor or
+// help.
 func Main(cmd string, args []string) int { return New().Main(cmd, args) }
 
 // AsServiceUser makes sure the current lens invocation runs as the service
@@ -170,6 +190,15 @@ func (c *CLI) hostPath(p string) string {
 // Main dispatches one operator command.
 func (c *CLI) Main(cmd string, args []string) int {
 	switch cmd {
+	case "update", "rebuild", "rollback", "host", "env", "config":
+		if c.rootDecides() {
+			return c.reexecAsRoot(cmd, args)
+		}
+		if c.refuseBroken(cmd) {
+			return 1
+		}
+	}
+	switch cmd {
 	case "start", "stop", "restart", "status":
 		return c.execAsRoot("systemctl", cmd, Service)
 	case "logs":
@@ -178,6 +207,9 @@ func (c *CLI) Main(cmd string, args []string) int {
 		}
 		return c.execAsRoot("journalctl", "-fu", Service)
 	case "update":
+		if c.newLayout() {
+			return c.releaseScript(cmd, "update.sh", nil, args)
+		}
 		if !c.haveCheckout() {
 			return 1
 		}
@@ -185,14 +217,31 @@ func (c *CLI) Main(cmd string, args []string) int {
 	case "rebuild":
 		// Rebuild and restart whatever is currently checked out, without
 		// fetching or fast-forwarding the branch. Useful after a manual
-		// rollback or when you know the checkout is already correct.
+		// rollback or when you know the checkout is already correct. On the
+		// new layout update.sh rebuilds the current release's commit instead.
+		rebuildEnv := []string{"LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1"}
+		if c.newLayout() {
+			return c.releaseScript(cmd, "update.sh", rebuildEnv, args)
+		}
 		if !c.haveCheckout() {
 			return 1
 		}
-		return c.execAsRoot(append([]string{"env", "LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1",
-			"bash", filepath.Join(c.srcDir(), "scripts", "update.sh")}, args...)...)
+		return c.execAsRoot(append(append([]string{"env"}, rebuildEnv...),
+			append([]string{"bash", filepath.Join(c.srcDir(), "scripts", "update.sh")}, args...)...)...)
+	case "rollback":
+		if !c.newLayout() {
+			fmt.Fprintf(c.Stderr, "lens rollback switches release folders, which %s does not have yet; "+
+				"restore an update's snapshot as docs/DEPLOYMENT.md describes\n", c.appDir())
+			return 1
+		}
+		return c.releaseScript(cmd, "rollback.sh", nil, args)
 	case "host":
+		if c.newLayout() {
+			return c.releaseScript(cmd, "host.sh", nil, args)
+		}
 		return c.execAsRoot(append([]string{"bash", filepath.Join(c.srcDir(), "scripts", "host.sh")}, args...)...)
+	case "config":
+		return c.config(args)
 	case "doctor":
 		// Doctor's root half reads root-only state (sshd -T, root's
 		// configuration on the new layout), and only root can start its
@@ -213,6 +262,33 @@ func (c *CLI) Main(cmd string, args []string) int {
 		fmt.Fprintf(c.Stderr, "unknown command: %s\n", cmd)
 		return 2
 	}
+}
+
+// releaseScript runs scripts/<script> from the current release on the new
+// layout (F-127 redesign, R5): never from the source clone, which is
+// root-only (0700) and which root uses only to fetch and build. A caller who
+// is not root re-runs `lens cmd args...` under sudo before touching anything,
+// so an operator needs no access to the clone. As root, this binary (the
+// root-owned CLI) first verifies the whole current release: every file the
+// script sources (scripts/lib/*.sh) runs as root too, so checking the named
+// script alone is not enough. The script then runs from the verified
+// releases/<id> folder, told the clone with --repo.
+func (c *CLI) releaseScript(cmd, script string, env, args []string) int {
+	if c.Geteuid() != 0 {
+		return c.reexecAsRoot(cmd, args)
+	}
+	dir, err := c.CurrentRelease(c.appDir())
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens %s: refusing to run the current release's %s: %v\n", cmd, script, err)
+		return 1
+	}
+	path := filepath.Join(dir, "scripts", script)
+	argv := append([]string{"env"}, env...)
+	argv = append(argv, "bash", path)
+	if script == "update.sh" {
+		argv = append(argv, "--repo", c.srcDir())
+	}
+	return c.exec(append(argv, args...), "")
 }
 
 func (c *CLI) haveCheckout() bool {
@@ -303,12 +379,16 @@ Deploy and maintain
                                 rollback on failure (unattended: LENS_UPDATE_YES=1 lens update)
   lens rebuild [--from-source]  re-stage + restart current checkout
                                 (skip fetch — useful after a manual rollback)
+  lens rollback                 switch back to the previous release folder and restart
+                                (boxes with release folders)
   lens doctor [--json] [--strict] [--public-url https://HOST]
                                 read-only diagnostics (including auth + runtime)
   lens host check|update|tools|upgrade [--yes] [--dry-run]
                                 packages, optional Node/npm/Go, stable Fedora
   lens env [show]               print /opt/lens/.env (secrets redacted)
   lens env edit                 edit /opt/lens/.env in $EDITOR, then: lens restart
+  lens config edit              edit /opt/lens/config.json in $EDITOR (boxes with release
+                                folders), then: lens restart
   lens tls status|reload|restart   Caddy controls (if installed)
 
 Access and jobs

@@ -27,15 +27,20 @@ type harness struct {
 	*CLI
 	// trusted names the paths the fake T check passes; anything else is
 	// untrusted (a box on the old layout).
-	trusted  map[string]bool
-	fchowns  []string
-	services []runner.Spec
-	execs    []execCall
-	runs     [][]string
-	chowns   []string
-	chmods   []string
-	stdout   bytes.Buffer
-	stderr   bytes.Buffer
+	trusted map[string]bool
+	bare    map[string]bool
+	// broken homes hold release folders but no current release.
+	broken map[string]bool
+	// unverified makes the current release fail verification.
+	unverified bool
+	fchowns    []string
+	services   []runner.Spec
+	execs      []execCall
+	runs       [][]string
+	chowns     []string
+	chmods     []string
+	stdout     bytes.Buffer
+	stderr     bytes.Buffer
 }
 
 func newHarness(t *testing.T, euid int, env map[string]string) *harness {
@@ -74,6 +79,21 @@ func newHarness(t *testing.T, euid int, env map[string]string) *harness {
 			return nil
 		}
 		return errors.New(p + " is not root-trusted (test)")
+	}
+	// Every home a test makes trusted holds release folders unless it says
+	// otherwise; releaseInstalled itself is tested on real folders.
+	h.bare = map[string]bool{}
+	h.ReleaseInstalled = func(app string) bool { return !h.bare[app] && !h.broken[app] }
+	h.broken = map[string]bool{}
+	h.RootHomeHoldsFiles = func(app string) bool { return h.broken[app] }
+	h.HomeIsRoots = func(app string) bool { return h.trusted[app] || h.broken[app] }
+	// The current release verifies unless a test says otherwise;
+	// currentRelease itself is tested on a real sealed release (as root).
+	h.CurrentRelease = func(app string) (string, error) {
+		if h.unverified {
+			return "", errors.New("releases/v2026.12.20.1 does not verify (test)")
+		}
+		return filepath.Join(app, "releases", "v2026.12.20.1"), nil
 	}
 	h.Fchown = func(f *os.File, uid, gid int) error {
 		h.fchowns = append(h.fchowns, fmt.Sprintf("%s %d %d", filepath.Base(f.Name()), uid, gid))

@@ -192,7 +192,7 @@ printf 'signin=%s\n' "${SIGNIN_LOGIN_URL-}"
 func TestRootScriptsMakeNoSharedTempFiles(t *testing.T) {
 	bare := regexp.MustCompile(`(^|[^_])mktemp( -d)?\)`)
 	for _, script := range []string{"install.sh", "scripts/bootstrap.sh", "scripts/update.sh", "scripts/host.sh",
-		"scripts/lib/deploy.sh", "scripts/lib/release.sh", "scripts/lib/caddy-site.sh", "scripts/lib/hostname.sh", "scripts/lib/dnscheck.sh"} {
+		"scripts/lib/deploy.sh", "scripts/lib/release.sh", "scripts/lib/layout2.sh", "scripts/rollback.sh", "scripts/lib/caddy-site.sh", "scripts/lib/hostname.sh", "scripts/lib/dnscheck.sh"} {
 		for i, line := range strings.Split(read(t, script), "\n") {
 			if bare.MatchString(line) {
 				t.Errorf("%s:%d makes a temp file in the shared temp dir: %s", script, i+1, strings.TrimSpace(line))
