@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/dotenv"
@@ -103,7 +104,10 @@ func inList(key string, list []string) bool {
 
 func hasControl(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		// C0, DEL and C1 (U+0085 among them), and the two Unicode line
+		// breaks: every character one of the .env readers ends a line at
+		// (migrate-access-db splits as Python's splitlines does).
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return true
 		}
 	}

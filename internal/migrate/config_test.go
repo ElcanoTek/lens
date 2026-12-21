@@ -107,6 +107,32 @@ func TestEnvLineReadsTheSameInEveryGrammar(t *testing.T) {
 	}
 }
 
+// TestEnvLineRefusesWhatAReaderEndsALineAt: migrate-access-db ends a line
+// wherever Python's splitlines does, U+0085, U+2028 and U+2029 included, so
+// a value holding one would be written in step 6 and then refused by step 8
+// on every --resume. No .env reader may see such a value: envLine refuses
+// it, and the filter leaves the setting behind (in .env.rejected).
+func TestEnvLineRefusesWhatAReaderEndsALineAt(t *testing.T) {
+	dir := t.TempDir()
+	for _, sep := range []string{"\v", "\f", "\x1c", "\x1d", "\x1e", "\u0085", "\u2028", "\u2029"} {
+		v := "/var/lib/lens/a" + sep + "b.db"
+		path := filepath.Join(dir, ".env")
+		if err := os.WriteFile(path, []byte("LENS_ACCESS_DB='"+v+"'\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := auth.ConfiguredAccessPath(path); err == nil {
+			t.Errorf("%q: migrate-access-db reads it; this case tests nothing", sep)
+		}
+		if line, ok := envLine("LENS_ACCESS_DB", v); ok {
+			t.Errorf("%q: written as %q", sep, line)
+		}
+		f, err := envFilter{app: "/opt/lens"}.env(".env", []byte("LENS_ACCESS_DB=\""+v+"\"\n"))
+		if err != nil || len(f.data) != 0 || len(f.rejected) != 1 || !strings.Contains(f.rejected[0], "control character") {
+			t.Errorf("%q: filter wrote %q, rejected %q (%v)", sep, f.data, f.rejected, err)
+		}
+	}
+}
+
 func TestEnvFilterDatabasePaths(t *testing.T) {
 	cases := []struct{ key, value, want, err string }{
 		{"LENS_ACCESS_DB", "data/access.db", "/opt/lens/data/access.db", ""},

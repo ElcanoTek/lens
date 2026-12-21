@@ -64,6 +64,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -609,9 +610,13 @@ func (m *Migrator) buildHome(clone, sha string) (home, id string, err error) {
 		}
 		binary, id = self, m.o.Tag
 	} else {
-		describe, err := m.h.Git(clone, "describe", "--tags", "--always")
+		// The stamp is version.sh's, as bootstrap and update stamp a source
+		// build: git describe's own form (v2026.12.21.1, or -3-g<sha> past
+		// it) is one lens_release_older does not read as a version, so a
+		// later update would skip its downgrade check.
+		describe, err := m.h.Describe(clone)
 		if err != nil {
-			describe = sha[:12]
+			return fail(fmt.Errorf("could not read the clone's build identity; nothing changed: %w", err))
 		}
 		tree := filepath.Join(work, "tree")
 		if err := m.h.Build(clone, tree, sha, describe); err != nil {
@@ -883,12 +888,16 @@ func (m *Migrator) stopAndClear() error {
 			return fmt.Errorf("%s is still %s after systemctl stop", u.Name, now.Active)
 		}
 	}
-	if m.j.Linger {
+	// Linger off whenever it is on now, not only when the journal says it
+	// was at the first run: one turned on since then would start the
+	// service's user manager again. Step 10 restores the journal's value.
+	lingerFlag := filepath.Join(m.o.LingerDir, m.o.User)
+	if _, err := os.Lstat(lingerFlag); err == nil {
 		if _, err := m.h.Loginctl("disable-linger", "--", m.o.User); err != nil {
 			return fmt.Errorf("could not turn linger off for %s: %w", m.o.User, err)
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(m.o.LingerDir, m.o.User)); err == nil {
+	if _, err := os.Lstat(lingerFlag); err == nil {
 		return fmt.Errorf("linger is still on for %s", m.o.User)
 	}
 	_, _ = m.h.Loginctl("terminate-user", "--", m.o.User)
@@ -1446,8 +1455,14 @@ func (m *Migrator) configure() error {
 			// Past the swap the legacy file can no longer be fixed where it
 			// is read from: the database moves as the service into the
 			// carried managed-files/, and the operator writes the new file.
+			// It is where step 5 left it: data/, .local/, .config/ and
+			// .cache/ were carried into the new home, the rest stayed in the
+			// legacy one.
 			rel, _ := filepath.Rel(m.o.App, de.Resolved)
 			from := filepath.Join(m.opt(), m.j.Legacy, rel)
+			if top, _, _ := strings.Cut(rel, string(filepath.Separator)); slices.Contains(carried, top) {
+				from = filepath.Join(m.o.App, rel)
+			}
 			into := filepath.Join(m.o.App, "managed-files")
 			how := "sudo lens env edit"
 			if name != ".env" {

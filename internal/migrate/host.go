@@ -42,6 +42,11 @@ type Host interface {
 	// Git runs git with root's fixed settings (no hooks, no fsmonitor, no
 	// protocol but https, and file in tests), in dir unless dir is empty.
 	Git(dir string, args ...string) (string, error)
+	// Describe is the build identity the root-only clone's own
+	// scripts/version.sh gives its HEAD (version.sh describe: 2026.12.21.1,
+	// or 2026.12.21.1+3.g<sha> past it), the stamp bootstrap and update give
+	// a source build.
+	Describe(clone string) (string, error)
 	// Build builds bin/lens for commit from the root-only clone into tree,
 	// with the clone's own build helper (lens_build).
 	Build(clone, tree, commit, describe string) error
@@ -155,6 +160,22 @@ func (h realHost) Git(dir string, args ...string) (string, error) {
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, runner.Sanitize(strings.TrimSpace(errb.String())))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+func (h realHost) Describe(clone string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(clone)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(context.Background(), "bash", filepath.Join(resolved, "scripts", "version.sh"), "--repo", resolved, "describe") //nolint:gosec // the root-only clone's own helper
+	cmd.Env = h.gitEnv()
+	cmd.Dir = "/"
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("scripts/version.sh describe: %w: %s", err, runner.Sanitize(strings.TrimSpace(errb.String())))
 	}
 	return strings.TrimSpace(out.String()), nil
 }

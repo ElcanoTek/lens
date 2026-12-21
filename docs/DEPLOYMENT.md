@@ -916,8 +916,9 @@ chmod 0755 lens-linux-<arch>
 
 The binary must report that tag and the tag's commit, and sit on a
 root-trusted path; it becomes the release's `bin/lens`. (`--from-source`
-instead builds origin's default branch in a fresh root-only clone.) Lens is
-down from step 2 until step 10.
+instead builds origin's default branch in a fresh root-only clone, stamped
+by its `scripts/version.sh describe` as bootstrap and update stamp a source
+build.) Lens is down from step 2 until step 10.
 
 What it does, in order (each step is recorded in a root-only journal,
 `/opt/.lens-migrate/state.json`, before the next starts):
@@ -942,7 +943,8 @@ What it does, in order (each step is recorded in a root-only journal,
    are removed when they are root's all the way down, and refused otherwise.
 2. **Stop and clear the service account**: `lens.service`, `firecrawl.service`,
    `crond`, `atd` and `user@<uid>` masked and stopped (crond and atd are
-   restarted at the end), linger off, its sessions ended, every process of it
+   restarted at the end), linger off (on every run, `--resume` included,
+   even when it was off at the start), its sessions ended, every process of it
    and of its subuid range killed, its FUSE mounts under the home detached,
    and only then, with nothing of it left to run `crontab` or `at`, the
    account's crontab and `at` jobs moved to `/var/spool/.lens-retired/<stamp>/`
@@ -968,12 +970,16 @@ What it does, in order (each step is recorded in a root-only journal,
    forms systemd's `EnvironmentFile`, the access database step's shell-word
    reader and Lens's dotenv all read the same; a value with a backslash, or
    a single quote with a double quote, `$` or backtick, has no such form and
-   is refused (preflight says which, so change it first). What was dropped is
+   is refused (preflight says which, so change it first). A value with a
+   control character or a Unicode line break (U+0085, U+2028, U+2029: the
+   access database step ends a line there) is dropped. What was dropped is
    listed by name, never value, in `/opt/lens/.env.rejected` (root 0600).
    With no usable `.env` it stops: write one with `sudo lens env edit`, then
    resume. A database setting that has come to point into the old home
    since preflight stops it with the way on: move the database as `lens` into
-   `/opt/lens/managed-files/`, write the file with the setting pointing there
+   `/opt/lens/managed-files/` (from `/opt/lens/data/`, `.local/`, `.config/`
+   or `.cache/` when it was in one of the folders step 5 carried, else from
+   the legacy home; the message names the path), write the file with the setting pointing there
    (`sudo lens env edit` for `.env`, `sudo env KEY=<path> lens env set
    /opt/lens/.env.shared KEY` for `.env.shared`), then resume. A
    `.env.shared` the service broke after preflight (it no longer parses, or
@@ -990,7 +996,7 @@ What it does, in order (each step is recorded in a root-only journal,
    looking).
 10. **Start**: the layout-2 unit installed in `/usr/local/lib/systemd/system`
     (the old `/etc/systemd/system/lens.service` is kept in the journal and
-    removed), units unmasked, linger back on, `podman system migrate` as the
+    removed), units unmasked, linger back on if it was on at the start, `podman system migrate` as the
     service when podman is set up, and Lens started and health-checked. If
     it does not start or answer, `lens.service` is stopped and masked again,
     so neither a reboot nor `lens start` brings it up before `--resume`.

@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 
 	"path/filepath"
 
@@ -165,6 +166,8 @@ func (h *fakeHost) Loginctl(args ...string) (string, error) {
 }
 
 func (h *fakeHost) Git(dir string, args ...string) (string, error) { return h.git.Git(dir, args...) }
+
+func (h *fakeHost) Describe(clone string) (string, error) { return h.git.Describe(clone) }
 
 func (h *fakeHost) Build(_, tree, commit, describe string) error {
 	h.record("build %s %s", commit, describe)
@@ -406,6 +409,11 @@ func newFixture(t *testing.T) *fixture {
 	fx.write(filepath.Join(fx.origin, "deploy", "motd"), "Lens box (new layout)\n", 0o644)
 	fx.write(filepath.Join(fx.origin, "scripts", "update.sh"), "#!/bin/sh\necho update\n", 0o755)
 	fx.write(filepath.Join(fx.origin, "scripts", "lib", "deploy.sh"), "# lib\n", 0o644)
+	versionSh, err := os.ReadFile(filepath.Join("..", "..", "scripts", "version.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.write(filepath.Join(fx.origin, "scripts", "version.sh"), string(versionSh), 0o755)
 	gitIn(t, fx.origin, "init", "--quiet", "-b", "main")
 	gitIn(t, fx.origin, "add", "-A")
 	gitIn(t, fx.origin, "commit", "--quiet", "-m", "release")
@@ -1254,39 +1262,59 @@ func TestMigrateRefusesADatabaseLeftInARetiredTree(t *testing.T) {
 // again and stops with the way on for either file (lens env edit writes only
 // .env, so .env.shared is written with lens env set), and resume, once the
 // operator has written the new file, carries on without rereading the
-// legacy one's setting.
+// legacy one's setting. The mv it prints names where the database is now:
+// in the legacy home, or, for data/, .local/, .config/ and .cache/, which
+// step 5 carried, in the new one.
 func TestMigrateStopsOnADatabaseLeftInARetiredTreeAfterTheSwap(t *testing.T) {
+	mvFrom := regexp.MustCompile(`mv (\S+) \S+/\)`)
 	for _, name := range []string{".env", ".env.shared"} {
-		t.Run(name, func(t *testing.T) {
-			fx := newFixture(t)
-			fx.host.crashAt = "step 2 done"
-			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
-				t.Fatalf("run did not crash: %v", err)
-			}
-			path := filepath.Join(fx.o.App, name)
-			fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
-			fx.ownLegacy(path)
-			err := fx.run(true)
-			for _, want := range []string{"LENS_ACCESS_DB", "migrate-layout --resume", filepath.Join(fx.o.App, "managed-files"), "mv "} {
-				if err == nil || !strings.Contains(err.Error(), want) {
-					t.Fatalf("err lacks %q: %v", want, err)
+		for _, rel := range []string{"shadow", "data/other.db", ".local/share/x.db"} {
+			t.Run(name+" "+rel, func(t *testing.T) {
+				fx := newFixture(t)
+				fx.host.crashAt = "step 2 done"
+				if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+					t.Fatalf("run did not crash: %v", err)
 				}
-			}
-			if name == ".env.shared" && !strings.Contains(err.Error(), "lens env set "+path+" LENS_ACCESS_DB") {
-				t.Fatalf("no lens env set hint for .env.shared: %v", err)
-			}
-			if _, err := os.Lstat(path); err == nil {
-				t.Fatalf("%s was written", path)
-			}
-			body := "LENS_ACCESS_DB=" + filepath.Join(fx.o.App, "managed-files", "shadow") + "\n"
-			if name == ".env" {
-				body = "OPENROUTER_API_KEY='k'\n" + body
-			}
-			if err := testWriteConfig(path, []byte(body), int(fx.acct.GID)); err != nil {
-				t.Fatal(err)
-			}
-			fx.mustRun(true)
-		})
+				db := filepath.Join(fx.o.App, rel)
+				fx.write(db, "sqlite", 0o600)
+				fx.ownLegacy(db)
+				path := filepath.Join(fx.o.App, name)
+				fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../"+rel+"\n", 0o644)
+				fx.ownLegacy(path)
+				err := fx.run(true)
+				for _, want := range []string{"LENS_ACCESS_DB", "migrate-layout --resume", filepath.Join(fx.o.App, "managed-files"), "mv "} {
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Fatalf("err lacks %q: %v", want, err)
+					}
+				}
+				if name == ".env.shared" && !strings.Contains(err.Error(), "lens env set "+path+" LENS_ACCESS_DB") {
+					t.Fatalf("no lens env set hint for .env.shared: %v", err)
+				}
+				if _, err := os.Lstat(path); err == nil {
+					t.Fatalf("%s was written", path)
+				}
+				m := mvFrom.FindStringSubmatch(err.Error())
+				if m == nil {
+					t.Fatalf("no mv in: %v", err)
+				}
+				if got := readString(t, m[1]); got != "sqlite" {
+					t.Fatalf("the mv source %s is not the database: %q", m[1], got)
+				}
+				// The operator's move, then the new file.
+				moved := filepath.Join(fx.o.App, "managed-files", filepath.Base(rel))
+				if err := os.Rename(m[1], moved); err != nil {
+					t.Fatal(err)
+				}
+				body := "LENS_ACCESS_DB=" + moved + "\n"
+				if name == ".env" {
+					body = "OPENROUTER_API_KEY='k'\n" + body
+				}
+				if err := testWriteConfig(path, []byte(body), int(fx.acct.GID)); err != nil {
+					t.Fatal(err)
+				}
+				fx.mustRun(true)
+			})
+		}
 	}
 }
 
@@ -1340,20 +1368,37 @@ func TestMigrateRetiresAForeignStateDirectory(t *testing.T) {
 }
 
 // TestMigrateFromSourceBuildsInTheFreshClone: --from-source builds origin's
-// default branch in the fresh root-only clone, never in the old one.
+// default branch in the fresh root-only clone, never in the old one, stamped
+// as scripts/version.sh stamps a source build: the tag's version without its
+// v on a tagged commit, and <version>+<n>.g<sha> past it, which
+// lens_release_older reads (git describe's v2026.12.21.1-1-g<sha> it reads
+// as unstamped, skipping a later update's downgrade check).
 func TestMigrateFromSourceBuildsInTheFreshClone(t *testing.T) {
-	fx := newFixture(t)
-	fx.o.Tag, fx.o.FromSource = "", true
-	fx.mustRun(false)
-	id := "src-" + fx.commit[:12] + "-20261221T100000Z"
-	if got, err := os.Readlink(filepath.Join(fx.o.App, "current")); err != nil || got != "releases/"+id {
-		t.Fatalf("current -> %q (%v)", got, err)
-	}
-	if got := readString(t, filepath.Join(fx.o.App, "releases", id, "bin", "lens")); !strings.Contains(got, "built "+fx.commit) {
-		t.Errorf("release binary = %q", got)
-	}
-	if !fx.logged("build " + fx.commit + " " + testTag) {
-		t.Errorf("build log:\n%s", strings.Join(fx.host.log, "\n"))
+	for _, ahead := range []bool{false, true} {
+		t.Run(map[bool]string{false: "tagged", true: "past the tag"}[ahead], func(t *testing.T) {
+			fx := newFixture(t)
+			fx.o.Tag, fx.o.FromSource = "", true
+			want := strings.TrimPrefix(testTag, "v")
+			if ahead {
+				fx.write(filepath.Join(fx.origin, "NOTES"), "after the release\n", 0o644)
+				gitIn(t, fx.origin, "add", "-A")
+				gitIn(t, fx.origin, "commit", "--quiet", "-m", "after")
+				fx.commit = gitIn(t, fx.origin, "rev-parse", "HEAD")
+				fx.host.selfCommit = fx.commit
+				want += "+1.g" + fx.commit[:12]
+			}
+			fx.mustRun(false)
+			id := "src-" + fx.commit[:12] + "-20261221T100000Z"
+			if got, err := os.Readlink(filepath.Join(fx.o.App, "current")); err != nil || got != "releases/"+id {
+				t.Fatalf("current -> %q (%v)", got, err)
+			}
+			if got := readString(t, filepath.Join(fx.o.App, "releases", id, "bin", "lens")); !strings.Contains(got, "built "+fx.commit) {
+				t.Errorf("release binary = %q", got)
+			}
+			if !fx.logged("build " + fx.commit + " " + want) {
+				t.Errorf("want build %s %s; build log:\n%s", fx.commit[:12], want, strings.Join(fx.host.log, "\n"))
+			}
+		})
 	}
 }
 
@@ -1609,5 +1654,35 @@ func TestMigrateDoesNotStopOnAnOptionalFileTheServiceBrokeAfterPreflight(t *test
 	}
 	if !strings.Contains(fx.out.String()+fx.err.String(), ".env.shared was not carried") {
 		t.Errorf("no note:\n%s", fx.out.String())
+	}
+}
+
+// TestMigrateResumeTurnsOffALingerTurnedOnSinceTheFirstRun: linger was off
+// when the migration started, so the journal says so, and someone turned it
+// on before --resume. Resume turns it off again (a lingering user manager
+// would start the service's processes) instead of stopping on "linger is
+// still on" at every resume, and step 10 leaves it as it was before the
+// migration: off.
+func TestMigrateResumeTurnsOffALingerTurnedOnSinceTheFirstRun(t *testing.T) {
+	fx := newFixture(t)
+	if err := os.Remove(fx.host.linger); err != nil {
+		t.Fatal(err)
+	}
+	fx.host.crashAt = "masked " + lensUnit
+	if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+		t.Fatalf("did not crash: %v", err)
+	}
+	if err := os.WriteFile(fx.host.linger, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fx.mustRun(true)
+	if !fx.host.units[lensUnit].active {
+		t.Error("lens.service is not running")
+	}
+	if _, err := os.Stat(fx.path("opt", ".lens-migrate", JournalName)); err == nil {
+		t.Error("the journal is still there")
+	}
+	if _, err := os.Lstat(fx.host.linger); err == nil {
+		t.Error("linger is on; it was off before the migration")
 	}
 }
