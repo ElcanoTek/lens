@@ -328,6 +328,30 @@ func (b *l2Box) assertInstanceData(t *testing.T, after string) {
 	}
 }
 
+// assertMigrateCalls fails unless the access database step ran, as the
+// service, with exactly the release-folder arguments: the home, the state
+// folder and the account, and never --legacy. A release home has no
+// $APP_DIR/data to migrate from, and --legacy would make the migration read
+// a path in root's home (or one a broken home plants) as the service.
+func (b *l2Box) assertMigrateCalls(t *testing.T, after string) {
+	t.Helper()
+	want := "migrate --app-dir " + b.app + " --state-dir " + b.state + " --user " + b.user
+	log := readFile(t, b.migrateLog)
+	n := 0
+	for _, line := range strings.Split(log, "\n") {
+		if !strings.HasPrefix(line, "migrate ") {
+			continue
+		}
+		n++
+		if line != want || strings.Contains(line, "--legacy") {
+			t.Errorf("after %s a migrate call was %q, want %q", after, line, want)
+		}
+	}
+	if n == 0 {
+		t.Errorf("after %s the access database step never ran:\n%s", after, log)
+	}
+}
+
 func (b *l2Box) assertOn(t *testing.T, id, commit string) {
 	t.Helper()
 	if got := b.link(t, "current"); got != id {
@@ -405,9 +429,7 @@ func TestBootstrapInstallsReleaseFolders(t *testing.T) {
 	if b.link(t, "previous") != "" {
 		t.Error("a fresh install has a previous release")
 	}
-	if want := "migrate --app-dir " + b.app + " --state-dir " + b.state + " --user " + b.user; !strings.Contains(readFile(t, b.migrateLog), want) {
-		t.Errorf("migrate calls:\n%s\nwant %q", readFile(t, b.migrateLog), want)
-	}
+	b.assertMigrateCalls(t, "bootstrap")
 	if log := readFile(t, b.systemctlLog); !strings.Contains(log, "enable lens.service\nstart lens.service") {
 		t.Errorf("the service was not enabled and started:\n%s", log)
 	}
@@ -462,10 +484,12 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	b.seedInstanceData(t)
 
 	sha2 := b.commit(t, "release 2")
+	write(t, b.migrateLog, "", 0o644)
 	mustOK(t, "update 2", b.update(t))
 	r2 := b.link(t, "current")
 	b.assertOn(t, r2, sha2)
 	b.assertInstanceData(t, "update 2")
+	b.assertMigrateCalls(t, "update 2")
 	if b.link(t, "previous") != r1 {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r1)
 	}
@@ -691,6 +715,88 @@ func TestUpdateRefusesACloneThatIsNotRootOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustOK(t, "update once the clone is root-only again", b.update(t))
+}
+
+// A release staged from a tree built under umask 0002 (group-write
+// folders, scripts and binary, as an operator's checkout or build has them)
+// holds no file or folder group or others can write, and root owns all of
+// it: the seal normalises every mode to 0755 or 0644. The runner refuses a
+// bin/lens on a path its group can write, so lens token, access and submit
+// would fail on such a release after a health check that passed.
+func TestAReleaseStagedFromAUmask0002TreeIsClosed(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	sha := strings.TrimSpace(readFile(t, filepath.Join(b.app, "current/REVISION")))
+	bin := filepath.Join(b.app, "current/bin/lens")
+
+	// The tree staging copies from: scripts/ and deploy/ as the clone has
+	// them, and a binary, all with umask 0002 modes.
+	tree := filepath.Join(b.dir, "umask-0002-tree")
+	if err := os.Mkdir(tree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, "copy the clone", runCmd(t, []string{"cp", "-R", filepath.Join(b.src, "scripts"), filepath.Join(b.src, "deploy"), tree + "/"}))
+	binary := filepath.Join(tree, "lens")
+	write(t, binary, readFile(t, bin), 0o775)
+	loosened := 0
+	err := filepath.WalkDir(tree, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := fi.Mode().Perm() | 0o664
+		if d.IsDir() || fi.Mode().Perm()&0o111 != 0 {
+			mode |= 0o775
+		}
+		loosened++
+		return os.Chmod(p, mode)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loosened < 5 {
+		t.Fatalf("the umask 0002 tree has only %d entries", loosened)
+	}
+	for _, rel := range []string{"scripts", "scripts/update.sh", "scripts/lib/layout2.sh", "deploy/lens-layout2.service", "lens"} {
+		if fi, err := os.Stat(filepath.Join(tree, rel)); err != nil || fi.Mode().Perm()&0o020 == 0 {
+			t.Fatalf("fixture %s is not group-writable: %v %v", rel, fi.Mode(), err)
+		}
+	}
+
+	const id = "v2026.12.20.1"
+	mustOK(t, "stage", runCmd(t, []string{bashPath(t), "-c", `set -euo pipefail
+. "$1/lib/deploy.sh"; . "$1/lib/layout2.sh"
+say() { echo "$*"; }; warn() { echo "! $*" >&2; }; ok() { echo "$*"; }
+lens_l2_stage "$2" "$3" "$4" "$5" "$6" "$7"`, "stage", filepath.Join(b.app, "current/scripts"),
+		bin, b.app, id, tree, sha, binary}, env(b.env()...)))
+
+	rel := filepath.Join(b.app, "releases", id)
+	checked := 0
+	err = filepath.WalkDir(rel, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		var st syscall.Stat_t
+		if err := syscall.Lstat(p, &st); err != nil {
+			return err
+		}
+		if st.Uid != 0 || st.Mode&0o022 != 0 {
+			r, _ := filepath.Rel(rel, p)
+			t.Errorf("releases/%s/%s: uid %d mode %o", id, r, st.Uid, st.Mode&0o7777)
+		}
+		checked++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked < loosened {
+		t.Fatalf("checked %d entries of the release, the tree had %d", checked, loosened)
+	}
+	mustOK(t, "the runner's check of bin/lens", runCmd(t, []string{b.real, "internal", "check-trusted", filepath.Join(rel, "bin/lens")}))
 }
 
 // Staging is the only way a release folder is made: a valid one is reused
