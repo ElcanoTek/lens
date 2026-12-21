@@ -217,6 +217,34 @@ lens_l2_installed() {
   [[ -f "$1/current/bin/lens" && -x "$1/current/bin/lens" ]]
 }
 
+# lens_migrate_procedure: what update.sh and bootstrap.sh print, and stop
+# with, on a box still on the old layout (a Lens home the service account
+# owns): releases from now on install only on the new layout, and the move is
+# made once, out of band, by the verified binary of the release it moves to
+# (lens migrate-layout, internal/migrate). The text is migrate.Procedure's;
+# TestMigrateProcedureMatchesTheGoText keeps them the same.
+lens_migrate_procedure() {
+  cat <<'PROCEDURE'
+This box is on the old layout: /opt/lens belongs to the lens service account.
+Releases from now on install only on the new layout, so it is migrated once,
+out of band. Until then do not run lens update, lens rebuild, lens doctor or
+bootstrap.sh on it: each of them runs /opt/lens/bin/lens as root.
+As root, in a new folder only root can enter (mkdir -m 0700 /root/lens-migrate):
+  1. Download lens-linux-<arch>, SHA256SUMS, release.json and their
+     .sigstore.json bundles from the release you migrate to, and the cosign
+     release that release's scripts/cosign.lock names.
+  2. Check cosign's sha256 against cosign.lock.
+  3. Verify the downloads: cosign verify-blob each bundle (identity
+     https://github.com/ElcanoTek/lens/.github/workflows/release.yml@refs/heads/main,
+     issuer https://token.actions.githubusercontent.com), sha256sum -c SHA256SUMS,
+     and check release.json says "layout": 2.
+  4. chmod 0755 lens-linux-<arch> && ./lens-linux-<arch> migrate-layout --tag <that tag>
+If it stops, fix what it says and run the same binary again as root:
+  ./lens-linux-<arch> migrate-layout --resume
+See docs/DEPLOYMENT.md, "Migrating a box to the new layout".
+PROCEDURE
+}
+
 # lens_layout2_home APP_DIR: bash's answer, before a verified binary exists,
 # to whether APP_DIR is on the new layout (F-127 redesign: root's home,
 # root-trusted, with release folders). Exit 0 for the new layout, 1 for the
@@ -257,8 +285,7 @@ lens_layout2_home() {
     echo "$1 is root's and holds files but no bin/lens: a new-layout home whose" \
       "release is missing (an install that stopped part way). Move the home aside" \
       "and re-run bootstrap, after making sure every directory on its path is" \
-      "root's without group or other write; or give the home to the service" \
-      "account (chown -R) to keep the old layout" >&2
+      "root's without group or other write" >&2
     return 2
   fi
   [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] || return 1
@@ -270,8 +297,7 @@ lens_layout2_home() {
   fi
   echo "$1 is root's and has a release installed, but its path is not root-trusted" \
     "(every directory on the way must be root's, without group or other write" \
-    "or an ACL, and every symlink on the way root's); fix the path, or give the" \
-    "home to the service account (chown -R) to keep the old layout" >&2
+    "or an ACL, and every symlink on the way root's); fix the path" >&2
   return 2
 }
 

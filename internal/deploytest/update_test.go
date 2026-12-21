@@ -57,34 +57,40 @@ type updateBox struct {
 func newUpdateBox(t *testing.T) updateBox {
 	t.Helper()
 	b := newUpdateBoxIn(t, scratchDir(t))
-	if os.Geteuid() == 0 {
-		// As on a real box on the old layout, the live tree is the
-		// service's (bootstrap chowns it in its first step), as it already
-		// is when the tests run as that user. A root-owned home with files
-		// but no bin/lens is a new-layout home whose release went missing,
-		// and the scripts stop on it.
-		u, err := user.Lookup(serviceUser(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		uid, err := strconv.Atoi(u.Uid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		gid, err := strconv.Atoi(u.Gid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := filepath.Walk(b.app, func(path string, _ os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			return os.Lchown(path, uid, gid)
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	giveOldHomeToService(t, b.app)
 	return b
+}
+
+// giveOldHomeToService makes app an old-layout home when the tests run as
+// root: as on a real box, the live tree is the service's (bootstrap chowns
+// it in its first step), as it already is when the tests run as that user.
+// A root-owned home with files but no bin/lens is a new-layout home whose
+// release went missing, and the scripts stop on it.
+func giveOldHomeToService(t *testing.T, app string) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		return
+	}
+	u, err := user.Lookup(serviceUser(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := filepath.Walk(app, func(path string, _ os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		return os.Lchown(path, uid, gid)
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // scratchDir is a fresh temp dir. As root it and its parent are made 0755,
@@ -352,107 +358,83 @@ func (b updateBox) assertState(t *testing.T) {
 	}
 }
 
-func TestUpdateMigratesAPythonReleaseToGo(t *testing.T) {
-	b := newUpdateBox(t)
-	r := b.run(t)
-	if r.code != 0 {
-		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
-	}
-	if !strings.Contains(r.stdout, "Updated 0123456789ab → "+b.sha[:12]) {
-		t.Fatalf("summary lost the base sha:\n%s", r.stdout)
-	}
-	if got := readFile(t, filepath.Join(b.app, "bin/lens")); !strings.Contains(got, b.sha) {
-		t.Fatal("bin/lens not stamped with the deployed revision")
-	}
-	if exists(filepath.Join(b.app, ".venv")) || exists(filepath.Join(b.app, "web_service.py")) {
-		t.Fatal("Python release not retired after a healthy start")
-	}
-	if strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))) != b.sha {
-		t.Fatal(".deployed-revision not written")
-	}
-	assertCLICopy(t, b.cli, filepath.Join(b.app, "bin/lens"))
-	if readFile(t, filepath.Join(b.unit, "lens.service")) != read(t, "deploy/lens.service") {
-		t.Fatal("unit not installed")
-	}
-	migrate := readFile(t, b.migrateLog)
-	if !strings.Contains(migrate, "--legacy "+b.app+"/data/access.db --target "+filepath.Join(b.dir, "state/access.db")) {
-		t.Fatalf("migrate-access-db args: %s", migrate)
-	}
-	calls := readFile(t, b.systemctlLog)
-	if strings.Index(calls, "stop lens.service") > strings.Index(calls, "start lens.service") {
-		t.Fatalf("systemctl order: %s", calls)
-	}
-	// The snapshot keeps the Python release (venv included) for a manual
-	// rollback until it is pruned.
-	snaps, _ := filepath.Glob(b.app + ".rollback.*")
-	if len(snaps) != 1 || readFile(t, filepath.Join(snaps[0], ".venv/bin/python")) != "python" ||
-		readFile(t, filepath.Join(snaps[0], "lens-cli.previous")) != "bash cli" {
-		t.Fatalf("snapshot %v incomplete", snaps)
-	}
-	if left, _ := filepath.Glob(b.app + ".staging.*"); len(left) != 0 {
-		t.Fatalf("staging left behind: %v", left)
-	}
-	b.assertState(t)
-}
-
-func TestUpdateFailedHealthCheckRestoresThePythonRelease(t *testing.T) {
-	b := newUpdateBox(t)
-	r := b.run(t, "STUB_HEALTH=503")
+// assertRefused checks an update stopped on an old-layout box (a home the
+// service owns) before any step: it printed the out-of-band migration, ran
+// no systemctl, git fetch, build, chown or database step, and left the home,
+// unit and CLI as they were.
+func (b updateBox) assertRefused(t *testing.T, r result) {
+	t.Helper()
 	if r.code == 0 {
-		t.Fatal("an unhealthy release must fail the update")
+		t.Fatalf("update ran on the old layout:\n%s\n%s", r.stdout, r.stderr)
 	}
-	if !strings.Contains(r.stderr, "restoring") {
-		t.Fatalf("no rollback message:\n%s", r.stderr)
+	for _, want := range []string{"This box is on the old layout", "migrate-layout --tag <that tag>",
+		"is on the old layout; nothing changed"} {
+		if !strings.Contains(r.stderr, want) {
+			t.Fatalf("stderr lacks %q:\n%s", want, r.stderr)
+		}
 	}
-	b.assertPythonRelease(t)
+	for _, log := range []string{b.systemctlLog, b.migrateLog, b.caddyLog} {
+		if exists(log) {
+			t.Fatalf("%s was called:\n%s", filepath.Base(log), readFile(t, log))
+		}
+	}
+	for _, pattern := range []string{b.app + ".rollback.*", b.app + ".staging.*", b.app + ".deploybin.*"} {
+		if left, _ := filepath.Glob(pattern); len(left) != 0 {
+			t.Fatalf("update made %v", left)
+		}
+	}
 }
 
-func TestUpdateBuildFailureLeavesTheLiveInstallUntouched(t *testing.T) {
-	b := newUpdateBox(t)
-	r := b.run(t, "FAIL_BUILD=1")
-	if r.code == 0 || !strings.Contains(r.stderr, "live install untouched") {
-		t.Fatalf("code=%d stderr=%s", r.code, r.stderr)
+// Releases from this one on install only on the new layout: on a box whose
+// home the service owns, update.sh stops before every step, the up-to-date
+// check included, and prints the out-of-band migration. A Python-era home,
+// a Go one, one that is already up to date, and the home spelled with a
+// trailing slash all stop the same way.
+func TestUpdateRefusesAnOldLayoutBeforeAnythingElse(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, b updateBox) []string
+	}{
+		{"Python release", func(*testing.T, updateBox) []string { return nil }},
+		{"Go release", func(t *testing.T, b updateBox) []string {
+			write(t, filepath.Join(b.app, "bin/lens"), "#!/bin/sh\necho planted >> "+filepath.Join(b.dir, "ran")+"\n", 0o755)
+			return nil
+		}},
+		{"already up to date", func(t *testing.T, b updateBox) []string {
+			write(t, filepath.Join(b.app, ".deployed-revision"), b.sha+"\n", 0o644)
+			return []string{"LENS_UPDATE_BASE_SHA="}
+		}},
+		{"trailing slash", func(_ *testing.T, b updateBox) []string {
+			return []string{"APP_DIR=" + b.app + "/", "SRC_DIR=" + b.src + "/."}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newUpdateBox(t)
+			kv := tc.setup(t, b)
+			r := b.run(t, kv...)
+			b.assertRefused(t, r)
+			if strings.Contains(r.stdout, "▸") {
+				t.Fatalf("update started a step:\n%s", r.stdout)
+			}
+			if exists(filepath.Join(b.dir, "ran")) {
+				t.Fatal("a binary in the old home ran")
+			}
+			if readFile(t, filepath.Join(b.app, "web_service.py")) != "python" || readFile(t, filepath.Join(b.unit, "lens.service")) != "python unit" ||
+				readFile(t, b.cli) != "bash cli" {
+				t.Fatal("the old install changed")
+			}
+			b.assertState(t)
+		})
 	}
-	if exists(b.systemctlLog) && strings.Contains(readFile(t, b.systemctlLog), "stop") {
-		t.Fatal("a failed build stopped the service")
-	}
-	if snaps, _ := filepath.Glob(b.app + ".rollback.*"); len(snaps) != 0 {
-		t.Fatal("a failed build took a snapshot")
-	}
-	b.assertPythonRelease(t)
 }
 
-// A second update, Go to Go, whose health check fails, comes back on the
-// previous Go release with the CLI still a symlink.
-func TestUpdateFailedGoToGoRestoresThePreviousGoRelease(t *testing.T) {
-	b := newUpdateBox(t)
-	if r := b.run(t); r.code != 0 {
-		t.Fatalf("first update: %s", r.stderr)
-	}
-	first := readFile(t, filepath.Join(b.app, "bin/lens"))
-	write(t, filepath.Join(b.src, "fake-lens.sh"), fakeLens+"# v2\n", 0o755)
-	cmd := exec.Command("git", "-C", b.src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "v2")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v %s", err, out)
-	}
-	if r := b.run(t, "STUB_HEALTH=503"); r.code == 0 {
-		t.Fatal("unhealthy second update succeeded")
-	}
-	if readFile(t, filepath.Join(b.app, "bin/lens")) != first {
-		t.Fatal("previous Go binary not restored")
-	}
-	assertCLICopy(t, b.cli, filepath.Join(b.app, "bin/lens"))
-	if exists(filepath.Join(b.app, ".venv")) {
-		t.Fatal("a venv reappeared")
-	}
-	b.assertState(t)
-}
-
-// The real first migration: a box on the Python release runs ITS update.sh
-// (testdata/python-release is that release's update.sh + lib/deploy.sh,
-// verbatim), which fetches the Go release, notices update.sh changed and
-// re-execs the new script with LENS_UPDATE_NO_PULL=1 LENS_UPDATE_YES=1
-// LENS_UPDATE_BASE_SHA=<old HEAD>. The old script refuses to run as anyone
+// A box still on the Python release runs ITS update.sh (testdata/
+// python-release is that release's update.sh + lib/deploy.sh, verbatim),
+// which fetches the latest release, notices update.sh changed and re-execs
+// the new script with LENS_UPDATE_NO_PULL=1 LENS_UPDATE_YES=1
+// LENS_UPDATE_BASE_SHA=<old HEAD>. The new script finds the old layout and
+// stops before any step, printing the out-of-band migration: the Python
+// release keeps running untouched. The old script refuses to run as anyone
 // but root and has no override, so this needs root (CI runs it under sudo).
 func TestPythonEraUpdateReexecsIntoTheGoUpdate(t *testing.T) {
 	if os.Geteuid() != 0 {
@@ -503,97 +485,21 @@ func TestPythonEraUpdateReexecsIntoTheGoUpdate(t *testing.T) {
 	write(t, filepath.Join(b.app, ".deployed-revision"), pyRev+"\n", 0o644)
 
 	r := b.run(t, "LENS_UPDATE_NO_PULL=0", "LENS_UPDATE_BASE_SHA=")
-	if r.code != 0 {
-		t.Fatalf("migration failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
-	}
 	if !strings.Contains(r.stderr, "update.sh changed in this update — re-executing the new version") {
 		t.Fatalf("old script did not re-exec:\n%s", r.stderr)
 	}
-	if !strings.Contains(r.stdout, "Updated "+pyRev[:12]+" → "+goHead[:12]) {
-		t.Fatalf("summary:\n%s", r.stdout)
+	b.assertRefused(t, r)
+	if got := strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))); got != pyRev {
+		t.Fatalf(".deployed-revision moved to %s", got)
 	}
-	if strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))) != goHead ||
-		!strings.Contains(readFile(t, filepath.Join(b.app, "bin/lens")), goHead) || exists(filepath.Join(b.app, ".venv")) {
-		t.Fatal("Go release not deployed")
+	if readFile(t, filepath.Join(b.app, "web_service.py")) != "python" || !exists(filepath.Join(b.app, ".venv/bin/python")) ||
+		exists(filepath.Join(b.app, "bin")) {
+		t.Fatal("the Python release changed")
+	}
+	if got := gitIn(b.src, "rev-parse", "HEAD"); got != goHead {
+		t.Fatalf("the clone is at %s, want the fetched %s", got, goHead)
 	}
 	b.assertState(t)
-}
-
-// firecrawlPodman fakes the lens user's podman storage on a box from before
-// Firecrawl's removal, next to things that are not Firecrawl's: a labelled
-// container with a foreign name, a lookalike volume, an unrelated named and
-// anonymous volume, the Chrome image and podman's own network. FAIL_RMI makes
-// one image removal fail, as for an image another container still uses.
-const firecrawlPodman = `echo "$*" >> "$PODMAN_LOG"
-case "$*" in
-  "ps -a --filter label=io.podman.compose.project=elcano-firecrawl --format {{.ID}} {{.Names}}")
-    printf 'c0ffee elcano-firecrawl_api_1\nbad1 imposter\n' ;;
-  "ps -a --filter label=com.docker.compose.project=elcano-firecrawl --format {{.ID}} {{.Names}}")
-    echo 'c0ffee elcano-firecrawl_api_1' ;;
-  "images --format {{.Repository}}:{{.Tag}}")
-    printf 'ghcr.io/firecrawl/firecrawl:latest\ndocker.io/library/redis:alpine\nselenium/standalone-chrome:latest\n' ;;
-  "volume ls -q") [ -z "$FAIL_LIST" ] || exit 125
-    printf 'elcano-firecrawl_nuq-postgres-data\nelcano-firecrawl_extra\nlens-jobs-archive\n3f9a1b2c4d5e\n' ;;
-  "network ls --format {{.Name}}") printf 'elcano-firecrawl_backend\npodman\n' ;;
-  "rmi docker.io/library/redis:alpine") [ -z "$FAIL_RMI" ] || exit 1 ;;
-esac
-exit 0`
-
-// Only what the retired compose project made is removed, and nothing is
-// forced past another container's use of it.
-func TestUpdateRemovesOnlyFirecrawlsOwnContainersAndVolumes(t *testing.T) {
-	b := newUpdateBox(t)
-	podmanLog := filepath.Join(b.dir, "podman.log")
-	stub(t, b.stubs, "podman", firecrawlPodman)
-	r := b.run(t, "PODMAN_LOG="+podmanLog)
-	if r.code != 0 {
-		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
-	}
-	calls := readFile(t, podmanLog)
-	for _, want := range []string{"rm -f -v c0ffee", "volume rm elcano-firecrawl_nuq-postgres-data",
-		"network rm elcano-firecrawl_backend", "rmi ghcr.io/firecrawl/firecrawl:latest", "rmi docker.io/library/redis:alpine",
-		"image prune -f"} {
-		if !strings.Contains(calls, want) {
-			t.Errorf("missing podman %q in:\n%s", want, calls)
-		}
-	}
-	if strings.Count(calls, "rm -f -v c0ffee") != 1 {
-		t.Errorf("container removed more than once:\n%s", calls)
-	}
-	// Only arguments are logged, so any of these here means it was acted on.
-	for _, never := range []string{"bad1", "volume prune", "elcano-firecrawl_extra", "lens-jobs-archive", "3f9a1b2c4d5e",
-		"selenium", "rmi -f", "network rm podman"} {
-		if strings.Contains(calls, never) {
-			t.Errorf("podman touched %q:\n%s", never, calls)
-		}
-	}
-	if !strings.Contains(r.stdout, "removed the retired Firecrawl stack") {
-		t.Fatalf("no removal reported:\n%s", r.stdout)
-	}
-}
-
-func TestUpdateReportsAFirecrawlCleanupThatCouldNotFinish(t *testing.T) {
-	b := newUpdateBox(t)
-	stub(t, b.stubs, "podman", firecrawlPodman)
-	r := b.run(t, "PODMAN_LOG="+filepath.Join(b.dir, "podman.log"), "FAIL_RMI=1")
-	if r.code != 0 {
-		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
-	}
-	out := r.stdout + r.stderr
-	if !strings.Contains(out, "could not remove every Firecrawl container, volume, network or image") ||
-		strings.Contains(out, "removed the retired Firecrawl stack") {
-		t.Fatalf("a partial cleanup was reported as complete:\n%s", out)
-	}
-}
-
-func TestUpdateNeverCallsACleanupItCouldNotCheckComplete(t *testing.T) {
-	b := newUpdateBox(t)
-	stub(t, b.stubs, "podman", firecrawlPodman)
-	r := b.run(t, "PODMAN_LOG="+filepath.Join(b.dir, "podman.log"), "FAIL_LIST=1")
-	out := r.stdout + r.stderr
-	if r.code != 0 || !strings.Contains(out, "could not remove every Firecrawl") || strings.Contains(out, "removed the retired Firecrawl stack") {
-		t.Fatalf("a failed listing was read as nothing left (%d):\n%s", r.code, out)
-	}
 }
 
 func TestUpdateScriptNeverPrunesVolumes(t *testing.T) {
@@ -602,322 +508,9 @@ func TestUpdateScriptNeverPrunesVolumes(t *testing.T) {
 	}
 }
 
-// sites is the rest of a bootstrapped Caddyfile: Fedora's stock site and the
-// import of Lens's site file.
-const sites = "http:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport Caddyfile.d/*.caddyfile\n"
-
-// preAdminCaddyfile is what bootstrap wrote before lens#111: a global block
-// with the ACME email and HTTP/3 off, but Caddy's admin API still on.
-const preAdminCaddyfile = "{\n\temail ops@example.org\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n" + sites
-
-// adminOffCaddyfile is preAdminCaddyfile after the update's one edit.
-const adminOffCaddyfile = "{\n\temail ops@example.org\n\tservers {\n\t\tprotocols h1 h2\n\t}\n\tadmin off\n}\n\n" + sites
-
-// caddyfile is where the update looks for /etc/caddy/Caddyfile.
+// caddyfile is where the update would look for /etc/caddy/Caddyfile.
 func (b updateBox) caddyfile() string { return filepath.Join(b.dir, "caddy", "Caddyfile") }
 
 // caddyState is where the systemctl stub keeps the state Caddy's last
 // restart left it in (outside the Caddyfile's directory).
 func (b updateBox) caddyState() string { return filepath.Join(b.dir, "caddy-state") }
-
-// withCaddyfile gives the box a Caddyfile (root:caddy 0640 on a real box).
-func (b updateBox) withCaddyfile(t *testing.T, body string) {
-	t.Helper()
-	write(t, b.caddyfile(), body, 0o640)
-}
-
-// assertCaddyfile checks the Caddyfile reads want, kept its 0640 mode, and
-// left no copy of itself behind.
-func (b updateBox) assertCaddyfile(t *testing.T, want string) {
-	t.Helper()
-	if got := readFile(t, b.caddyfile()); got != want {
-		t.Fatalf("Caddyfile:\n%s\nwant:\n%s", got, want)
-	}
-	if fi, err := os.Stat(b.caddyfile()); err != nil || fi.Mode().Perm() != 0o640 {
-		t.Fatalf("Caddyfile mode changed: %v %v", fi.Mode(), err)
-	}
-	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(b.caddyfile()), ".Caddyfile*")); len(left) != 0 {
-		t.Fatalf("temporary Caddyfile copies left behind: %v", left)
-	}
-}
-
-// logOf returns what a stub logged, or "" when it was never called.
-func logOf(t *testing.T, path string) string {
-	t.Helper()
-	if !exists(path) {
-		return ""
-	}
-	return readFile(t, path)
-}
-
-// A box bootstrapped before lens#111 has no `admin off`; its first update
-// adds it (with bootstrap's HTTP/3 setting) once, validates the file and
-// restarts Caddy before Lens is stopped. A second update finds nothing to
-// change and neither validates nor restarts.
-func TestUpdateTurnsCaddysAdminAPIOffOnce(t *testing.T) {
-	b := newUpdateBox(t)
-	b.withCaddyfile(t, preAdminCaddyfile)
-	r := b.run(t)
-	if r.code != 0 {
-		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
-	}
-	want := adminOffCaddyfile
-	b.assertCaddyfile(t, want)
-	if c := strings.Count(readFile(t, b.caddyfile()), "admin off"); c != 1 {
-		t.Fatalf("admin off written %d times", c)
-	}
-	// Caddy validated the edited copy beside the Caddyfile, before it was
-	// renamed in.
-	got := logOf(t, b.caddyLog)
-	if !strings.HasPrefix(got, "validate --config "+filepath.Join(filepath.Dir(b.caddyfile()), ".Caddyfile.lens-update.")) ||
-		!strings.HasSuffix(got, " --adapter caddyfile\n(validated: admin off)\n") || strings.Count(got, "validate") != 2 {
-		t.Fatalf("caddy calls: %q", got)
-	}
-	calls := logOf(t, b.systemctlLog)
-	restart := strings.Index(calls, "restart caddy.service")
-	if restart < 0 || strings.Count(calls, "restart caddy.service") != 1 || restart > strings.Index(calls, "stop lens.service") {
-		t.Fatalf("Caddy must be restarted once, before Lens is stopped:\n%s", calls)
-	}
-
-	for _, log := range []string{b.caddyLog, b.systemctlLog} {
-		if err := os.Remove(log); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if r := b.run(t); r.code != 0 {
-		t.Fatalf("second update failed (%d):\n%s", r.code, r.stderr)
-	}
-	b.assertCaddyfile(t, want)
-	if got := logOf(t, b.caddyLog); got != "" {
-		t.Fatalf("an unchanged Caddyfile was validated again: %q", got)
-	}
-	if calls := logOf(t, b.systemctlLog); strings.Contains(calls, "caddy") {
-		t.Fatalf("an unchanged Caddyfile restarted Caddy:\n%s", calls)
-	}
-}
-
-// An admin option the operator wrote is theirs: the update never adds
-// `admin off` beside it.
-func TestUpdateKeepsAnAdminOptionAlreadyInTheCaddyfile(t *testing.T) {
-	const handAdmin = "{\n\tadmin localhost:2020\n"
-	for _, tc := range []struct {
-		name, before, after string
-		restarted           bool
-	}{
-		{"everything already set", handAdmin + "\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n" + sites,
-			handAdmin + "\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n" + sites, false},
-		{"HTTP/3 still on", handAdmin + "}\n\n" + sites,
-			handAdmin + "\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n" + sites, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := newUpdateBox(t)
-			b.withCaddyfile(t, tc.before)
-			if r := b.run(t); r.code != 0 {
-				t.Fatalf("update failed (%d):\n%s", r.code, r.stderr)
-			}
-			b.assertCaddyfile(t, tc.after)
-			if got := strings.Contains(logOf(t, b.systemctlLog), "restart caddy.service"); got != tc.restarted {
-				t.Fatalf("Caddy restarted = %v, want %v", got, tc.restarted)
-			}
-		})
-	}
-}
-
-// A Caddyfile that does not validate once the options are added is put back
-// byte for byte, Caddy keeps running on it, and the update stops before
-// anything of Lens is touched.
-func TestUpdateRestoresACaddyfileThatDoesNotValidate(t *testing.T) {
-	b := newUpdateBox(t)
-	b.withCaddyfile(t, preAdminCaddyfile)
-	r := b.run(t, "STUB_CADDY_INVALID=1")
-	if r.code == 0 {
-		t.Fatal("an invalid Caddyfile must stop the update")
-	}
-	for _, want := range []string{"does not validate", "it is unchanged", "live install untouched",
-		"    adapting config using caddyfile: Caddyfile:3: unrecognized global option: bogus\n", "LENS_UPDATE_SKIP_CADDY=1"} {
-		if !strings.Contains(r.stderr, want) {
-			t.Errorf("stderr lacks %q:\n%s", want, r.stderr)
-		}
-	}
-	b.assertCaddyfile(t, preAdminCaddyfile)
-	if calls := logOf(t, b.systemctlLog); strings.Contains(calls, "restart caddy") || strings.Contains(calls, "stop") {
-		t.Fatalf("a failed Caddy step restarted or stopped something:\n%s", calls)
-	}
-	b.assertPythonRelease(t)
-}
-
-// A Caddy that will not restart on the new file, or that reports a start
-// and then exits, gets the previous file back (and a restart on it), and
-// the update stops with Lens untouched.
-func TestUpdateRestoresTheCaddyfileWhenCaddyWillNotRestart(t *testing.T) {
-	for _, failure := range []string{"STUB_CADDY_RESTART_FAIL=1", "STUB_CADDY_DIES=1"} {
-		t.Run(failure, func(t *testing.T) {
-			b := newUpdateBox(t)
-			b.withCaddyfile(t, preAdminCaddyfile)
-			r := b.run(t, failure)
-			if r.code == 0 || !strings.Contains(r.stderr, "Caddy did not restart") || !strings.Contains(r.stderr, "live install untouched") {
-				t.Fatalf("code=%d stderr=%s", r.code, r.stderr)
-			}
-			b.assertCaddyfile(t, preAdminCaddyfile)
-			calls := logOf(t, b.systemctlLog)
-			if strings.Count(calls, "restart caddy.service") != 2 || strings.Contains(calls, "stop lens.service") {
-				t.Fatalf("want a restart on the new file and one on the restored file, and Lens left running:\n%s", calls)
-			}
-			b.assertPythonRelease(t)
-		})
-	}
-}
-
-// A stopped Caddy gets the file but is not started by an update.
-func TestUpdateLeavesAStoppedCaddyStopped(t *testing.T) {
-	b := newUpdateBox(t)
-	b.withCaddyfile(t, preAdminCaddyfile)
-	if r := b.run(t, "STUB_CADDY_INACTIVE=1"); r.code != 0 {
-		t.Fatalf("update failed (%d):\n%s", r.code, r.stderr)
-	}
-	b.assertCaddyfile(t, adminOffCaddyfile)
-	if calls := logOf(t, b.systemctlLog); strings.Contains(calls, "restart caddy") {
-		t.Fatalf("a stopped Caddy was started:\n%s", calls)
-	}
-}
-
-// A box without Caddy (no hostname at bootstrap, or nginx in front) and an
-// operator who skips the step: Caddy is never called.
-func TestUpdateWithoutACaddyfileOrSkippedLeavesCaddyAlone(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		caddyfile bool
-		env       []string
-	}{
-		{"no Caddyfile", false, nil},
-		{"LENS_UPDATE_SKIP_CADDY=1", true, []string{"LENS_UPDATE_SKIP_CADDY=1"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := newUpdateBox(t)
-			if tc.caddyfile {
-				b.withCaddyfile(t, preAdminCaddyfile)
-			}
-			if r := b.run(t, tc.env...); r.code != 0 {
-				t.Fatalf("update failed (%d):\n%s", r.code, r.stderr)
-			}
-			if tc.caddyfile {
-				b.assertCaddyfile(t, preAdminCaddyfile)
-			}
-			if got := logOf(t, b.caddyLog); got != "" {
-				t.Fatalf("caddy called: %q", got)
-			}
-			if strings.Contains(logOf(t, b.systemctlLog), "caddy") {
-				t.Fatal("Caddy restarted")
-			}
-		})
-	}
-}
-
-// An update killed while Caddy restarts (Ctrl-C, SIGTERM, a dropped SSH
-// session) puts the previous Caddyfile back, so the retry sees the change
-// again, validates it and restarts Caddy instead of finding identical bytes
-// and leaving an unvalidated file for Caddy's next start.
-func TestUpdateInterruptedInTheCaddyStepPutsTheCaddyfileBack(t *testing.T) {
-	b := newUpdateBox(t)
-	b.withCaddyfile(t, preAdminCaddyfile)
-	if r := b.run(t, "STUB_KILL_ON_CADDY_RESTART=1"); r.code == 0 {
-		t.Fatal("a killed update reported success")
-	}
-	b.assertCaddyfile(t, preAdminCaddyfile)
-	b.assertPythonRelease(t)
-
-	for _, log := range []string{b.caddyLog, b.systemctlLog} {
-		if err := os.Remove(log); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if r := b.run(t); r.code != 0 {
-		t.Fatalf("retry failed (%d):\n%s", r.code, r.stderr)
-	}
-	b.assertCaddyfile(t, adminOffCaddyfile)
-	if !strings.Contains(logOf(t, b.caddyLog), "validate") || !strings.Contains(logOf(t, b.systemctlLog), "restart caddy.service") {
-		t.Fatalf("the retry did not validate and restart:\n%s\n%s", logOf(t, b.caddyLog), logOf(t, b.systemctlLog))
-	}
-}
-
-// When systemctl cannot say whether Caddy runs (systemd's bus drops during
-// a dnf upgrade), that is not "Caddy is stopped": the update stops with the
-// Caddyfile unchanged, rather than editing it, skipping the restart and
-// leaving every later update to find nothing to do.
-func TestUpdateStopsWhenItCannotAskWhetherCaddyRuns(t *testing.T) {
-	b := newUpdateBox(t)
-	b.withCaddyfile(t, preAdminCaddyfile)
-	r := b.run(t, "STUB_SYSTEMD_BUS_DOWN=1")
-	if r.code == 0 || !strings.Contains(r.stderr, "could not tell whether Caddy is running") || !strings.Contains(r.stderr, "live install untouched") {
-		t.Fatalf("code=%d stderr=%s", r.code, r.stderr)
-	}
-	b.assertCaddyfile(t, preAdminCaddyfile)
-	if strings.Contains(logOf(t, b.systemctlLog), "restart caddy") {
-		t.Fatal("Caddy restarted")
-	}
-	b.assertPythonRelease(t)
-}
-
-// A checksum that cannot be taken is not "the file did not change": the
-// update stops with the Caddyfile unchanged instead of skipping validation.
-func TestUpdateStopsWhenItCannotChecksumTheCaddyfile(t *testing.T) {
-	b := newUpdateBox(t)
-	b.withCaddyfile(t, preAdminCaddyfile)
-	r := b.run(t, "STUB_SHA256_FAIL=1")
-	if r.code == 0 || !strings.Contains(r.stderr, "could not compare") {
-		t.Fatalf("code=%d stderr=%s", r.code, r.stderr)
-	}
-	b.assertCaddyfile(t, preAdminCaddyfile)
-	b.assertPythonRelease(t)
-}
-
-// A Caddyfile whose SELinux label cannot be restored after the swap is not
-// left in place for Caddy (running or stopped) to fail to read: the previous
-// file goes back, the update stops, and a label that cannot be restored on
-// the previous file either is reported with the command that fixes it.
-func TestUpdateStopsWhenTheCaddyfilesLabelCannotBeRestored(t *testing.T) {
-	for _, tc := range []struct{ name, env string }{
-		{"Caddy running", ""},
-		{"Caddy stopped", "STUB_CADDY_INACTIVE=1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := newUpdateBox(t)
-			b.withCaddyfile(t, preAdminCaddyfile)
-			r := b.run(t, "STUB_RESTORECON_FAIL=1", tc.env)
-			if r.code == 0 {
-				t.Fatal("an unlabelled Caddyfile must stop the update")
-			}
-			for _, want := range []string{"SELinux label", "live install untouched", "restorecon -v " + b.caddyfile()} {
-				if !strings.Contains(r.stderr, want) {
-					t.Errorf("stderr lacks %q:\n%s", want, r.stderr)
-				}
-			}
-			b.assertCaddyfile(t, preAdminCaddyfile)
-			if strings.Contains(logOf(t, b.systemctlLog), "restart caddy") {
-				t.Fatal("Caddy restarted on an unlabelled file")
-			}
-			b.assertPythonRelease(t)
-		})
-	}
-}
-
-// Caddy fails to come up on the new file and the update is killed before
-// its failure path runs: the exit handler puts the previous Caddyfile back
-// and, because Caddy was running before the update, restarts it on that
-// file, so the box is not left without a web server.
-func TestUpdateInterruptedAfterAFailedCaddyRestartBringsCaddyBack(t *testing.T) {
-	b := newUpdateBox(t)
-	b.withCaddyfile(t, preAdminCaddyfile)
-	r := b.run(t, "STUB_CADDY_DIES=1", "STUB_KILL_ON_CADDY_RESTART=1")
-	if r.code == 0 {
-		t.Fatal("a killed update reported success")
-	}
-	b.assertCaddyfile(t, preAdminCaddyfile)
-	if got := strings.TrimSpace(readFile(t, b.caddyState())); got != "active" {
-		t.Fatalf("Caddy ended %s, want active on the previous file:\n%s", got, r.stderr)
-	}
-	if calls := logOf(t, b.systemctlLog); strings.Count(calls, "restart caddy.service") != 2 {
-		t.Fatalf("want a restart on the new file and one on the restored file:\n%s", calls)
-	}
-	b.assertPythonRelease(t)
-}

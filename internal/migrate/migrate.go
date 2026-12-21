@@ -1,0 +1,1612 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+// Package migrate is `lens migrate-layout`: the one-time, out-of-band move of
+// a box installed with `chown -R lens:lens /opt/lens` (the old layout) to the
+// new one, where root and the service account never share a tree (F-127
+// redesign, section 3 of the spec).
+//
+// The operator runs it as root from a release binary they downloaded and
+// verified themselves, never from anything on the box. It works on the old
+// tree only through the spec's R2 exceptions, and what it reads from that
+// tree reaches root only as data:
+//
+//  1. Preflight, changing nothing the box runs: the paths are root-trusted,
+//     no mount but the service's own FUSE mounts sits where things move, the
+//     service account exists, and the new home is built beside the old one
+//     (/opt/.lens-new-XXXXXX: one sealed layout-2 release, current, bin) with
+//     a fresh root-only clone beside the old clone. Then the journal.
+//  2. Stop and clear: the legacy unit is saved and removed, lens.service,
+//     the service's user manager, crond, atd (and an old firecrawl.service)
+//     are masked and stopped, linger is turned off, the service's crontab
+//     and at jobs are retired, its session ended, every process of it and
+//     its subordinate uids killed, and their FUSE mounts detached. Masks
+//     survive a reboot; resume does all of it again first.
+//  3. Swap: the new home and the old one trade places (RENAME_EXCHANGE),
+//     and the old one becomes <home>.legacy-<stamp>, pinned by descriptor.
+//  4. Root's side final: the CLI and motd from the release; the old clone
+//     and every <home>.rollback.*, .staging.* and .deploybin.* retired; the
+//     new clone renamed into place. From here every root command is new code.
+//  5. Carry: each of managed-files, data, .local, .config and .cache that is
+//     a directory the service owns is renamed into the new home; anything
+//     else stays behind and an empty one is made.
+//  6. Configuration: .env, .env.shared and config.json are read as data
+//     (through the runner, or directly when root wrote them) and only the
+//     allowlisted keys and fields are written back by root (R9).
+//  7. The legacy top-level CLI files are copied, as the service, into
+//     managed-files/legacy-cli/.
+//  8. The state directory is made (or a foreign one retired) and the
+//     access database migrated as the service.
+//  9. The legacy home is retired.
+//  10. Start: the release's unit is installed, the stop and clear undone as
+//     the journal recorded it, and Lens started and health-checked. Only
+//     then is the journal retired.
+//
+// Every rename is journaled: its intent (with the inodes involved) before,
+// its result after, both fsynced, so `--resume` can tell a rename that
+// happened from one that did not after a crash or a reboot at any point. A
+// failure after step 2 never goes back to the legacy tree: Lens stays
+// stopped on the new layout with its data in place, and the operator fixes
+// the cause and runs `lens migrate-layout --resume`.
+package migrate
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/ElcanoTek/lens/internal/dotenv"
+	"github.com/ElcanoTek/lens/internal/release"
+	"github.com/ElcanoTek/lens/internal/runner"
+)
+
+// Options are the paths and choices of one migration. Every path is root's
+// own, from the operator's environment (R7), absolute and clean.
+type Options struct {
+	App      string // the Lens home, /opt/lens
+	Src      string // the root-only clone, /opt/lens-src
+	StateDir string // /var/lib/lens
+	User     string // the service account, lens
+
+	CLI        string // /usr/local/bin/lens
+	Motd       string // /etc/motd
+	UnitDir    string // /usr/local/lib/systemd/system
+	EtcUnitDir string // /etc/systemd/system
+	LingerDir  string // /var/lib/systemd/linger
+	CronSpool  string // /var/spool/cron
+	AtSpool    string // /var/spool/at
+	DeployTmp  string // /run/lens-deploy: the deploy lock
+
+	RepoURL    string
+	Tag        string
+	FromSource bool
+	Resume     bool
+
+	Stdout, Stderr io.Writer
+}
+
+// The service's top-level folders migration carries (set S), in order.
+var carried = []string{"managed-files", "data", ".local", ".config", ".cache"}
+
+// The legacy configuration files step 6 reads as data.
+var configFiles = []string{".env", ".env.shared", "config.json"}
+
+// maxConfig caps a carried configuration file.
+const maxConfig = 1 << 20
+
+// The units the stop and clear masks and stops. user@<uid>.service is added
+// with the service's uid.
+const (
+	lensUnit      = "lens.service"
+	firecrawlUnit = "firecrawl.service"
+)
+
+var (
+	tagPattern = regexp.MustCompile(`^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$`)
+	shaPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+)
+
+// Migrator runs one migration.
+type Migrator struct {
+	o     Options
+	h     Host
+	j     *Journal
+	store journalStore
+	acct  runner.Account
+	ids   serviceIDs
+	// legacy is the pinned legacy home (-1 when not open).
+	legacy int
+	// writeConfig writes root's configuration files (opscli.WriteRootConfig
+	// in production: an O_EXCL temp file, root:<gid> 0640, fsync, rename).
+	writeConfig func(path string, data []byte, gid int) error
+	// euid is the owner of what root writes (0; the test user in tests).
+	euid int
+}
+
+// New returns a Migrator for o on h.
+func New(o Options, h Host, writeConfig func(path string, data []byte, gid int) error) *Migrator {
+	return &Migrator{o: o, h: h, legacy: -1, writeConfig: writeConfig, euid: os.Geteuid(),
+		store: journalStore{dir: filepath.Join(filepath.Dir(o.App), ".lens-migrate"), uid: os.Geteuid()}}
+}
+
+func (m *Migrator) say(format string, a ...any) { fmt.Fprintf(m.o.Stdout, format+"\n", a...) }
+func (m *Migrator) warn(format string, a ...any) {
+	fmt.Fprintf(m.o.Stderr, "! "+format+"\n", a...)
+}
+
+// Run migrates, or with Resume carries on from the journal.
+func (m *Migrator) Run() (err error) {
+	release, err := lockDeploy(m.o.DeployTmp, m.euid)
+	if err != nil {
+		return err
+	}
+	defer release()
+	defer func() {
+		if m.legacy >= 0 {
+			_ = unix.Close(m.legacy)
+			m.legacy = -1
+		}
+	}()
+	have, err := m.store.exists()
+	if err != nil {
+		return err
+	}
+	switch {
+	case m.o.Resume && !have:
+		return fmt.Errorf("no migration in progress (no journal in %s)", m.store.dir)
+	case !m.o.Resume && have:
+		return fmt.Errorf("a migration is in progress (journal in %s): run %s migrate-layout --resume", m.store.dir, m.self())
+	}
+	if m.o.Resume {
+		if m.j, err = m.store.load(); err != nil {
+			return err
+		}
+		m.o.App, m.o.Src, m.o.StateDir, m.o.User = m.j.App, m.j.Src, m.j.StateDir, m.j.User
+		if err := m.account(); err != nil {
+			return err
+		}
+		m.say("▸ Resuming the migration of %s to releases/%s (started %s, step %d of 10 done)", m.o.App, m.j.Release, m.j.Started, m.j.Step)
+		if m.j.Step < 10 {
+			m.say("▸ 2/10  Stopping and clearing everything of %s again", m.o.User)
+			if err := m.stopAndClear(); err != nil {
+				return m.stopped(err)
+			}
+			if err := m.j.reconcile(); err != nil {
+				return m.stopped(err)
+			}
+			// A finished stop and clear is step 2 finished.
+			if m.j.Step < 2 {
+				m.j.Step = 2
+			}
+			if err := m.store.save(m.j); err != nil {
+				return m.stopped(err)
+			}
+		}
+	} else {
+		if err := m.preflight(); err != nil {
+			return err
+		}
+	}
+	return m.continueFrom()
+}
+
+// stopped wraps a failure after the stop and clear: Lens stays stopped on
+// whatever layout the journal reached, and resume is the way on.
+func (m *Migrator) stopped(err error) error {
+	return fmt.Errorf("%w\nLens is stopped. Fix the cause, then run as root: %s migrate-layout --resume", err, m.self())
+}
+
+// self is the running binary's path, for the resume hint: until step 5
+// installs the new CLI, /usr/local/bin/lens is the old release, which has no
+// migrate-layout.
+func (m *Migrator) self() string {
+	if path, _, _, err := m.h.Self(); err == nil && path != "" {
+		return path
+	}
+	return "lens"
+}
+
+func (m *Migrator) continueFrom() error {
+	steps := []struct {
+		name string
+		run  func() error
+	}{
+		{"Preflight", m.preflight},
+		{"Stopping and clearing everything of the service account", m.stopAndClear},
+		{"Swapping the new home into place", m.swap},
+		{"Installing the CLI and motd, retiring the old clone", m.rootFinal},
+		{"Carrying the service's folders", m.carry},
+		{"Carrying the configuration", m.configure},
+		{"Copying the legacy CLI files", m.cliFiles},
+		{"Migrating the access database", m.accessDB},
+		{"Retiring the legacy home", m.retireLegacy},
+		{"Starting Lens", m.start},
+	}
+	for n := m.j.Step + 1; n <= len(steps); n++ {
+		m.say("▸ %d/10  %s", n, steps[n-1].name)
+		if n >= 3 {
+			if err := m.pinLegacy(); err != nil {
+				return m.stopped(err)
+			}
+		}
+		if err := steps[n-1].run(); err != nil {
+			if n >= 2 {
+				return m.stopped(err)
+			}
+			return err
+		}
+		m.j.Step = n
+		if err := m.store.save(m.j); err != nil {
+			return m.stopped(err)
+		}
+		m.h.Crash(fmt.Sprintf("step %d done", n))
+	}
+	return m.finish()
+}
+
+// account looks up the service account and its subordinate uids.
+func (m *Migrator) account() error {
+	acct, err := m.h.Lookup(m.o.User)
+	if err != nil {
+		return fmt.Errorf("service account %q: %w", m.o.User, err)
+	}
+	if acct.UID == 0 {
+		return fmt.Errorf("the service account %q is root", m.o.User)
+	}
+	subuid, _, err := m.h.SubIDs(acct.Name, acct.UID)
+	if err != nil {
+		return err
+	}
+	m.acct, m.ids = acct, serviceIDs{uid: acct.UID, subuid: subuid}
+	return nil
+}
+
+func (m *Migrator) opt() string { return filepath.Dir(m.o.App) }
+
+// retiredDir is DIR/.lens-retired/<stamp> (root-only, made when missing):
+// where migration moves what it retires under DIR, on DIR's filesystem.
+func (m *Migrator) retiredDir(dir string) (string, error) {
+	base := filepath.Join(dir, ".lens-retired")
+	for _, d := range []string{base, filepath.Join(base, m.j.Stamp)} {
+		if err := os.Mkdir(d, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(d, &st); err != nil {
+			return "", err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR || int(st.Uid) != m.euid {
+			return "", fmt.Errorf("%s is not a directory of root's", d)
+		}
+		if err := os.Chmod(d, 0o700); err != nil { //nolint:gosec // a root-only directory
+			return "", err
+		}
+	}
+	return filepath.Join(base, m.j.Stamp), nil
+}
+
+// ── step 1: preflight ─────────────────────────────────────────────────────
+
+func (m *Migrator) preflight() error {
+	o := m.o
+	if (o.Tag == "") == !o.FromSource {
+		return errors.New("give exactly one of --tag vYYYY.MM.DD.N and --from-source")
+	}
+	if o.Tag != "" && !tagPattern.MatchString(o.Tag) {
+		return fmt.Errorf("not a release tag: %q", o.Tag)
+	}
+	for _, p := range []string{o.App, o.Src, o.StateDir} {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+			return fmt.Errorf("%q is not a clean absolute path", p)
+		}
+	}
+	for _, d := range []string{m.opt(), filepath.Dir(o.Src), filepath.Dir(o.StateDir)} {
+		if err := m.h.Trusted(d); err != nil {
+			return fmt.Errorf("%s is not root-trusted: %w", d, err)
+		}
+	}
+	if err := m.account(); err != nil {
+		return err
+	}
+	data, err := m.h.Mountinfo()
+	if err != nil {
+		return err
+	}
+	mounts, err := parseMountinfo(data)
+	if err != nil {
+		return err
+	}
+	if err := guardedMounts(mounts, o.App, o.Src, o.StateDir, m.ids); err != nil {
+		return err
+	}
+	legacyID, err := m.legacyHome()
+	if err != nil {
+		return err
+	}
+	if err := m.sweep(); err != nil {
+		return err
+	}
+
+	now := m.h.Now().UTC()
+	m.j = &Journal{Version: journalVersion, Started: now.Format(time.RFC3339), Stamp: now.Format("20060102T150405Z"),
+		App: o.App, Src: o.Src, StateDir: o.StateDir, User: o.User, LegacyID: legacyID}
+	m.j.Legacy = filepath.Base(o.App) + ".legacy-" + m.j.Stamp
+
+	newSrc, sha, err := m.clone()
+	if err != nil {
+		return err
+	}
+	newHome, id, err := m.buildHome(newSrc, sha)
+	if err != nil {
+		_ = os.RemoveAll(newSrc)
+		return err
+	}
+	m.j.NewSrc, m.j.NewHome, m.j.Release, m.j.Commit, m.j.Step = newSrc, newHome, id, sha, 1
+	if err := m.store.ensureDir(); err != nil {
+		return err
+	}
+	if err := m.store.save(m.j); err != nil {
+		return err
+	}
+	m.say("  staged releases/%s (%s) in %s", id, sha[:12], newHome)
+	return nil
+}
+
+// legacyHome checks the Lens home is the old layout: a real directory the
+// service account owns, on its parent's filesystem.
+func (m *Migrator) legacyHome() (FileID, error) {
+	var st, parent unix.Stat_t
+	if err := unix.Lstat(m.o.App, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return FileID{}, fmt.Errorf("there is no %s to migrate; a fresh box is installed with bootstrap.sh", m.o.App)
+		}
+		return FileID{}, err
+	}
+	if err := unix.Stat(m.opt(), &parent); err != nil {
+		return FileID{}, err
+	}
+	switch {
+	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+		return FileID{}, fmt.Errorf("%s is not a directory (a symlink or a file); nothing changed", m.o.App)
+	case int(st.Uid) == m.h.RootUID():
+		return FileID{}, fmt.Errorf("%s is root's: it is already on the new layout (or was made by hand); nothing to migrate", m.o.App)
+	case st.Uid != m.acct.UID:
+		return FileID{}, fmt.Errorf("%s belongs to uid %d, not the service account %s (uid %d); nothing changed", m.o.App, st.Uid, m.o.User, m.acct.UID)
+	case st.Dev != parent.Dev:
+		return FileID{}, fmt.Errorf("%s is on another filesystem than %s; migration swaps them by rename; nothing changed", m.o.App, m.opt())
+	}
+	return FileID{Dev: st.Dev, Ino: st.Ino}, nil
+}
+
+// sweep removes what a migration that died before writing its journal left:
+// root's own .lens-new-* and .lens-src-new-* folders, which only root could
+// make or enter. One that is not root-trusted all the way down stops here.
+func (m *Migrator) sweep() error {
+	for _, p := range []struct{ dir, prefix string }{{m.opt(), ".lens-new-"}, {filepath.Dir(m.o.Src), ".lens-src-new-"}} {
+		entries, err := os.ReadDir(p.dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), p.prefix) {
+				continue
+			}
+			path := filepath.Join(p.dir, e.Name())
+			if err := m.h.TrustedTree(path); err != nil {
+				return fmt.Errorf("%s is left from an earlier run but is not root's all the way down: %w; look at it and remove it by hand", path, err)
+			}
+			if err := os.RemoveAll(path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// clone makes the fresh root-only clone beside the old one and checks out
+// the target: the tag, or with --from-source origin's default branch.
+func (m *Migrator) clone() (dir, sha string, err error) {
+	dir, err = os.MkdirTemp(filepath.Dir(m.o.Src), ".lens-src-new-")
+	if err != nil {
+		return "", "", err
+	}
+	fail := func(e error) (string, string, error) { _ = os.RemoveAll(dir); return "", "", e }
+	if _, err := m.h.Git("", "clone", "--quiet", "--", m.o.RepoURL, dir); err != nil {
+		return fail(fmt.Errorf("could not clone %s: %w", m.o.RepoURL, err))
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // the root-only clone
+		return fail(err)
+	}
+	if err := m.h.TrustedTree(dir); err != nil {
+		return fail(fmt.Errorf("the fresh clone %s is not root-only: %w", dir, err))
+	}
+	if m.o.Tag != "" {
+		sha, err = m.h.Git(dir, "rev-parse", "--verify", "refs/tags/"+m.o.Tag+"^{commit}")
+		if err != nil {
+			return fail(fmt.Errorf("release tag %s is not in %s: %w", m.o.Tag, m.o.RepoURL, err))
+		}
+		if _, err := m.h.Git(dir, "checkout", "--quiet", "--detach", "refs/tags/"+m.o.Tag); err != nil {
+			return fail(err)
+		}
+	} else if sha, err = m.h.Git(dir, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
+		return fail(err)
+	}
+	if !shaPattern.MatchString(sha) {
+		return fail(fmt.Errorf("not a commit: %q", sha))
+	}
+	if err := layoutMarker(dir); err != nil {
+		return fail(fmt.Errorf("%s (%s) is not a layout-%s release: %w; nothing changed", m.target(), sha[:12], release.Layout, err))
+	}
+	return dir, sha, nil
+}
+
+func (m *Migrator) target() string {
+	if m.o.Tag != "" {
+		return m.o.Tag
+	}
+	return "origin's default branch"
+}
+
+// layoutMarker requires dir/deploy/layout to be a regular file saying 2.
+func layoutMarker(dir string) error {
+	raw, err := readNoFollow(filepath.Join(dir, release.LayoutFile), 64)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(raw)) != release.Layout {
+		return fmt.Errorf("%s says %q", release.LayoutFile, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+// readNoFollow reads a regular file of at most limit bytes without
+// following a link or blocking on a FIFO.
+func readNoFollow(path string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0) //nolint:gosec // root's own tree
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err == nil && int64(len(raw)) > limit {
+		err = fmt.Errorf("%s is larger than %d bytes", path, limit)
+	}
+	return raw, err
+}
+
+// buildHome builds the new home beside the old one: a root-only
+// .lens-new-XXXXXX holding one sealed release, current, bin and
+// .deployed-revision, then made 0755. With --tag the release's binary is
+// this one (the operator verified it), which must say it is that tag's
+// commit; with --from-source it is built in the clone.
+func (m *Migrator) buildHome(clone, sha string) (home, id string, err error) {
+	home, err = os.MkdirTemp(m.opt(), ".lens-new-")
+	if err != nil {
+		return "", "", err
+	}
+	fail := func(e error) (string, string, error) { _ = os.RemoveAll(home); return "", "", e }
+	rels := filepath.Join(home, "releases")
+	if err := os.Mkdir(rels, 0o755); err != nil { //nolint:gosec // a release-folder home: root's, read by all
+		return fail(err)
+	}
+	work, err := os.MkdirTemp(rels, ".build-")
+	if err != nil {
+		return fail(err)
+	}
+	var binary string
+	if m.o.Tag != "" {
+		self, ver, commit, err := m.h.Self()
+		if err != nil {
+			return fail(err)
+		}
+		if "v"+ver != m.o.Tag || commit != sha {
+			return fail(fmt.Errorf("this binary is %s (%s), not %s (%s): run the binary of the release you are migrating to; nothing changed",
+				ver, shortSHA(commit), m.o.Tag, sha[:12]))
+		}
+		if err := m.h.Trusted(self); err != nil {
+			return fail(fmt.Errorf("this binary (%s) is not root-trusted: keep it in a folder only root can write: %w", self, err))
+		}
+		binary, id = self, m.o.Tag
+	} else {
+		describe, err := m.h.Git(clone, "describe", "--tags", "--always")
+		if err != nil {
+			describe = sha[:12]
+		}
+		tree := filepath.Join(work, "tree")
+		if err := m.h.Build(clone, tree, sha, describe); err != nil {
+			return fail(fmt.Errorf("build failed: %w", err))
+		}
+		binary, id = filepath.Join(tree, "bin", "lens"), "src-"+sha[:12]+"-"+m.j.Stamp
+		var out bytes.Buffer
+		if err := m.h.RunRoot(&out, io.Discard, binary, "--version"); err != nil || !strings.Contains(out.String(), sha) {
+			return fail(fmt.Errorf("the built bin/lens does not report %s (got %q): %w", sha[:12], runner.Sanitize(out.String()), err))
+		}
+	}
+	if !release.ValidID(id) {
+		return fail(fmt.Errorf("not a release id: %q", id))
+	}
+	if err := m.stage(home, id, clone, sha, binary); err != nil {
+		return fail(err)
+	}
+	if err := os.RemoveAll(work); err != nil {
+		return fail(err)
+	}
+	for _, l := range [][2]string{{"releases/" + id, "current"}, {"current/bin", "bin"}} {
+		if err := os.Symlink(l[0], filepath.Join(home, l[1])); err != nil {
+			return fail(err)
+		}
+	}
+	if err := writeFile(filepath.Join(home, ".deployed-revision"), []byte(sha+"\n"), 0o644); err != nil {
+		return fail(err)
+	}
+	if err := os.Chmod(home, 0o755); err != nil { //nolint:gosec // the Lens home: root's, traversed by the service
+		return fail(err)
+	}
+	return home, id, syncDir(m.opt())
+}
+
+func shortSHA(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+// stage makes releases/<id> in home: the binary, the clone's scripts/ and
+// deploy/ and REVISION in a root-only .incoming-XXXXXX, sealed (internal/
+// release refuses setuid files, links, specials and a release not marked
+// layout 2), relabelled, renamed into place and verified.
+func (m *Migrator) stage(home, id, clone, sha, binary string) error {
+	rels := filepath.Join(home, "releases")
+	in, err := os.MkdirTemp(rels, ".incoming-")
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(filepath.Join(in, "bin"), 0o755); err != nil { //nolint:gosec // a release folder
+		return err
+	}
+	if err := copyFile(binary, filepath.Join(in, "bin", "lens"), 0o755); err != nil {
+		return err
+	}
+	for _, d := range []string{"scripts", "deploy"} {
+		if err := copyTree(filepath.Join(clone, d), filepath.Join(in, d)); err != nil {
+			return err
+		}
+	}
+	if err := writeFile(filepath.Join(in, "REVISION"), []byte(sha+"\n"), 0o644); err != nil {
+		return err
+	}
+	if err := release.Seal(in); err != nil {
+		return err
+	}
+	if err := m.h.Restorecon(true, in); err != nil {
+		return err
+	}
+	dest := filepath.Join(rels, id)
+	if err := os.Rename(in, dest); err != nil {
+		return err
+	}
+	return m.h.VerifyRelease(dest)
+}
+
+// copyFile copies a regular file (not following a link) to a new file with
+// mode, keeping setuid and setgid bits so the seal sees and refuses them.
+func copyFile(src, dst string, mode fs.FileMode) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0) //nolint:gosec // root's own trees
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	fi, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src)
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600) //nolint:gosec // a fresh name in root's staging folder
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Chmod(mode | fi.Mode()&(fs.ModeSetuid|fs.ModeSetgid))
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// copyTree copies a directory of directories and regular files, keeping
+// their permission bits (and setuid/setgid, for the seal to refuse). A
+// symlink or a special file stops it.
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		switch {
+		case fi.IsDir():
+			return os.Mkdir(target, fi.Mode().Perm()|0o700)
+		case fi.Mode().IsRegular():
+			mode := fi.Mode().Perm()
+			if fi.Mode()&fs.ModeSetuid != 0 {
+				mode |= fs.ModeSetuid
+			}
+			if fi.Mode()&fs.ModeSetgid != 0 {
+				mode |= fs.ModeSetgid
+			}
+			return copyFile(path, target, mode)
+		}
+		return fmt.Errorf("%s is not a directory or a regular file", path)
+	})
+}
+
+// writeFile writes a new file (O_EXCL) and fsyncs it.
+func writeFile(path string, data []byte, mode fs.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, mode) //nolint:gosec // a fresh name in root's tree
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// replaceFile writes data to a fresh temp name beside path and renames it
+// over path, owned by root.
+func (m *Migrator) replaceFile(path string, data []byte, mode fs.FileMode) error {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".lens-migrate-"+hex.EncodeToString(suffix[:]))
+	if err := writeFile(tmp, data, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// ── step 2: stop and clear ────────────────────────────────────────────────
+
+func (m *Migrator) units() []string {
+	return []string{lensUnit, "user@" + strconv.FormatUint(uint64(m.acct.UID), 10) + ".service", "crond.service", "atd.service", firecrawlUnit}
+}
+
+func (m *Migrator) userUnit() string {
+	return "user@" + strconv.FormatUint(uint64(m.acct.UID), 10) + ".service"
+}
+
+// showUnit is a unit's LoadState, ActiveState and UnitFileState.
+func (m *Migrator) showUnit(name string) (UnitState, error) {
+	out, err := m.h.Systemctl("show", "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState", "--", name)
+	if err != nil {
+		return UnitState{}, err
+	}
+	u := UnitState{Name: name}
+	for _, line := range strings.Split(out, "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch k {
+		case "LoadState":
+			u.Load = v
+		case "ActiveState":
+			u.Active = v
+		case "UnitFileState":
+			u.File = v
+		}
+	}
+	if u.Load == "" || u.Active == "" {
+		return UnitState{}, fmt.Errorf("systemctl show %s did not say its state", name)
+	}
+	return u, nil
+}
+
+// stopAndClear is step 2. The state it changes is recorded once, before any
+// change, so step 10 puts back what was there; everything else is done
+// again on every resume (masks and the retired spools survive a reboot, a
+// process or a mount does not need to).
+func (m *Migrator) stopAndClear() error {
+	if len(m.j.Units) == 0 {
+		for _, name := range m.units() {
+			u, err := m.showUnit(name)
+			if err != nil {
+				return err
+			}
+			m.j.Units = append(m.j.Units, u)
+		}
+		_, err := os.Lstat(filepath.Join(m.o.LingerDir, m.o.User))
+		m.j.Linger = err == nil
+		for _, u := range m.j.Units {
+			if u.Name == m.userUnit() {
+				m.j.UserActive = u.Active == "active" || u.Active == "activating" || u.Active == "reloading"
+			}
+		}
+		if err := m.store.save(m.j); err != nil {
+			return err
+		}
+	}
+	// The legacy unit (and an old firecrawl.service) in /etc/systemd/system:
+	// saved into the journal directory, then removed, so the mask below is a
+	// plain /dev/null link there and the legacy unit never starts again.
+	for _, name := range []string{lensUnit, firecrawlUnit} {
+		if err := m.saveEtcUnit(name); err != nil {
+			return err
+		}
+	}
+	for i, u := range m.j.Units {
+		if u.Name == firecrawlUnit && u.Load == "not-found" && u.Saved == "" && u.LinkTarget == "" {
+			continue // never there: nothing to mask
+		}
+		if _, err := m.h.Systemctl("mask", "--", u.Name); err != nil {
+			return fmt.Errorf("could not mask %s: %w", u.Name, err)
+		}
+		m.h.Crash("masked " + m.j.Units[i].Name)
+	}
+	if _, err := m.h.Systemctl("daemon-reload"); err != nil {
+		return err
+	}
+	for _, u := range m.j.Units {
+		_, _ = m.h.Systemctl("stop", "--", u.Name)
+	}
+	for _, u := range m.j.Units {
+		now, err := m.showUnit(u.Name)
+		if err != nil {
+			return err
+		}
+		if now.Active != "inactive" && now.Active != "failed" {
+			return fmt.Errorf("%s is still %s after systemctl stop", u.Name, now.Active)
+		}
+	}
+	if m.j.Linger {
+		if _, err := m.h.Loginctl("disable-linger", "--", m.o.User); err != nil {
+			return fmt.Errorf("could not turn linger off for %s: %w", m.o.User, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(m.o.LingerDir, m.o.User)); err == nil {
+		return fmt.Errorf("linger is still on for %s", m.o.User)
+	}
+	if err := m.retireSpools(); err != nil {
+		return err
+	}
+	_, _ = m.h.Loginctl("terminate-user", "--", m.o.User)
+	if err := m.killAll(); err != nil {
+		return err
+	}
+	n, err := detachServiceFUSE(m.h.Mountinfo, m.h.Unmount, m.ids)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		m.say("  detached %d FUSE mount(s) of %s", n, m.o.User)
+	}
+	// A FUSE daemon that died with its mount is gone; anything the detach
+	// shook loose is killed too.
+	if err := m.killAll(); err != nil {
+		return err
+	}
+	m.j.Cleared = true
+	return m.store.save(m.j)
+}
+
+// saveEtcUnit copies /etc/systemd/system/NAME into the journal directory and
+// removes it; a mask (a link to /dev/null) is left. /etc is root's (T).
+func (m *Migrator) saveEtcUnit(name string) error {
+	path := filepath.Join(m.o.EtcUnitDir, name)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var u *UnitState
+	for i := range m.j.Units {
+		if m.j.Units[i].Name == name {
+			u = &m.j.Units[i]
+		}
+	}
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		target, err := os.Readlink(path)
+		if err != nil {
+			return err
+		}
+		if target == "/dev/null" {
+			return nil
+		}
+		if u != nil && u.LinkTarget == "" {
+			u.LinkTarget = target
+		}
+	case fi.Mode().IsRegular():
+		raw, err := readNoFollow(path, maxConfig)
+		if err != nil {
+			return err
+		}
+		saved := name + ".legacy"
+		if err := m.replaceFile(filepath.Join(m.store.dir, saved), raw, 0o600); err != nil {
+			return err
+		}
+		if u != nil {
+			u.Saved = saved
+		}
+	default:
+		return fmt.Errorf("%s is neither a unit file nor a link; look at it by hand", path)
+	}
+	if err := m.store.save(m.j); err != nil {
+		return err
+	}
+	m.h.Crash("saved " + name)
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncDir(m.o.EtcUnitDir)
+}
+
+// retireSpools moves the service's crontab and its queued at jobs into a
+// root-only retired folder on their filesystem. They are not restored.
+func (m *Migrator) retireSpools() error {
+	var moves [][2]string
+	cron := filepath.Join(m.o.CronSpool, m.o.User)
+	if _, err := os.Lstat(cron); err == nil {
+		moves = append(moves, [2]string{cron, "cron-" + m.o.User})
+	}
+	if entries, err := os.ReadDir(m.o.AtSpool); err == nil {
+		for _, e := range entries {
+			var st unix.Stat_t
+			p := filepath.Join(m.o.AtSpool, e.Name())
+			if unix.Lstat(p, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Uid == m.acct.UID {
+				moves = append(moves, [2]string{p, "at-" + e.Name()})
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if len(moves) == 0 {
+		return nil
+	}
+	dir, err := m.retiredDir(filepath.Dir(m.o.CronSpool))
+	if err != nil {
+		return err
+	}
+	for _, mv := range moves {
+		if err := os.Rename(mv[0], filepath.Join(dir, mv[1])); err != nil {
+			return fmt.Errorf("could not retire %s: %w", mv[0], err)
+		}
+		m.j.note(fmt.Sprintf("retired %s's %s to %s (not restored)", m.o.User, mv[0], dir))
+	}
+	_ = syncDir(filepath.Dir(m.o.CronSpool))
+	return m.store.save(m.j)
+}
+
+// killAll kills every process of the service account and its subordinate
+// uids until none is left.
+func (m *Migrator) killAll() error {
+	for range 100 {
+		procs, err := m.h.Processes()
+		if err != nil {
+			return err
+		}
+		left := 0
+		for _, p := range procs {
+			if !m.serviceProc(p) {
+				continue
+			}
+			left++
+			if err := m.h.Kill(p); err != nil {
+				return fmt.Errorf("could not kill pid %d: %w", p.PID, err)
+			}
+		}
+		if left == 0 {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("processes of %s keep running after SIGKILL", m.o.User)
+}
+
+func (m *Migrator) serviceProc(p Proc) bool {
+	for _, u := range p.UIDs {
+		if m.ids.owns(u) {
+			return true
+		}
+	}
+	return false
+}
+
+// ── renames ───────────────────────────────────────────────────────────────
+
+// renameOnce journals and makes one rename: the intent (with the inodes it
+// moves) fsynced before, the result after. A rename already journaled as done
+// is not made again. fromFD and fromName say where the object is (fromFD
+// AT_FDCWD with an absolute name, or the pinned legacy home); fromPath is
+// the same place spelled for the journal.
+func (m *Migrator) renameOnce(label string, fromFD int, fromName, fromPath, to string, exchange bool) error {
+	if r := m.j.rename(label); r != nil && r.Done {
+		return nil
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(fromFD, fromName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	rec := Rename{Label: label, From: fromPath, To: to, Moved: FileID{Dev: st.Dev, Ino: st.Ino}}
+	flags := uint(unix.RENAME_NOREPLACE)
+	if exchange {
+		other, err := lstatID(to)
+		if err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		rec.Exchange, rec.Other, flags = true, &other, unix.RENAME_EXCHANGE
+	}
+	kept := make([]Rename, 0, len(m.j.Renames)+1)
+	for _, r := range m.j.Renames {
+		if r.Label != label {
+			kept = append(kept, r)
+		}
+	}
+	m.j.Renames = append(kept, rec) //nolint:gocritic // kept is a fresh slice
+	if err := m.store.save(m.j); err != nil {
+		return err
+	}
+	m.h.Crash("before " + label)
+	if err := unix.Renameat2(fromFD, fromName, unix.AT_FDCWD, to, flags); err != nil {
+		return fmt.Errorf("%s: rename %s to %s: %w", label, fromPath, to, err)
+	}
+	if err := syncDir(filepath.Dir(to)); err != nil {
+		return err
+	}
+	switch {
+	case fromFD != unix.AT_FDCWD:
+		// The source directory is the pinned legacy home: flush it through
+		// the descriptor preflight verified, never by reopening its path.
+		if err := unix.Fsync(fromFD); err != nil {
+			return err
+		}
+	case filepath.Dir(fromPath) != filepath.Dir(to):
+		if err := syncDir(filepath.Dir(fromPath)); err != nil {
+			return err
+		}
+	}
+	m.h.Crash("after " + label)
+	m.j.rename(label).Done = true
+	return m.store.save(m.j)
+}
+
+func (m *Migrator) renamed(label string) bool {
+	r := m.j.rename(label)
+	return r != nil && r.Done
+}
+
+// ── step 3: swap ──────────────────────────────────────────────────────────
+
+// pinLegacy opens the legacy home by descriptor once the swap has started,
+// and checks it is the inode preflight found.
+func (m *Migrator) pinLegacy() error {
+	if m.legacy >= 0 || m.renamed("retire:legacy") {
+		return nil
+	}
+	var path string
+	switch {
+	case m.renamed("legacy"):
+		path = filepath.Join(m.opt(), m.j.Legacy)
+	case m.renamed("swap"):
+		path = m.j.NewHome
+	default:
+		return nil // step 3 pins it itself
+	}
+	return m.openLegacy(path)
+}
+
+func (m *Migrator) openLegacy(path string) error {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("opening the legacy home %s: %w", path, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return err
+	}
+	if (FileID{Dev: st.Dev, Ino: st.Ino}) != m.j.LegacyID || st.Uid != m.acct.UID {
+		_ = unix.Close(fd)
+		return fmt.Errorf("%s is not the legacy home preflight found (%s)", path, describeID(m.j.LegacyID))
+	}
+	m.legacy = fd
+	return nil
+}
+
+func (m *Migrator) swap() error {
+	if !m.renamed("swap") {
+		data, err := m.h.Mountinfo()
+		if err != nil {
+			return err
+		}
+		mounts, err := parseMountinfo(data)
+		if err != nil {
+			return err
+		}
+		for _, mt := range mounts {
+			if mt.Point == m.o.App {
+				return fmt.Errorf("%s is a mount point (%s); nothing swapped", m.o.App, mt.FSType)
+			}
+		}
+		if _, err := m.legacyHome(); err != nil {
+			return err
+		}
+		if err := m.openLegacy(m.o.App); err != nil {
+			return err
+		}
+		if err := m.renameOnce("swap", unix.AT_FDCWD, m.j.NewHome, m.j.NewHome, m.o.App, true); err != nil {
+			return err
+		}
+	}
+	return m.renameOnce("legacy", unix.AT_FDCWD, m.j.NewHome, m.j.NewHome, filepath.Join(m.opt(), m.j.Legacy), false)
+}
+
+// ── step 4: root's side final ─────────────────────────────────────────────
+
+func (m *Migrator) releaseDir() string { return filepath.Join(m.o.App, "releases", m.j.Release) }
+func (m *Migrator) releaseBin() string { return filepath.Join(m.releaseDir(), "bin", "lens") }
+
+func (m *Migrator) rootFinal() error {
+	if err := m.h.VerifyRelease(m.releaseDir()); err != nil {
+		return err
+	}
+	if err := m.installCopy(m.releaseBin(), m.o.CLI, 0o755); err != nil {
+		return fmt.Errorf("installing the CLI: %w", err)
+	}
+	relabel := []string{m.o.CLI}
+	if _, err := os.Stat(filepath.Join(m.releaseDir(), "deploy", "motd")); err == nil {
+		if err := m.installCopy(filepath.Join(m.releaseDir(), "deploy", "motd"), m.o.Motd, 0o644); err != nil {
+			return fmt.Errorf("installing the motd: %w", err)
+		}
+		relabel = append(relabel, m.o.Motd)
+	}
+	if err := m.h.Restorecon(false, relabel...); err != nil {
+		return err
+	}
+	m.h.Crash("cli installed")
+	// The old clone and every snapshot or staging tree the old update.sh
+	// left beside the home: retired by rename, never read.
+	var retire []string
+	if !m.renamed("clone") {
+		if _, err := os.Lstat(m.o.Src); err == nil {
+			retire = append(retire, m.o.Src)
+		}
+	}
+	entries, err := os.ReadDir(m.opt())
+	if err != nil {
+		return err
+	}
+	base := filepath.Base(m.o.App)
+	for _, e := range entries {
+		for _, kind := range []string{".rollback.", ".staging.", ".deploybin."} {
+			if strings.HasPrefix(e.Name(), base+kind) {
+				retire = append(retire, filepath.Join(m.opt(), e.Name()))
+			}
+		}
+	}
+	sort.Strings(retire)
+	for _, p := range retire {
+		dir, err := m.retiredDir(filepath.Dir(p))
+		if err != nil {
+			return err
+		}
+		label := "retire:" + filepath.Base(p)
+		if p == m.o.Src {
+			label = "retire:old-clone"
+		}
+		if err := m.renameOnce(label, unix.AT_FDCWD, p, p, filepath.Join(dir, filepath.Base(p)), false); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Lstat(m.o.Src); err == nil && !m.renamed("clone") {
+		return fmt.Errorf("%s is still there after retiring it", m.o.Src)
+	}
+	return m.renameOnce("clone", unix.AT_FDCWD, m.j.NewSrc, m.j.NewSrc, m.o.Src, false)
+}
+
+// installCopy installs a root-owned copy of src at dst: a temp name beside
+// dst, renamed over it (a link at dst is replaced, never written through).
+func (m *Migrator) installCopy(src, dst string, mode fs.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { //nolint:gosec // system directories
+		return err
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".lens-migrate-"+hex.EncodeToString(suffix[:]))
+	if err := copyFile(src, tmp, mode); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDir(filepath.Dir(dst))
+}
+
+// ── step 5: carry ─────────────────────────────────────────────────────────
+
+func (m *Migrator) carry() error {
+	appFD, err := unix.Open(m.o.App, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(appFD) }()
+	legacyPath := filepath.Join(m.opt(), m.j.Legacy)
+	for _, name := range carried {
+		label := "carry:" + name
+		if m.renamed(label) {
+			continue
+		}
+		var st unix.Stat_t
+		err := unix.Fstatat(m.legacy, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Uid == m.acct.UID {
+			if err := m.renameOnce(label, m.legacy, name, filepath.Join(legacyPath, name), filepath.Join(m.o.App, name), false); err != nil {
+				return err
+			}
+			continue
+		}
+		kind := "missing"
+		switch {
+		case err != nil && !errors.Is(err, unix.ENOENT):
+			return err
+		case err != nil:
+		case st.Mode&unix.S_IFMT == unix.S_IFLNK:
+			kind = "a symlink"
+		case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+			kind = "not a directory"
+		default:
+			kind = fmt.Sprintf("a directory of uid %d, not %s's", st.Uid, m.o.User)
+		}
+		if err := makeServiceDir(appFD, name, m.acct); err != nil {
+			return err
+		}
+		if kind != "missing" {
+			m.j.note(fmt.Sprintf("%s in the legacy home was %s: left there (retired with it) and an empty one made", name, kind))
+		}
+		m.h.Crash("made " + name)
+	}
+	if err := syncDir(m.o.App); err != nil {
+		return err
+	}
+	// Their modes are the service's to set: as the service, drop group and
+	// other write from each.
+	return m.service(false, "internal", "service-modes", "--home", m.o.App)
+}
+
+// makeServiceDir makes an empty top-level service folder in the home (or
+// leaves the service's own one there): mkdirat, then fchown through a
+// descriptor opened without following a link (R2).
+func makeServiceDir(parent int, name string, acct runner.Account) error {
+	var st unix.Stat_t
+	err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil {
+		if st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Uid == acct.UID {
+			return nil
+		}
+		return fmt.Errorf("%s in the new home is not the service's directory", name)
+	}
+	if !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	if err := unix.Mkdirat(parent, name, 0o750); err != nil {
+		return err
+	}
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return unix.Fchown(fd, int(acct.UID), int(acct.GID))
+}
+
+// service runs the release's lens as the service through the runner, its
+// output passed on as text (R7). optional failures are reported, not fatal.
+func (m *Migrator) service(optional bool, args ...string) error {
+	code, err := m.h.RunService(context.Background(), m.o.User, m.o.App, runner.Spec{
+		Binary: m.releaseBin(), Args: args, Stdout: m.o.Stdout, Stderr: m.o.Stderr, Timeout: 30 * time.Minute,
+	})
+	if err == nil && code != 0 {
+		err = fmt.Errorf("lens %s exited %d as %s", strings.Join(args, " "), code, m.o.User)
+	}
+	if err != nil && optional {
+		m.warn("%v", err)
+		m.j.note(err.Error())
+		return nil
+	}
+	return err
+}
+
+// ── step 6: configuration ─────────────────────────────────────────────────
+
+func (m *Migrator) configure() error {
+	gid := int(m.acct.GID)
+	var rejected []string
+	for _, name := range configFiles {
+		dst := filepath.Join(m.o.App, name)
+		_, statErr := os.Lstat(dst)
+		written := statErr == nil
+		raw, found, why, err := m.readLegacyConfig(name)
+		if err != nil {
+			return err
+		}
+		// What the legacy file held is listed whether or not it is written
+		// now, so a resume after a crash lists it again.
+		var f filtered
+		var ferr error
+		switch {
+		case found && name == "config.json":
+			f, ferr = configJSON(raw)
+		case found:
+			f, ferr = envFilter{app: m.o.App}.env(name, raw)
+		case why != "missing":
+			rejected = append(rejected, name+": the whole file ("+why+")")
+		}
+		if ferr == nil {
+			rejected = append(rejected, f.rejected...)
+		}
+		if written {
+			// Written by an earlier run, or by the operator (lens env edit)
+			// after one stopped here: never rewritten.
+			if name == ".env" {
+				raw, err := readNoFollow(dst, maxConfig)
+				if err != nil {
+					return err
+				}
+				if _, err := dotenv.Values(bytes.NewReader(raw), false); err != nil {
+					return fmt.Errorf("%s does not parse: %w; fix it with: sudo lens env edit", dst, err)
+				}
+			}
+			continue
+		}
+		if !found {
+			if name == ".env" {
+				return fmt.Errorf("no usable .env to carry from the legacy home (%s); write one with: sudo lens env edit", why)
+			}
+			continue
+		}
+		if ferr != nil {
+			if name == ".env" {
+				return fmt.Errorf("%w; write one with: sudo lens env edit", ferr)
+			}
+			return ferr
+		}
+		if name == "config.json" && len(f.data) <= 3 {
+			continue // nothing carried: the defaults
+		}
+		if err := m.writeConfig(dst, f.data, gid); err != nil {
+			return fmt.Errorf("writing %s: %w", dst, err)
+		}
+		m.h.Crash("wrote " + name)
+	}
+	if len(rejected) > 0 {
+		text := "# What lens migrate-layout did not carry from the legacy home (" + m.j.Legacy + ", retired in " +
+			filepath.Join(m.opt(), ".lens-retired", m.j.Stamp) + "). For review; nothing reads this file.\n" +
+			strings.Join(rejected, "\n") + "\n"
+		if err := m.replaceFile(filepath.Join(m.o.App, ".env.rejected"), []byte(text), 0o600); err != nil {
+			return err
+		}
+		m.j.note(fmt.Sprintf("%d setting(s) were not carried; see %s", len(rejected), filepath.Join(m.o.App, ".env.rejected")))
+	}
+	return nil
+}
+
+// readLegacyConfig reads one legacy configuration file as data. A file root
+// wrote (a regular file owned by root, one link, no group or other write) is
+// read through the pinned legacy home (R2 exception d); any other is read by
+// the service itself through the runner (lens internal export-config). found
+// is false when there is nothing usable, with why.
+func (m *Migrator) readLegacyConfig(name string) (data []byte, found bool, why string, err error) {
+	var st unix.Stat_t
+	err = unix.Fstatat(m.legacy, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, false, "missing", nil
+	}
+	if err != nil {
+		return nil, false, "", err
+	}
+	if rootWritten(st, m.h.RootUID()) {
+		fd, err := unix.Openat(m.legacy, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, false, "", err
+		}
+		f := os.NewFile(uintptr(fd), name)
+		defer func() { _ = f.Close() }()
+		var again unix.Stat_t
+		if err := unix.Fstat(fd, &again); err != nil {
+			return nil, false, "", err
+		}
+		if !rootWritten(again, m.h.RootUID()) || again.Ino != st.Ino || again.Dev != st.Dev {
+			return nil, false, "it changed while being read", nil
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
+		if err != nil {
+			return nil, false, "", err
+		}
+		if len(raw) > maxConfig {
+			return nil, false, "larger than 1 MiB", nil
+		}
+		return raw, true, "", nil
+	}
+	var out, errb bytes.Buffer
+	code, err := m.h.RunService(context.Background(), m.o.User, m.o.App, runner.Spec{
+		Binary: m.releaseBin(), Args: []string{"internal", "export-config", "--", filepath.Join(m.opt(), m.j.Legacy, name)},
+		Stdout: &out, Stderr: &errb, Timeout: 2 * time.Minute, MaxOutput: 4 * maxConfig,
+	})
+	if err != nil {
+		return nil, false, "", err
+	}
+	if code != 0 {
+		return nil, false, "", fmt.Errorf("lens internal export-config %s exited %d: %s", name, code, strings.TrimSpace(errb.String()))
+	}
+	var ex Exported
+	if err := json.Unmarshal(out.Bytes(), &ex); err != nil {
+		return nil, false, "", fmt.Errorf("lens internal export-config %s printed no JSON: %w", name, err)
+	}
+	switch ex.State {
+	case "ok":
+		raw, err := base64.StdEncoding.DecodeString(ex.Data)
+		if err != nil || len(raw) > maxConfig {
+			return nil, false, "its export did not decode", nil
+		}
+		return raw, true, "", nil
+	case "missing":
+		return nil, false, "missing", nil
+	default:
+		return nil, false, "refused: " + safeName(ex.Reason), nil
+	}
+}
+
+// rootWritten is a file root wrote: regular, owned by root, one link, no
+// group or other write.
+func rootWritten(st unix.Stat_t, rootUID int) bool {
+	return st.Mode&unix.S_IFMT == unix.S_IFREG && int(st.Uid) == rootUID && st.Nlink == 1 && st.Mode&0o022 == 0
+}
+
+// Exported is what `lens internal export-config` prints: the file's bytes
+// base64-encoded (so the runner's control-character filter cannot change
+// them; root drops values with control characters itself), or why not.
+type Exported struct {
+	State  string `json:"state"` // ok, missing or refused
+	Reason string `json:"reason,omitempty"`
+	Data   string `json:"data,omitempty"`
+}
+
+// ── step 7: CLI files ─────────────────────────────────────────────────────
+
+func (m *Migrator) cliFiles() error {
+	return m.service(true, "internal", "copy-legacy-cli", "--from", filepath.Join(m.opt(), m.j.Legacy),
+		"--to", filepath.Join(m.o.App, "managed-files", "legacy-cli"))
+}
+
+// ── step 8: access database ───────────────────────────────────────────────
+
+func (m *Migrator) accessDB() error {
+	parent := filepath.Dir(m.o.StateDir)
+	if err := m.h.Trusted(parent); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	err := unix.Lstat(m.o.StateDir, &st)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+	case err != nil:
+		return err
+	case st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Uid == m.acct.UID:
+	default:
+		dir, err := m.retiredDir(parent)
+		if err != nil {
+			return err
+		}
+		if err := m.renameOnce("retire:state", unix.AT_FDCWD, m.o.StateDir, m.o.StateDir, filepath.Join(dir, filepath.Base(m.o.StateDir)), false); err != nil {
+			return err
+		}
+		m.j.note(fmt.Sprintf("%s was not a directory of %s's: retired to %s (its database stays there for recovery) and a fresh one made",
+			m.o.StateDir, m.o.User, dir))
+	}
+	pfd, err := unix.Open(parent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(pfd) }()
+	if err := makeServiceDir(pfd, filepath.Base(m.o.StateDir), m.acct); err != nil {
+		return err
+	}
+	return m.h.RunRoot(m.o.Stdout, m.o.Stderr, m.releaseBin(), "internal", "migrate-access-db",
+		"--app-dir", m.o.App, "--state-dir", m.o.StateDir, "--user", m.o.User)
+}
+
+// ── step 9: retire the legacy home ────────────────────────────────────────
+
+func (m *Migrator) retireLegacy() error {
+	dir, err := m.retiredDir(m.opt())
+	if err != nil {
+		return err
+	}
+	if m.legacy >= 0 {
+		_ = unix.Close(m.legacy)
+		m.legacy = -1
+	}
+	from := filepath.Join(m.opt(), m.j.Legacy)
+	return m.renameOnce("retire:legacy", unix.AT_FDCWD, from, from, filepath.Join(dir, m.j.Legacy), false)
+}
+
+// ── step 10: start ────────────────────────────────────────────────────────
+
+func (m *Migrator) start() error {
+	if err := m.h.VerifyRelease(m.releaseDir()); err != nil {
+		return err
+	}
+	unit := filepath.Join(m.o.UnitDir, lensUnit)
+	if err := m.installCopy(filepath.Join(m.releaseDir(), "deploy", "lens-layout2.service"), unit, 0o644); err != nil {
+		return fmt.Errorf("installing the unit: %w", err)
+	}
+	if err := m.h.Restorecon(false, unit); err != nil {
+		return err
+	}
+	// Undo the stop and clear as recorded: unmask what was not masked
+	// before (firecrawl, retired from Lens, stays masked), linger, crond and
+	// atd, the user manager.
+	for _, u := range m.j.Units {
+		if u.Name == firecrawlUnit || (u.File == "masked" && u.Name != lensUnit) {
+			continue
+		}
+		if _, err := m.h.Systemctl("unmask", "--", u.Name); err != nil {
+			return fmt.Errorf("could not unmask %s: %w", u.Name, err)
+		}
+	}
+	if _, err := m.h.Systemctl("daemon-reload"); err != nil {
+		return err
+	}
+	if _, err := m.h.Systemctl("enable", "--", lensUnit); err != nil {
+		return err
+	}
+	if m.j.Linger {
+		if _, err := m.h.Loginctl("enable-linger", "--", m.o.User); err != nil {
+			m.warn("could not turn linger back on for %s: %v", m.o.User, err)
+		}
+	}
+	for _, u := range m.j.Units {
+		if (u.Name == "crond.service" || u.Name == "atd.service") && u.Active == "active" {
+			if _, err := m.h.Systemctl("start", "--", u.Name); err != nil {
+				m.warn("could not start %s again: %v", u.Name, err)
+			}
+		}
+	}
+	if m.j.UserActive || m.j.Linger {
+		if _, err := m.h.Systemctl("start", "--", m.userUnit()); err != nil {
+			m.warn("could not start %s: %v", m.userUnit(), err)
+		}
+	}
+	if err := m.podmanMigrate(); err != nil {
+		m.warn("podman system migrate as %s: %v", m.o.User, err)
+	}
+	if _, err := m.h.Systemctl("start", "--", lensUnit); err != nil {
+		return fmt.Errorf("lens.service did not start: %w", err)
+	}
+	if !m.h.Health() {
+		_, _ = m.h.Systemctl("stop", "--", lensUnit)
+		return errors.New("lens.service did not answer /health; it is stopped again (lens logs)")
+	}
+	return nil
+}
+
+// podmanMigrate runs `podman system migrate` as the service through the
+// runner, only when podman is installed, the service's user manager runs
+// and it has subordinate uids and gids.
+func (m *Migrator) podmanMigrate() error {
+	subuid, subgid, err := m.h.SubIDs(m.acct.Name, m.acct.UID)
+	if err != nil || len(subuid) == 0 || len(subgid) == 0 {
+		return err
+	}
+	if _, err := os.Stat(runner.PodmanPath); err != nil {
+		return nil //nolint:nilerr // no podman: nothing to migrate
+	}
+	u, err := m.showUnit(m.userUnit())
+	if err != nil || u.Active != "active" {
+		return err
+	}
+	return m.h.RunRoot(m.o.Stdout, m.o.Stderr, m.releaseBin(), "internal", "podman", "--app-dir", m.o.App,
+		"--user", m.o.User, "--", "system", "migrate")
+}
+
+// finish retires the journal, now that Lens is healthy on the new layout.
+func (m *Migrator) finish() error {
+	dir, err := m.retiredDir(m.opt())
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(m.store.dir, filepath.Join(dir, "lens-migrate")); err != nil {
+		return err
+	}
+	_ = syncDir(m.opt())
+	m.say("")
+	m.say("✓ %s is on the new layout: releases/%s, healthy", m.o.App, m.j.Release)
+	m.say("  The legacy home and everything retired are in %s (kept for a look; nothing reads them).", dir)
+	for _, n := range m.j.Notes {
+		m.say("  • %s", n)
+	}
+	return nil
+}
+
+// lockDeploy takes the deploy lock (<dir>/deploy.lock, which flock(1) in the
+// deploy scripts takes too), in root's own 0700 directory.
+func lockDeploy(dir string, uid int) (func(), error) {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || int(st.Uid) != uid {
+		return nil, fmt.Errorf("%s is not a directory this user owns", dir)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // root's own lock directory
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "deploy.lock"), os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, 0o600) //nolint:gosec // root's 0700 directory
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errors.New("another deploy (an update, a bootstrap or a migration) is running")
+		}
+		return nil, err
+	}
+	return func() { _ = f.Close() }, nil
+}

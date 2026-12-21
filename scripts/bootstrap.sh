@@ -181,10 +181,26 @@ if [[ "$NEW_LAYOUT" != 1 ]] && ! lens_home_installed "$APP_DIR" && lens_l2_src_l
   # Only a home with nothing in it becomes root's: a Python-era home, or
   # anything else left there, is never taken over or moved here.
   if [[ -e "$APP_DIR" || -L "$APP_DIR" ]] && { [[ ! -d "$APP_DIR" || -L "$APP_DIR" ]] || [[ -n "$(ls -A -- "$APP_DIR")" ]]; }; then
+    # A home the service owns is an old-layout install (a Python-era one
+    # has no bin/lens): it moves by lens migrate-layout.
+    if [[ -d "$APP_DIR" && ! -L "$APP_DIR" && "$(stat -c %u -- "$APP_DIR")" != 0 ]]; then
+      lens_migrate_procedure >&2
+      die "$APP_DIR is on the old layout; nothing changed. Migrate it as above."
+    fi
     die "$APP_DIR exists and is not an empty folder; a release-folder install starts from none"
   fi
   NEW_LAYOUT=1
   L2_FRESH=1
+fi
+# This release installs only the new layout. A box already installed on the
+# old one is moved by lens migrate-layout, out of band; a checkout that does
+# not say layout 2 (deploy/layout) is not this release's.
+if [[ "$NEW_LAYOUT" != 1 ]]; then
+  if lens_home_installed "$APP_DIR"; then
+    lens_migrate_procedure >&2
+    die "$APP_DIR is on the old layout; nothing changed. Migrate it as above."
+  fi
+  die "$SRC_DIR/deploy/layout does not say 2: this checkout installs only release folders; nothing changed"
 fi
 if [[ "$NEW_LAYOUT" == 1 ]]; then
   CLI_TARGET="${LENS_CLI_TARGET:-$CLI_TARGET}"

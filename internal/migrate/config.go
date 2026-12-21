@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 ElcanoTek, Inc.
+
+package migrate
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+
+	"github.com/ElcanoTek/lens/internal/config"
+	"github.com/ElcanoTek/lens/internal/dotenv"
+)
+
+// CarriedEnvKeys are the .env keys migration carries from the legacy home:
+// settings of the service itself, which only the service's own processes
+// read. Every environment lookup in the code is either here or in
+// DroppedEnvKeys (TestEveryEnvironmentLookupIsClassified).
+var CarriedEnvKeys = []string{
+	"AUTH_ALLOW_INSECURE_HTTP", "AUTH_CLIENT_ID", "AUTH_CLIENT_SECRET", "AUTH_COOKIE_NAME",
+	"AUTH_ISSUER_URL", "AUTH_LOGIN_URL", "AUTH_SIGNING_PREVIOUS_PUBKEYS", "AUTH_SIGNING_PUBKEY",
+	"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+	"LENS_ACCESS_DB", "LENS_API_TOKEN_DB", "LENS_AUTH_COOKIE_SECURE", "LENS_AUTH_MODE",
+	"LENS_MAX_PARALLEL_JOBS", "LENS_PUBLIC_URL", "LENS_SESSION_ABSOLUTE_SECONDS",
+	"LENS_SESSION_IDLE_SECONDS", "LENS_SESSION_SECRET",
+	"OPENROUTER_API_KEY", "SCRAPER_VERBOSE", "TYPESAFE_API_KEY",
+}
+
+// DroppedEnvKeys are the environment names the code reads that migration
+// never carries from a legacy .env: root's own settings (its paths, the
+// account it acts for, the deploy scripts' switches), what decides how a
+// process loads or runs (PATH, HOME, LD_*, PYTHON_DOTENV_DISABLED), the
+// image the service runs, and test switches. A key ending in "*" covers
+// every key with that prefix.
+var DroppedEnvKeys = []string{
+	"LENS_HOME", "LENS_APP_DIR", "LENS_SRC_DIR", "LENS_APP_USER", "APP_USER",
+	"EDITOR", "VISUAL", "LENS_UPDATE_*", "LENS_BOOTSTRAP_*", "LENS_DEEP_SCRAPE_IMAGE",
+	"LENS_ALLOW_DOWNGRADE", "LENS_FROM_SOURCE", "LENS_KEEP_ROLLBACKS",
+	"PYTHON_DOTENV_DISABLED", "XDG_RUNTIME_DIR", "LD_*", "PATH", "HOME", "USER",
+	"SUDO_UID", "SUDO_COMMAND", "LENS_TEST_*", "LENS_LIVE_TESTS", "LENS_RUNNER_CTTY_HELPER",
+	"HELPER_*",
+	// root's paths for lens migrate-layout (and the deploy scripts).
+	"LENS_STATE_DIR", "LENS_CLI_TARGET", "LENS_MOTD_FILE", "LENS_L2_UNIT_DIR", "LENS_ETC_UNIT_DIR",
+	"LENS_LINGER_DIR", "LENS_CRON_SPOOL", "LENS_AT_SPOOL", "LENS_DEPLOY_TMP", "LENS_GIT_TEST_FILE_PROTOCOL",
+}
+
+// CarriedConfigFields are the config.json fields migration carries: tuning
+// (models, concurrency, timeouts, retries, switches). Every other field, and
+// every path, command, image or port field, is left out, so the service
+// uses its default.
+var CarriedConfigFields = []string{
+	"concurrent_sessions", "llm_model", "llm_fallback_model", "llm_temperature", "llm_max_tokens",
+	"llm_request_max_retries", "llm_request_timeout", "request_timeout", "max_retries", "retry_delay",
+	"session_timeout", "user_agent", "min_content_length", "scrape_mode", "retry_follow_redirects",
+	"skip_deep_retry_on_block", "deep_retry_enabled", "research_fallback_enabled", "research_model",
+	"decision_model", "research_temperature", "research_max_tokens", "research_max_concurrent",
+	"deep_scrape_startup_timeout", "deep_scrape_wait_after_load", "deep_scrape_keep_container",
+	"deep_scrape_pull_policy", "reject_redirects",
+	"ios_request_timeout", "ios_request_delay", "ios_max_concurrent", "ios_max_retries", "ios_retry_delay",
+	"android_request_timeout", "android_request_delay", "android_max_concurrent", "android_max_retries",
+	"android_retry_delay", "ctv_research_model", "ctv_research_temperature", "ctv_research_max_tokens",
+	"ctv_classification_model", "ctv_classification_fallback_model", "ctv_classification_temperature",
+	"ctv_classification_max_tokens", "ctv_max_concurrent", "ctv_request_delay", "ctv_max_retries",
+	"ctv_retry_delay", "cache_enabled", "cache_ttl_days",
+}
+
+// ResetConfigFields are config.Config's fields migration resets to their
+// defaults: paths, commands, images, container names, ports and arguments.
+var ResetConfigFields = []string{
+	"input_csv_path", "output_csv_path", "progress_file_path", "log_file_path", "cache_db_path",
+	"deep_scrape_podman_binary", "deep_scrape_image", "deep_scrape_container_name",
+	"deep_scrape_port", "deep_scrape_vnc_port", "deep_scrape_extra_args",
+}
+
+// envFilter is how a legacy .env becomes the new one.
+type envFilter struct {
+	// app is the Lens home: relative database paths resolve against it.
+	app string
+}
+
+// filtered is a carried file: its new bytes and what was left out.
+type filtered struct {
+	data     []byte
+	rejected []string
+}
+
+func inList(key string, list []string) bool {
+	for _, k := range list {
+		if pre, ok := strings.CutSuffix(k, "*"); ok {
+			if strings.HasPrefix(key, pre) {
+				return true
+			}
+		} else if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// env filters a legacy .env (data, read as text, never run): only
+// CarriedEnvKeys, only values without control characters, and the database
+// paths resolved against the Lens home (dbPath). It fails when a database
+// path names a place under the home that migration retires.
+func (f envFilter) env(name string, raw []byte) (filtered, error) {
+	pairs, err := dotenv.Values(bytes.NewReader(raw), false)
+	if err != nil {
+		return filtered{}, fmt.Errorf("%s does not parse: %w", name, err)
+	}
+	var out filtered
+	var b strings.Builder
+	for _, p := range pairs {
+		key := p.Key
+		switch {
+		case !inList(key, CarriedEnvKeys):
+			out.rejected = append(out.rejected, name+": "+safeName(key)+" (not a service setting migration carries)")
+			continue
+		case p.Value == nil:
+			out.rejected = append(out.rejected, name+": "+key+" (no value)")
+			continue
+		case hasControl(*p.Value):
+			out.rejected = append(out.rejected, name+": "+key+" (its value has a control character)")
+			continue
+		}
+		value := *p.Value
+		if key == "LENS_ACCESS_DB" || key == "LENS_API_TOKEN_DB" {
+			v, err := f.dbPath(key, value)
+			if err != nil {
+				return filtered{}, err
+			}
+			if v != value {
+				out.rejected = append(out.rejected, name+": "+key+" (rewritten as "+v+")")
+			}
+			value = v
+		}
+		b.WriteString(envLine(key, value))
+	}
+	out.data = []byte(b.String())
+	return out, nil
+}
+
+// envLine is KEY='value' as lens env set writes it: single-quoted, with \
+// and ' escaped, so nothing in it is expanded when it is read.
+func envLine(key, value string) string {
+	return key + "='" + strings.ReplaceAll(strings.ReplaceAll(value, `\`, `\\`), "'", `\'`) + "'\n"
+}
+
+// safeName is a key as it may be printed: control characters dropped.
+func safeName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// dbPath resolves a database path against the Lens home. The legacy default
+// (<home>/data/access.db) becomes that absolute path, so the access
+// database step finds it in the carried data/. A path elsewhere under the
+// home stops migration unless it is under managed-files/, which is carried
+// whole: anything else there would be left in a retired tree. A path
+// outside the home is kept as written; only the service's processes use it.
+func (f envFilter) dbPath(key, value string) (string, error) {
+	resolved := value
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(f.app, resolved)
+	}
+	resolved = filepath.Clean(resolved)
+	legacy := filepath.Join(f.app, "data", "access.db")
+	switch {
+	case key == "LENS_ACCESS_DB" && resolved == legacy:
+		return legacy, nil
+	case atOrBelow(resolved, filepath.Join(f.app, "managed-files")):
+		return resolved, nil
+	case atOrBelow(resolved, f.app):
+		return "", fmt.Errorf("%s=%q resolves to %s, under the Lens home but not in managed-files/: migration would leave that "+
+			"database in a retired tree; move it (to /var/lib/lens, say), point %s at it, and run migrate-layout --resume",
+			key, safeName(value), resolved, key)
+	}
+	if !filepath.IsAbs(value) {
+		return resolved, nil
+	}
+	return value, nil
+}
+
+// configJSON filters a legacy config.json: only CarriedConfigFields, each
+// only when it decodes as config.Config's field does. Anything else (an
+// unknown or legacy key, a path, command, image or port field, a value of
+// the wrong type) is left out and listed.
+func configJSON(raw []byte) (filtered, error) {
+	var in map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return filtered{rejected: []string{"config.json: the whole file (not a JSON object: " + safeName(err.Error()) + ")"}}, nil
+	}
+	fields := configFieldTypes()
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := map[string]json.RawMessage{}
+	var rejected []string
+	for _, k := range keys {
+		typ, known := fields[k]
+		switch {
+		case inList(k, ResetConfigFields):
+			rejected = append(rejected, "config.json: "+k+" (reset to its default: a path, command, image or port)")
+			continue
+		case !inList(k, CarriedConfigFields) || !known:
+			rejected = append(rejected, "config.json: "+safeName(k)+" (not a tuning field migration carries)")
+			continue
+		}
+		v := reflect.New(typ)
+		if err := json.Unmarshal(in[k], v.Interface()); err != nil {
+			rejected = append(rejected, "config.json: "+k+" (not a "+typ.String()+")")
+			continue
+		}
+		if s, ok := v.Elem().Interface().(string); ok && hasControl(s) {
+			rejected = append(rejected, "config.json: "+k+" (its value has a control character)")
+			continue
+		}
+		out[k] = in[k]
+	}
+	data, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return filtered{}, err
+	}
+	return filtered{data: append(data, '\n'), rejected: rejected}, nil
+}
+
+// configFieldTypes maps config.json's keys to config.Config's field types.
+func configFieldTypes() map[string]reflect.Type {
+	out := map[string]reflect.Type{}
+	t := reflect.TypeFor[config.Config]()
+	for i := range t.NumField() {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		out[name] = f.Type
+	}
+	return out
+}

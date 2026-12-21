@@ -381,6 +381,9 @@ Deploy and maintain
                                 (skip fetch — useful after a manual rollback)
   lens rollback                 switch back to the previous release folder and restart
                                 (boxes with release folders)
+  lens migrate-layout --tag vYYYY.MM.DD.N | --resume
+                                move a box installed before release folders to them, once,
+                                from that release's verified binary (lens migrate-layout --help)
   lens doctor [--json] [--strict] [--public-url https://HOST]
                                 read-only diagnostics (including auth + runtime)
   lens host check|update|tools|upgrade [--yes] [--dry-run]

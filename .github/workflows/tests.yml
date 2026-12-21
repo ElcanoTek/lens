@@ -73,12 +73,14 @@ jobs:
       - name: go test -race
         run: go test -race -count=1 ./...
 
-      # The first-migration path for real: a Python-era update.sh
-      # (internal/deploytest/testdata/python-release) fetches the Go release
-      # and re-execs the new update.sh. That old script insists on root and
-      # has no override, so run just this test as root — from a test binary
-      # built as the runner user, so no root-owned files land in its caches.
-      - name: Python → Go update path (as root)
+      # The Python-era update path for real: a Python-era update.sh
+      # (internal/deploytest/testdata/python-release) fetches the latest
+      # release and re-execs the new update.sh, which finds the old layout
+      # and stops before any step with the out-of-band migration
+      # (lens migrate-layout). That old script insists on root and has no
+      # override, so run just this test as root — from a test binary built
+      # as the runner user, so no root-owned files land in its caches.
+      - name: Python-era update stops on the old layout (as root)
         run: |
           go test -c -o "$RUNNER_TEMP/deploytest.test" ./internal/deploytest
           cd internal/deploytest
@@ -89,25 +91,27 @@ jobs:
       # terminal; submit's opener and service half, migrate-access-db run as
       # the service, and update.sh on a root-owned (new layout) home. Whole
       # packages for the Go steps (their other tests use nobody under root);
-      # deploytest only for its new-layout cases. Same pattern: test
-      # binaries built as the runner user.
+      # deploytest only for its new-layout cases; migrate (lens
+      # migrate-layout) with real ownership: a legacy home nobody owns, root's
+      # own files, and its service-side steps re-run as nobody. Same pattern:
+      # test binaries built as the runner user.
       - name: Service runner and its users (as root)
         run: |
-          for pkg in runner runner/runnertest submit auth opscli deploytest; do
+          for pkg in runner runner/runnertest submit auth opscli migrate deploytest; do
             go test -c -o "$RUNNER_TEMP/${pkg//\//-}.test" "./internal/$pkg"
           done
           go test -c -o "$RUNNER_TEMP/lens.test" ./cmd/lens
           go build -o "$RUNNER_TEMP/lens-bin" ./cmd/lens
           # opscli: root verifies the whole current release before it runs
           # any of its scripts (a real seal, a real trust check).
-          for pkg in runner runner/runnertest submit auth opscli; do
+          for pkg in runner runner/runnertest submit auth opscli migrate; do
             (cd "internal/$pkg" && sudo "$RUNNER_TEMP/${pkg//\//-}.test" -test.count=1 -test.v)
           done
           (cd cmd/lens && sudo "$RUNNER_TEMP/lens.test" -test.count=1 -test.v)
           # The release-folder cases (layout2_test.go) drive bootstrap,
           # update and rollback end to end with the real binary built above.
           (cd internal/deploytest && sudo LENS_TEST_LENS_BIN="$RUNNER_TEMP/lens-bin" LENS_TEST_REQUIRE_MOUNT=1 "$RUNNER_TEMP/deploytest.test" -test.count=1 -test.v \
-            -test.run 'TestUpdateHonoursLensAppUser|TestARootHomeWithFilesButNoReleaseStopsTheDeploy|TestAnEmptyRootOwnedHomeTakesTheOldPath|TestAHomeBehindARootSymlinkIsTheNewLayout|TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy|TestLensPrebinaryTrusted|TestBootstrapInstallsReleaseFolders|TestUpdatesAndRollbackSwitchReleaseFolders|TestUpdateRefusesACloneThatIsNotRootOnly|TestStagingReusesAValidReleaseAndRetiresACorruptOne|TestASetuidBuildFailsTheUpdate|TestUpdateRefusesATagThatPredatesLayout2|TestRollbackVerifiesPreviousWithTheCurrentBinary|TestUpdateMakesTheServiceFoldersBeforePodman|TestBootstrapRefusesACloneWithoutTheLayoutMarker|TestBootstrapRerunTakesTheLatestReleaseNotTheClonesTag|TestABrokenReleaseHomeStopsTheDeploy|TestUpdateRefusesABranchThatPredatesLayout2|TestBootstrapReclonesACloneWithoutTheLayoutMarker|TestRetireOnAHomeThatIsItsOwnMount|TestBootstrapFromSourceRefusesAPreLayout2MainBeforeTheCloneMoves|TestBootstrapRefusesAFreshHomeThatIsAMountPoint|TestBootstrapReclonesADirtyClone|TestBootstrapRerunSwitchesBackWhenHealthFails|TestASwitchBackVerifiesTheReleaseItReturnsTo|TestBootstrapRerunStopsTheServiceOnlyAfterPreflight|TestAFailedRollbackSwitchesBack|TestBootstrapRerunRunsTheNewestBootstrap|TestSubmitOnAClosedHomeReRunsUnderSudo|TestUpdateComparesWithTheLiveReleaseNotTheClone|TestActivationStopsWhenSystemdCannotSayTheServiceStopped|TestAStagedBinaryWhoseVersionFailsIsRefused|TestUpdateStopsWhenTheStagedReleaseDistrustsTheHome|TestASwitchBackWaitsForTheServiceToStop|TestAnInterruptedReleaseSwitchNeverReadsAsTheOldLayout')
+            -test.run 'TestUpdateHonoursLensAppUser|TestARootHomeWithFilesButNoReleaseStopsTheDeploy|TestAnEmptyRootOwnedHomeTakesTheOldPath|TestAHomeBehindARootSymlinkIsTheNewLayout|TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy|TestLensPrebinaryTrusted|TestBootstrapInstallsReleaseFolders|TestUpdatesAndRollbackSwitchReleaseFolders|TestUpdateRefusesACloneThatIsNotRootOnly|TestStagingReusesAValidReleaseAndRetiresACorruptOne|TestASetuidBuildFailsTheUpdate|TestUpdateRefusesATagThatPredatesLayout2|TestRollbackVerifiesPreviousWithTheCurrentBinary|TestUpdateMakesTheServiceFoldersBeforePodman|TestBootstrapRefusesACloneWithoutTheLayoutMarker|TestBootstrapRerunTakesTheLatestReleaseNotTheClonesTag|TestABrokenReleaseHomeStopsTheDeploy|TestUpdateRefusesABranchThatPredatesLayout2|TestBootstrapReclonesACloneWithoutTheLayoutMarker|TestRetireOnAHomeThatIsItsOwnMount|TestBootstrapFromSourceRefusesAPreLayout2MainBeforeTheCloneMoves|TestBootstrapRefusesAFreshHomeThatIsAMountPoint|TestBootstrapReclonesADirtyClone|TestBootstrapRerunSwitchesBackWhenHealthFails|TestASwitchBackVerifiesTheReleaseItReturnsTo|TestBootstrapRerunStopsTheServiceOnlyAfterPreflight|TestAFailedRollbackSwitchesBack|TestBootstrapRerunRunsTheNewestBootstrap|TestSubmitOnAClosedHomeReRunsUnderSudo|TestUpdateComparesWithTheLiveReleaseNotTheClone|TestActivationStopsWhenSystemdCannotSayTheServiceStopped|TestAStagedBinaryWhoseVersionFailsIsRefused|TestUpdateStopsWhenTheStagedReleaseDistrustsTheHome|TestASwitchBackWaitsForTheServiceToStop|TestAnInterruptedReleaseSwitchNeverReadsAsTheOldLayout|TestUpdateWithATrailingSlashStagesInTheHome|TestUpdateUnderAGroupWritableUmaskInstallsNoGroupWritableRelease|TestUpdateTurnsCaddysAdminAPIOffOnce|TestUpdateKeepsAnAdminOptionAlreadyInTheCaddyfile|TestUpdateRestoresACaddyfileThatDoesNotValidate|TestUpdateRestoresTheCaddyfileWhenCaddyWillNotRestart|TestUpdateLeavesAStoppedCaddyStopped|TestUpdateWithoutACaddyfileOrSkippedLeavesCaddyAlone|TestUpdateInterruptedInTheCaddyStepPutsTheCaddyfileBack|TestUpdateStopsWhenItCannotAskWhetherCaddyRuns|TestUpdateStopsWhenItCannotChecksumTheCaddyfile|TestUpdateStopsWhenTheCaddyfilesLabelCannotBeRestored|TestUpdateInterruptedAfterAFailedCaddyRestartBringsCaddyBack')
 
       # The T check's cases that need files another uid owns (a non-root
       # symlink or directory, a root:<group> 0775 parent) can only be built

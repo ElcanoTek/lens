@@ -37,7 +37,7 @@ LDFLAGS := -s -w -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$
 SHELL_SCRIPTS := install.sh scripts/bootstrap.sh scripts/update.sh scripts/host.sh \
 	scripts/version.sh scripts/retry-transient.sh scripts/release-push-rejection.sh scripts/release-newer-published.sh \
 	scripts/bsl-change-date.sh scripts/rollback.sh scripts/lib/deploy.sh scripts/lib/release.sh scripts/lib/layout2.sh scripts/lib/caddy-site.sh scripts/lib/hostname.sh scripts/lib/dnscheck.sh \
-	scripts/flag-sync.sh scripts/stack-check.sh .claude/hooks/session-start.sh
+	scripts/release-layout.sh scripts/flag-sync.sh scripts/stack-check.sh .claude/hooks/session-start.sh
 
 all: build
 

@@ -30,8 +30,8 @@ import (
 // Two test hooks act only in the release built from the commit they name:
 // LENS_TEST_VERSION_FAILS makes --version print its line and exit 1, and
 // LENS_TEST_DISTRUST makes check-trusted refuse.
-// The source carries deploy/layout, the layout-2 marker no published
-// release carries yet; everything here runs only because of it.
+// The source carries deploy/layout, the layout-2 marker; everything here
+// runs only because of it.
 
 const l2Lens = `#!/bin/sh
 case "$1" in
@@ -62,8 +62,10 @@ const l2Makefile = "build:\n" +
 
 type l2Box struct {
 	dir, origin, src, app, units, etcUnits, cli, motd, state, stubs, real string
-	migrateLog, systemctlLog, healthFails, user                           string
-	gid                                                                   int
+	migrateLog, systemctlLog, healthFails, user, caddyLog                 string
+	// r1 and sha1 are the release bootstrap installed (newL2CaddyBox).
+	r1, sha1 string
+	gid      int
 	// seededEnv is .env as seedInstanceData found it.
 	seededEnv string
 }
@@ -81,7 +83,7 @@ func newL2Box(t *testing.T) *l2Box {
 		cli: filepath.Join(dir, "bin", "lens"), motd: filepath.Join(dir, "motd"), state: filepath.Join(dir, "state"),
 		stubs: filepath.Join(dir, "stubs"), migrateLog: filepath.Join(dir, "migrate.log"),
 		systemctlLog: filepath.Join(dir, "systemctl.log"), healthFails: filepath.Join(dir, "health-fails"),
-		user: serviceUser(t)}
+		caddyLog: filepath.Join(dir, "caddy.log"), user: serviceUser(t)}
 	g, err := user.Lookup(b.user)
 	if err != nil {
 		t.Fatal(err)
@@ -147,11 +149,35 @@ func newL2Box(t *testing.T) *l2Box {
 	// leaves the service running.
 	unit, active := filepath.Join(b.units, "lens.service"), filepath.Join(dir, "lens-active")
 	stopFrom, stopCount := filepath.Join(dir, "stop-fails-from"), filepath.Join(dir, "stop-count")
+	//
+	// Caddy (the update's Caddy step, caddy_update_test.go) is running
+	// unless STUB_CADDY_INACTIVE, and restarts unless STUB_CADDY_RESTART_FAIL.
+	// STUB_CADDY_DIES: a restart onto a Caddyfile holding `admin off` reports
+	// success, then Caddy exits (it reports ready before its config loads); a
+	// restart onto any other file runs. b.caddyState holds the state a restart
+	// left. STUB_SYSTEMD_BUS_DOWN: systemctl cannot reach systemd to ask about
+	// Caddy. STUB_KILL_ON_CADDY_RESTART: the update is killed (SIGTERM, as
+	// from a dropped SSH session) right after its first Caddy restart.
 	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"
 case "$*" in
   *lens.service*) [ ! -e "`+filepath.Join(dir, "systemd-down")+`" ] || { echo "Failed to connect to bus: No such file or directory" >&2; exit 1; } ;;
+  *caddy.service*) if [ -n "$STUB_SYSTEMD_BUS_DOWN" ]; then echo "Failed to connect to bus: No such file or directory" >&2; exit 1; fi ;;
 esac
 case "$*" in
+  "show -p ActiveState --value caddy.service"|"is-active --quiet caddy.service")
+    state=active
+    [ -z "$STUB_CADDY_INACTIVE" ] || state=inactive
+    [ ! -f "`+b.caddyState()+`" ] || state=$(cat "`+b.caddyState()+`")
+    [ "$1" = show ] && echo "$state"
+    [ "$1" = show ] || [ "$state" = active ] || exit 3 ;;
+  "restart caddy.service")
+    [ -z "$STUB_CADDY_RESTART_FAIL" ] || exit 1
+    state=active
+    if [ -n "$STUB_CADDY_DIES" ] && grep -q "admin off" "`+b.caddyfile()+`"; then state=failed; fi
+    echo "$state" > "`+b.caddyState()+`"
+    if [ -n "$STUB_KILL_ON_CADDY_RESTART" ] && [ ! -e "`+b.caddyState()+`.killed" ]; then
+      : > "`+b.caddyState()+`.killed"; kill -TERM "$PPID"
+    fi ;;
   "start lens.service") : > "`+active+`" ;;
   "stop lens.service")
     [ -f "`+unit+`" ] || { echo "Unit lens.service not loaded." >&2; exit 5; }
@@ -176,10 +202,31 @@ esac`)
     if [ "$n" -gt 0 ]; then echo $((n - 1)) > "`+b.healthFails+`"; printf 500; else printf 200; fi ;;
   *) exec "`+realCurl+`" "$@" ;;
 esac`)
-	for _, name := range []string{"dnf", "go", "usermod", "loginctl", "restorecon", "useradd"} {
+	for _, name := range []string{"dnf", "go", "usermod", "loginctl", "useradd"} {
 		stub(t, b.stubs, name, "exit 0")
 	}
 	stub(t, b.stubs, "podman", "exit 1")
+	// restorecon fails as SELinux would refuse a relabel of the Caddyfile
+	// when STUB_RESTORECON_FAIL is set; every other relabel works.
+	stub(t, b.stubs, "restorecon", `case "$*" in
+  *`+b.caddyfile()+`*) [ -z "$STUB_RESTORECON_FAIL" ] || { echo "restorecon: Could not set context for $*: Operation not permitted" >&2; exit 1; } ;;
+esac`)
+	// sha256sum fails without output when STUB_SHA256_FAIL is set.
+	realSHA, err := exec.LookPath("sha256sum")
+	if err != nil {
+		t.Skip("needs sha256sum")
+	}
+	stub(t, b.stubs, "sha256sum", `[ -z "$STUB_SHA256_FAIL" ] || exit 1
+exec "`+realSHA+`" "$@"`)
+	// caddy validate passes unless STUB_CADDY_INVALID. Installed, but the
+	// update only reaches it on a box with a Caddyfile (b.withCaddyfile).
+	stub(t, b.stubs, "caddy", `echo "$*" >> "`+b.caddyLog+`"
+if [ "$1" = validate ] && grep -q "admin off" "$3"; then echo "(validated: admin off)" >> "`+b.caddyLog+`"; fi
+if [ -n "$STUB_CADDY_INVALID" ]; then
+  echo '{"level":"info","ts":1,"msg":"using config from file"}'
+  echo '{"level":"error","ts":1,"msg":"adapting config using caddyfile: Caddyfile:3: unrecognized global option: bogus"}'
+  exit 1
+fi`)
 	return b
 }
 

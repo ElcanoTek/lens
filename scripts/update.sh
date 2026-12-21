@@ -129,6 +129,14 @@ case "$layout_rc" in
   1) ;;
   *) die "stopping before anything changes" ;;
 esac
+# An old-layout box (the home is the service's) is moved to the new layout
+# once, out of band, by lens migrate-layout: this release updates only
+# release folders. Before every other step, the up-to-date check included,
+# so an old box never runs a binary from its home as root here.
+if [[ "$NEW_LAYOUT" != 1 ]]; then
+  lens_migrate_procedure >&2
+  die "$APP_DIR is on the old layout; nothing changed. Migrate it as above."
+fi
 # Set only by this script, when the current release's copy hands the
 # install to the copy in the release it just staged.
 STAGED_ID="${LENS_UPDATE_STAGED:-}"
