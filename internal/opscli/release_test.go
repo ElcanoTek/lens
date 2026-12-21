@@ -339,9 +339,10 @@ func TestRootVerifiesTheWholeCurrentReleaseBeforeItsScripts(t *testing.T) {
 // rather than taking the old path (a root chown of .env, the clone's scripts
 // run unchecked).
 func TestABrokenReleaseHomeRefusesEveryRootStep(t *testing.T) {
-	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"}, {"env", "set", "A=b"}, {"config", "edit"}}
+	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"},
+		{"env", "set", "/opt/lens/.env", "A"}, {"env", "dump0", "/opt/lens/.env"}, {"config", "edit"}}
 	for _, tc := range steps {
-		h := newHarness(t, 0, nil)
+		h := newHarness(t, 0, map[string]string{"A": "b"})
 		h.trusted["/opt/lens"] = true
 		h.broken["/opt/lens"] = true
 		code := h.Main(tc[0], tc[1:])
@@ -378,7 +379,9 @@ func reexecedAsRoot(h *harness, args ...string) bool {
 // host.sh, or token through sudo -u, unverified. On a home the service owns
 // (the old layout) nothing changes.
 func TestANonRootCallerLetsRootDecideTheLayout(t *testing.T) {
-	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"}, {"env", "set", "A=b"}, {"config", "edit"}}
+	// env set and env dump0 are not here: they never re-run under sudo
+	// (TestEnvSetAndDump0AskAboutTheFileTheyAreGiven).
+	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"}, {"config", "edit"}}
 	for _, home := range []string{"broken", "closed"} {
 		for _, tc := range steps {
 			h := newHarness(t, 1000, nil)
@@ -408,6 +411,119 @@ func TestANonRootCallerLetsRootDecideTheLayout(t *testing.T) {
 		!strings.Contains(strings.Join(h.execs[0].argv, " "), "/opt/lens-src/scripts/host.sh check") {
 		t.Errorf("old layout host: exit %d execs %v", code, h.execs)
 	}
+}
+
+// env set FILE and env dump0 FILE (bootstrap's and update's) act on the
+// file they are given, so the layout gate asks about that file's folder, not
+// LENS_APP_DIR: bootstrap with APP_DIR=/srv/lens runs them without
+// LENS_APP_DIR. They never re-run under sudo, which would drop the KEY
+// variables env set reads its values from. Root is refused only on a broken
+// release home (LENS_APP_DIR, or a folder with releases/), not in any other
+// folder of root's; a caller who is not root is never refused.
+func TestEnvSetAndDump0AskAboutTheFileTheyAreGiven(t *testing.T) {
+	read := func(t *testing.T, path string) string {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	// setThenDump runs env set FILE A twice (a fresh file, then an existing
+	// one) and env dump0 FILE, and fails unless all three work in-process.
+	setThenDump := func(t *testing.T, h *harness, envFile string) {
+		t.Helper()
+		for i := range 2 {
+			if code := h.Main("env", []string{"set", envFile, "A"}); code != 0 || len(h.execs) != 0 {
+				t.Fatalf("env set #%d: exit %d execs %v: %s", i+1, code, h.execs, h.stderr.String())
+			}
+		}
+		if got := read(t, envFile); got != "A='v'\n" {
+			t.Fatalf(".env = %q", got)
+		}
+		if code := h.Main("env", []string{"dump0", envFile}); code != 0 || h.stdout.String() != "A\x00v\x00" || len(h.execs) != 0 {
+			t.Fatalf("env dump0: exit %d out %q execs %v: %s", code, h.stdout.String(), h.execs, h.stderr.String())
+		}
+	}
+
+	// Root, /opt/lens a broken root home, FILE in another (old-layout)
+	// home: both run there.
+	t.Run("root beside a broken /opt/lens", func(t *testing.T) {
+		h := newHarness(t, 0, map[string]string{"A": "v"})
+		h.trusted["/opt/lens"], h.broken["/opt/lens"] = true, true
+		setThenDump(t, h, filepath.Join(t.TempDir(), ".env"))
+	})
+
+	// Root, FILE in a folder of root's that holds files but is no Lens
+	// home (/root, /etc/lens, /tmp): every root-owned folder answers "holds
+	// files" here, as on a real box, and none of them is refused.
+	t.Run("root in a root folder that is no Lens home", func(t *testing.T) {
+		h := newHarness(t, 0, map[string]string{"A": "v"})
+		h.RootHomeHoldsFiles = func(string) bool { return true }
+		h.HomeIsRoots = func(string) bool { return true }
+		setThenDump(t, h, filepath.Join(t.TempDir(), ".env"))
+	})
+
+	// Root, FILE in a broken root home: refused before the file is read or
+	// written (no symlink-following SetKey there). The home is broken as
+	// LENS_APP_DIR (bootstrap's APP_DIR is the same), or, being any other
+	// folder, because it has release folders.
+	for _, kind := range []string{"LENS_APP_DIR", "releases/"} {
+		for _, verb := range []string{"set", "dump0"} {
+			t.Run("root "+verb+" in a broken home, "+kind, func(t *testing.T) {
+				home := t.TempDir()
+				env := map[string]string{"A": "v"}
+				if kind == "LENS_APP_DIR" {
+					env["LENS_APP_DIR"] = home
+				} else if err := os.Mkdir(filepath.Join(home, "releases"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				h := newHarness(t, 0, env)
+				h.trusted[home], h.broken[home] = true, true
+				envFile := filepath.Join(home, ".env")
+				if err := os.WriteFile(envFile, []byte("A=old\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				args := []string{verb, envFile}
+				if verb == "set" {
+					args = append(args, "A")
+				}
+				code := h.Main("env", args)
+				if code != 1 || !strings.Contains(h.stderr.String(), home+" is root's and holds files, but no current release") ||
+					h.stdout.Len() != 0 || len(h.execs) != 0 {
+					t.Fatalf("exit %d out %q execs %v: %s", code, h.stdout.String(), h.execs, h.stderr.String())
+				}
+				if got := read(t, envFile); got != "A=old\n" {
+					t.Fatalf("env %s changed .env in a broken home: %q", verb, got)
+				}
+			})
+		}
+	}
+
+	// Not root, with /opt/lens and FILE's folder both root's (a sticky
+	// /tmp, say): runs in-process with A from the environment, never under
+	// sudo, and with the caller's own permissions only.
+	t.Run("non-root in a root folder", func(t *testing.T) {
+		h := newHarness(t, 1000, map[string]string{"A": "v"})
+		h.trusted["/opt/lens"] = true
+		h.HomeIsRoots = func(string) bool { return true }
+		h.RootHomeHoldsFiles = func(string) bool { return true }
+		setThenDump(t, h, filepath.Join(t.TempDir(), ".env"))
+	})
+
+	// The service reading the root:lens 0640 .env of a new-layout home.
+	t.Run("non-root dump0 of a new-layout home's .env", func(t *testing.T) {
+		home := t.TempDir()
+		h := newHarness(t, 987, map[string]string{"LENS_APP_DIR": home})
+		h.trusted[home] = true
+		envFile := filepath.Join(home, ".env")
+		if err := os.WriteFile(envFile, []byte("A='v'\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code := h.Main("env", []string{"dump0", envFile}); code != 0 || h.stdout.String() != "A\x00v\x00" || len(h.execs) != 0 {
+			t.Fatalf("exit %d out %q execs %v: %s", code, h.stdout.String(), h.execs, h.stderr.String())
+		}
+	})
 }
 
 // homeIsRoots on real paths, as any user: a root-owned directory is root's,

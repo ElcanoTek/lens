@@ -191,6 +191,12 @@ func (c *CLI) hostPath(p string) string {
 func (c *CLI) Main(cmd string, args []string) int {
 	switch cmd {
 	case "update", "rebuild", "rollback", "host", "env", "config":
+		// env set FILE and env dump0 FILE act on the file they are given,
+		// which need not be in LENS_APP_DIR (bootstrap's APP_DIR): c.env
+		// asks about that file's home instead.
+		if cmd == "env" && envNamesFile(args) {
+			break
+		}
 		if c.rootDecides() {
 			return c.reexecAsRoot(cmd, args)
 		}

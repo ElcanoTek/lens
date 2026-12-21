@@ -259,8 +259,9 @@ lens_l2_install_system() {
 # (back to previous) all come here, so the order rules live only here:
 #
 #   1. Preflight, changing nothing: BIN, a binary root already trusts,
-#      verifies releases/ID; no unit file in /etc/systemd/system shadows the
-#      one installed; in rollback mode ID must be previous. A failure leaves
+#      verifies releases/ID; lens.service is not masked (it could not be
+#      started); no unit file in /etc/systemd/system shadows the one
+#      installed; in rollback mode ID must be previous. A failure leaves
 #      the service running as it was.
 #   2. Only then stop lens.service and run HOOK (the access database step,
 #      which needs the service stopped). If HOOK fails, nothing has switched:
@@ -298,8 +299,12 @@ lens_l2_activate() {
   # 1. Preflight.
   if lens_migration_pending "$app"; then lens_migration_refusal "$app" >&2; return 1; fi
   lens_l2_verify "$bin" "$app" "$id" || { echo "releases/$id does not verify; nothing changed" >&2; return 1; }
+  if lens_l2_unit_masked lens.service; then
+    echo "lens.service is masked, so it could not start on releases/$id; unmask it (systemctl unmask lens.service) and run this again; nothing changed" >&2
+    return 1
+  fi
   if lens_l2_unit_shadowed lens.service; then
-    echo "${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/lens.service would override $L2_UNIT; remove it (or mask the unit with a link to /dev/null); nothing changed" >&2
+    echo "${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/lens.service would override $L2_UNIT; remove it and run this again; nothing changed" >&2
     return 1
   fi
   old_cur="$(lens_l2_target "$app" current)"
@@ -454,12 +459,25 @@ lens_l2_prune() {
   return 0
 }
 
-# lens_l2_unit_shadowed UNIT_NAME: a unit file in /etc/systemd/system (other
-# than a mask) would take precedence over the one installed in
-# /usr/local/lib/systemd/system.
+# lens_l2_unit_masked UNIT_NAME: the unit is masked, so systemctl cannot
+# enable or start it: a link to /dev/null in /etc/systemd/system (systemctl
+# mask), or systemd answering LoadState=masked (a runtime mask in
+# /run/systemd/system, an empty unit file). A switch would stop the service,
+# switch and only then fail to start it, so the preflight refuses first.
+# systemctl unable to answer is not a mask: the stop step then refuses.
+lens_l2_unit_masked() {
+  local out
+  [[ "$(readlink -- "${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/$1" 2>/dev/null)" == /dev/null ]] && return 0
+  out="$(systemctl show -p LoadState "$1" 2>/dev/null)" || return 1
+  [[ "$out" == LoadState=masked ]]
+}
+
+# lens_l2_unit_shadowed UNIT_NAME: a unit file in /etc/systemd/system would
+# take precedence over the one installed in /usr/local/lib/systemd/system (a
+# mask there is lens_l2_unit_masked's, asked first).
 lens_l2_unit_shadowed() {
   local etc="${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/$1"
-  [[ -e "$etc" || -L "$etc" ]] && [[ "$(readlink -- "$etc" 2>/dev/null)" != /dev/null ]]
+  [[ -e "$etc" || -L "$etc" ]]
 }
 
 # lens_l2_podman BIN APP USER: rootless podman for deep scrapes on the new

@@ -142,6 +142,14 @@ func (c *CLI) refuseHome(d string, isApp bool) error {
 	if c.newLayoutAt(d) {
 		return fmt.Errorf("%s is a Lens home on the new layout", d)
 	}
+	return c.brokenReleaseHome(d, isApp)
+}
+
+// brokenReleaseHome is BrokenLayout for d, where d is LENS_APP_DIR when
+// isApp; any other directory counts only when releases/ in it is a
+// directory, so a root-owned folder that is no Lens home (/root, /etc) is
+// never read as a broken one.
+func (c *CLI) brokenReleaseHome(d string, isApp bool) error {
 	if !isApp {
 		if fi, err := os.Lstat(filepath.Join(d, "releases")); err != nil || !fi.IsDir() {
 			return nil

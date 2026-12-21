@@ -146,8 +146,12 @@ func newL2Box(t *testing.T) *l2Box {
 	// systemd-down present every lens.service call fails, as when systemctl
 	// cannot reach systemd. With stop-fails-from holding N, the Nth stop
 	// counted from then on (stop-count) and every later one fails and
-	// leaves the service running.
+	// leaves the service running. A masked unit (a link to /dev/null in
+	// etc-units, or runtime-masked present, as a mask in /run) answers
+	// LoadState=masked and refuses enable and start.
 	unit, active := filepath.Join(b.units, "lens.service"), filepath.Join(dir, "lens-active")
+	masked := `{ [ "$(readlink "` + filepath.Join(b.etcUnits, "lens.service") + `")" = /dev/null ] || [ -e "` +
+		filepath.Join(dir, "runtime-masked") + `" ]; }`
 	stopFrom, stopCount := filepath.Join(dir, "stop-fails-from"), filepath.Join(dir, "stop-count")
 	//
 	// Caddy (the update's Caddy step, caddy_update_test.go) is running
@@ -178,7 +182,11 @@ case "$*" in
     if [ -n "$STUB_KILL_ON_CADDY_RESTART" ] && [ ! -e "`+b.caddyState()+`.killed" ]; then
       : > "`+b.caddyState()+`.killed"; kill -TERM "$PPID"
     fi ;;
-  "start lens.service") : > "`+active+`" ;;
+  "enable lens.service"|"start lens.service")
+    if `+masked+`; then echo "Failed to $1 unit: Unit lens.service is masked." >&2; exit 1; fi
+    [ "$1" = enable ] || : > "`+active+`" ;;
+  "show -p LoadState lens.service")
+    if `+masked+`; then echo LoadState=masked; elif [ -f "`+unit+`" ]; then echo LoadState=loaded; else echo LoadState=not-found; fi ;;
   "stop lens.service")
     [ -f "`+unit+`" ] || { echo "Unit lens.service not loaded." >&2; exit 5; }
     if [ -f "`+stopFrom+`" ]; then
@@ -187,7 +195,7 @@ case "$*" in
     fi
     rm -f "`+active+`" ;;
   "show -p LoadState -p ActiveState lens.service")
-    if [ -f "`+unit+`" ]; then echo LoadState=loaded; else echo LoadState=not-found; fi
+    if `+masked+`; then echo LoadState=masked; elif [ -f "`+unit+`" ]; then echo LoadState=loaded; else echo LoadState=not-found; fi
     if [ -f "`+active+`" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi ;;
 esac`)
 	// The health check fails as many times as health-fails says, then
@@ -367,6 +375,30 @@ func (b *l2Box) assertInstanceData(t *testing.T, after string) {
 	}
 }
 
+// assertMigrateCalls fails unless the access database step ran, as the
+// service, with exactly the release-folder arguments: the home, the state
+// folder and the account, and never --legacy. A release home has no
+// $APP_DIR/data to migrate from, and --legacy would make the migration read
+// a path in root's home (or one a broken home plants) as the service.
+func (b *l2Box) assertMigrateCalls(t *testing.T, after string) {
+	t.Helper()
+	want := "migrate --app-dir " + b.app + " --state-dir " + b.state + " --user " + b.user
+	log := readFile(t, b.migrateLog)
+	n := 0
+	for _, line := range strings.Split(log, "\n") {
+		if !strings.HasPrefix(line, "migrate ") {
+			continue
+		}
+		n++
+		if line != want || strings.Contains(line, "--legacy") {
+			t.Errorf("after %s a migrate call was %q, want %q", after, line, want)
+		}
+	}
+	if n == 0 {
+		t.Errorf("after %s the access database step never ran:\n%s", after, log)
+	}
+}
+
 func (b *l2Box) assertOn(t *testing.T, id, commit string) {
 	t.Helper()
 	if got := b.link(t, "current"); got != id {
@@ -444,9 +476,7 @@ func TestBootstrapInstallsReleaseFolders(t *testing.T) {
 	if b.link(t, "previous") != "" {
 		t.Error("a fresh install has a previous release")
 	}
-	if want := "migrate --app-dir " + b.app + " --state-dir " + b.state + " --user " + b.user; !strings.Contains(readFile(t, b.migrateLog), want) {
-		t.Errorf("migrate calls:\n%s\nwant %q", readFile(t, b.migrateLog), want)
-	}
+	b.assertMigrateCalls(t, "bootstrap")
 	if log := readFile(t, b.systemctlLog); !strings.Contains(log, "enable lens.service\nstart lens.service") {
 		t.Errorf("the service was not enabled and started:\n%s", log)
 	}
@@ -501,10 +531,12 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	b.seedInstanceData(t)
 
 	sha2 := b.commit(t, "release 2")
+	write(t, b.migrateLog, "", 0o644)
 	mustOK(t, "update 2", b.update(t))
 	r2 := b.link(t, "current")
 	b.assertOn(t, r2, sha2)
 	b.assertInstanceData(t, "update 2")
+	b.assertMigrateCalls(t, "update 2")
 	if b.link(t, "previous") != r1 {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r1)
 	}
@@ -732,6 +764,88 @@ func TestUpdateRefusesACloneThatIsNotRootOnly(t *testing.T) {
 	mustOK(t, "update once the clone is root-only again", b.update(t))
 }
 
+// A release staged from a tree built under umask 0002 (group-write
+// folders, scripts and binary, as an operator's checkout or build has them)
+// holds no file or folder group or others can write, and root owns all of
+// it: the seal normalises every mode to 0755 or 0644. The runner refuses a
+// bin/lens on a path its group can write, so lens token, access and submit
+// would fail on such a release after a health check that passed.
+func TestAReleaseStagedFromAUmask0002TreeIsClosed(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	sha := strings.TrimSpace(readFile(t, filepath.Join(b.app, "current/REVISION")))
+	bin := filepath.Join(b.app, "current/bin/lens")
+
+	// The tree staging copies from: scripts/ and deploy/ as the clone has
+	// them, and a binary, all with umask 0002 modes.
+	tree := filepath.Join(b.dir, "umask-0002-tree")
+	if err := os.Mkdir(tree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, "copy the clone", runCmd(t, []string{"cp", "-R", filepath.Join(b.src, "scripts"), filepath.Join(b.src, "deploy"), tree + "/"}))
+	binary := filepath.Join(tree, "lens")
+	write(t, binary, readFile(t, bin), 0o775)
+	loosened := 0
+	err := filepath.WalkDir(tree, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := fi.Mode().Perm() | 0o664
+		if d.IsDir() || fi.Mode().Perm()&0o111 != 0 {
+			mode |= 0o775
+		}
+		loosened++
+		return os.Chmod(p, mode)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loosened < 5 {
+		t.Fatalf("the umask 0002 tree has only %d entries", loosened)
+	}
+	for _, rel := range []string{"scripts", "scripts/update.sh", "scripts/lib/layout2.sh", "deploy/lens-layout2.service", "lens"} {
+		if fi, err := os.Stat(filepath.Join(tree, rel)); err != nil || fi.Mode().Perm()&0o020 == 0 {
+			t.Fatalf("fixture %s is not group-writable: %v %v", rel, fi.Mode(), err)
+		}
+	}
+
+	const id = "v2026.12.20.1"
+	mustOK(t, "stage", runCmd(t, []string{bashPath(t), "-c", `set -euo pipefail
+. "$1/lib/deploy.sh"; . "$1/lib/layout2.sh"
+say() { echo "$*"; }; warn() { echo "! $*" >&2; }; ok() { echo "$*"; }
+lens_l2_stage "$2" "$3" "$4" "$5" "$6" "$7"`, "stage", filepath.Join(b.app, "current/scripts"),
+		bin, b.app, id, tree, sha, binary}, env(b.env()...)))
+
+	rel := filepath.Join(b.app, "releases", id)
+	checked := 0
+	err = filepath.WalkDir(rel, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		var st syscall.Stat_t
+		if err := syscall.Lstat(p, &st); err != nil {
+			return err
+		}
+		if st.Uid != 0 || st.Mode&0o022 != 0 {
+			r, _ := filepath.Rel(rel, p)
+			t.Errorf("releases/%s/%s: uid %d mode %o", id, r, st.Uid, st.Mode&0o7777)
+		}
+		checked++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked < loosened {
+		t.Fatalf("checked %d entries of the release, the tree had %d", checked, loosened)
+	}
+	mustOK(t, "the runner's check of bin/lens", runCmd(t, []string{b.real, "internal", "check-trusted", filepath.Join(rel, "bin/lens")}))
+}
+
 // Staging is the only way a release folder is made: a valid one is reused
 // untouched, one that no longer verifies is retired (moved aside, never read
 // again) and staged afresh, and a setuid or setgid file fails the seal and
@@ -889,6 +1003,44 @@ func TestUpdateRefusesATagThatPredatesLayout2(t *testing.T) {
 	mustOK(t, "the tag after current was pointed back", r)
 	if strings.Contains(r.stdout, "nothing to update") {
 		t.Fatalf("current on %s, update said nothing to update:\n%s", before, r.stdout)
+	}
+	b.assertOn(t, tag, sha)
+}
+
+// A box running a source build of a commit (releases/src-<sha12>-<utc>)
+// is not on the signed release of that commit: an update to the tag stages
+// and switches to releases/<tag> instead of reporting it is already there.
+// Once on it, the same update is nothing to do.
+func TestUpdateToTheTagOfASourceBuiltCommitSwitchesToTheSignedRelease(t *testing.T) {
+	b := newL2Box(t)
+	requireTools(t, "sha256sum", "awk")
+	const tag = "v2026.12.20.1"
+	f := newReleaseFixture(t, tag, strings.Repeat("0", 40))
+	write(t, filepath.Join(b.origin, "scripts/cosign.lock"), readFile(t, filepath.Join(f.root, "scripts/cosign.lock")), 0o644)
+	sha := b.commit(t, "release 1, with the fixture's cosign pinned")
+	b.git(t, b.origin, "tag", tag)
+	mustOK(t, "bootstrap from source", b.bootstrap(t, b.origin))
+	src := b.link(t, "current")
+	if !strings.HasPrefix(src, "src-"+sha[:12]+"-") {
+		t.Fatalf("current is %q, want a source build of %s", src, sha[:12])
+	}
+	f.update(func(f *releaseFixture) {
+		f.commit = sha
+		f.layout = 2
+		f.binaryBody = []byte(strings.NewReplacer("@COMMIT@", sha, "@REAL@", b.real).Replace(l2Lens))
+	})
+	kv := append(f.env(), "LENS_FROM_SOURCE=0", "LENS_UPDATE_TAG="+tag, "LENS_DEPLOY_TMP="+filepath.Join(b.dir, "deploy-tmp"))
+	r := b.update(t, kv...)
+	mustOK(t, "update to the tag of the commit the box runs", r)
+	if strings.Contains(r.stdout, "nothing to update") {
+		t.Fatalf("on %s, update said it was already on %s:\n%s", src, tag, r.stdout)
+	}
+	b.assertOn(t, tag, sha)
+
+	r = b.update(t, kv...)
+	mustOK(t, "the same tag again", r)
+	if !strings.Contains(r.stdout, "already on "+tag) {
+		t.Fatalf("on %s, an update to it was not a no-op:\n%s", tag, r.stdout)
 	}
 	b.assertOn(t, tag, sha)
 }
@@ -1462,6 +1614,52 @@ func TestBootstrapRerunStopsTheServiceOnlyAfterPreflight(t *testing.T) {
 	if b.link(t, "previous") != "" {
 		t.Fatalf("previous is %q, want none", b.link(t, "previous"))
 	}
+}
+
+// A masked lens.service could not be started on the new release, so the
+// switch refuses it in preflight, before the service stops or anything
+// switches, and says how to unmask: a mask in /etc/systemd/system (a link to
+// /dev/null) and one systemd reports from elsewhere (a runtime mask) alike.
+// Unmasked, the same update goes through.
+func TestASwitchRefusesAMaskedUnitBeforeAnythingChanges(t *testing.T) {
+	b := newL2Box(t)
+	sha1 := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	sha2 := b.commit(t, "release 2")
+	etcMask, runtimeMask := filepath.Join(b.etcUnits, "lens.service"), filepath.Join(b.dir, "runtime-masked")
+	for _, tc := range []struct {
+		name       string
+		mask, gone func() error
+	}{
+		{"etc", func() error { return os.Symlink("/dev/null", etcMask) }, func() error { return os.Remove(etcMask) }},
+		{"runtime", func() error { return os.WriteFile(runtimeMask, nil, 0o600) }, func() error { return os.Remove(runtimeMask) }},
+	} {
+		if err := tc.mask(); err != nil {
+			t.Fatal(err)
+		}
+		write(t, b.systemctlLog, "", 0o644)
+		write(t, b.migrateLog, "", 0o644)
+		r := b.update(t)
+		if r.code == 0 || !strings.Contains(r.stderr, "lens.service is masked") || !strings.Contains(r.stderr, "systemctl unmask lens.service") {
+			t.Fatalf("%s mask: exit %d\n%s\n%s", tc.name, r.code, r.stdout, r.stderr)
+		}
+		if log := readFile(t, b.systemctlLog); strings.Contains(log, "stop") {
+			t.Fatalf("%s mask: the service was stopped before the preflight failed:\n%s", tc.name, log)
+		}
+		if log := readFile(t, b.migrateLog); log != "" {
+			t.Fatalf("%s mask: the access database step ran:\n%s", tc.name, log)
+		}
+		b.assertOn(t, r1, sha1)
+		if b.link(t, "previous") != "" {
+			t.Fatalf("%s mask: previous is %q, want none", tc.name, b.link(t, "previous"))
+		}
+		if err := tc.gone(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustOK(t, "update once unmasked", b.update(t))
+	b.assertOn(t, b.link(t, "current"), sha2)
 }
 
 // The release switch goes past stopping lens.service only when systemd

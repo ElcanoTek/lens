@@ -45,7 +45,11 @@ func (c *CLI) env(args []string) int {
 			fmt.Fprintln(c.Stderr, "usage: lens env dump0 FILE")
 			return 2
 		}
-		return c.envDump0(args[0])
+		path := absPath(args[0])
+		if c.refuseFileHome("env dump0", path) {
+			return 1
+		}
+		return c.envDump0(path)
 	case "set":
 		// Internal (bootstrap.sh): merge KEY=$KEY for each named key into
 		// FILE. Values come from the environment, never argv, so they do not
@@ -54,11 +58,42 @@ func (c *CLI) env(args []string) int {
 			fmt.Fprintln(c.Stderr, "usage: lens env set FILE KEY...")
 			return 2
 		}
-		return c.envSet(args[0], args[1:])
+		path := absPath(args[0])
+		if c.refuseFileHome("env set", path) {
+			return 1
+		}
+		return c.envSet(path, args[1:])
 	default:
 		fmt.Fprintln(c.Stderr, "usage: lens env [show|edit]")
 		return 1
 	}
+}
+
+// envNamesFile reports whether env's arguments are a verb that acts on the
+// FILE it names (set, dump0) rather than on LENS_APP_DIR's .env.
+func envNamesFile(args []string) bool {
+	return len(args) > 0 && (args[0] == "set" || args[0] == "dump0")
+}
+
+// refuseFileHome is the layout gate for env set and env dump0, asked of the
+// folder of the file they were given (absolute), the home they really act
+// on, not of LENS_APP_DIR. They never re-run under sudo: sudo would drop the
+// KEY variables env set reads its values from. A caller who is not root acts
+// with its own permissions only (a file in /tmp, the service reading the
+// root:lens .env), so nothing is asked for it. Root is refused only on a
+// broken release home, by RootRefusal's rule: the folder is LENS_APP_DIR, or
+// has a releases/ folder, and is a root home on neither layout. Any other
+// folder of root's (/root, /etc/lens) is no Lens home and is not refused.
+func (c *CLI) refuseFileHome(cmd, path string) bool {
+	if c.Geteuid() != 0 {
+		return false
+	}
+	home := filepath.Dir(path)
+	if err := c.brokenReleaseHome(home, home == absPath(c.appDir())); err != nil {
+		fmt.Fprintf(c.Stderr, "lens %s: %v\n", cmd, err)
+		return true
+	}
+	return false
 }
 
 func (c *CLI) missingEnv() int {
