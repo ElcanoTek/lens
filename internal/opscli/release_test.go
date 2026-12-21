@@ -339,9 +339,10 @@ func TestRootVerifiesTheWholeCurrentReleaseBeforeItsScripts(t *testing.T) {
 // rather than taking the old path (a root chown of .env, the clone's scripts
 // run unchecked).
 func TestABrokenReleaseHomeRefusesEveryRootStep(t *testing.T) {
-	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"}, {"env", "set", "A=b"}, {"config", "edit"}}
+	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"},
+		{"env", "set", "/opt/lens/.env", "A"}, {"env", "dump0", "/opt/lens/.env"}, {"config", "edit"}}
 	for _, tc := range steps {
-		h := newHarness(t, 0, nil)
+		h := newHarness(t, 0, map[string]string{"A": "b"})
 		h.trusted["/opt/lens"] = true
 		h.broken["/opt/lens"] = true
 		code := h.Main(tc[0], tc[1:])
@@ -378,7 +379,9 @@ func reexecedAsRoot(h *harness, args ...string) bool {
 // host.sh, or token through sudo -u, unverified. On a home the service owns
 // (the old layout) nothing changes.
 func TestANonRootCallerLetsRootDecideTheLayout(t *testing.T) {
-	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"}, {"env", "set", "A=b"}, {"config", "edit"}}
+	// env set and env dump0 are not here: they never re-run under sudo
+	// (TestEnvSetAndDump0AskAboutTheFileTheyAreGiven).
+	steps := [][]string{{"update"}, {"rebuild"}, {"rollback"}, {"host", "check"}, {"env", "edit"}, {"config", "edit"}}
 	for _, home := range []string{"broken", "closed"} {
 		for _, tc := range steps {
 			h := newHarness(t, 1000, nil)
@@ -407,6 +410,96 @@ func TestANonRootCallerLetsRootDecideTheLayout(t *testing.T) {
 	if code := h.Main("host", []string{"check"}); code != 0 || len(h.execs) != 1 ||
 		!strings.Contains(strings.Join(h.execs[0].argv, " "), "/opt/lens-src/scripts/host.sh check") {
 		t.Errorf("old layout host: exit %d execs %v", code, h.execs)
+	}
+}
+
+// env set FILE and env dump0 FILE (bootstrap's and update's) act on the
+// file they are given, so the layout gate asks about that file's folder, not
+// LENS_APP_DIR: bootstrap with APP_DIR=/srv/lens runs them without
+// LENS_APP_DIR. They never re-run under sudo, which would drop the KEY
+// variables env set reads its values from.
+func TestEnvSetAndDump0AskAboutTheFileTheyAreGiven(t *testing.T) {
+	read := func(t *testing.T, path string) string {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	// Root, /opt/lens a broken root home, FILE in another (old-layout)
+	// home: both run there.
+	t.Run("root beside a broken /opt/lens", func(t *testing.T) {
+		h := newHarness(t, 0, map[string]string{"A": "v"})
+		h.trusted["/opt/lens"], h.broken["/opt/lens"] = true, true
+		envFile := filepath.Join(t.TempDir(), ".env")
+		if code := h.Main("env", []string{"set", envFile, "A"}); code != 0 {
+			t.Fatalf("root env set beside a broken /opt/lens: exit %d: %s", code, h.stderr.String())
+		}
+		if got := read(t, envFile); got != "A='v'\n" {
+			t.Fatalf(".env = %q", got)
+		}
+		if code := h.Main("env", []string{"dump0", envFile}); code != 0 || h.stdout.String() != "A\x00v\x00" {
+			t.Fatalf("root env dump0 beside a broken /opt/lens: exit %d out %q: %s", code, h.stdout.String(), h.stderr.String())
+		}
+	})
+
+	// Root, /opt/lens fine, FILE in a broken root home: refused before the
+	// file is read or written (no symlink-following SetKey there).
+	for _, verb := range []string{"set", "dump0"} {
+		t.Run("root "+verb+" in a broken home", func(t *testing.T) {
+			h := newHarness(t, 0, map[string]string{"A": "v"})
+			home := t.TempDir()
+			h.trusted[home], h.broken[home] = true, true
+			envFile := filepath.Join(home, ".env")
+			if err := os.WriteFile(envFile, []byte("A=old\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{verb, envFile}
+			if verb == "set" {
+				args = append(args, "A")
+			}
+			code := h.Main("env", args)
+			if code != 1 || !strings.Contains(h.stderr.String(), home+" is root's and holds files, but no current release") ||
+				h.stdout.Len() != 0 || len(h.execs) != 0 {
+				t.Fatalf("root env %s in a broken home: exit %d out %q execs %v: %s", verb, code, h.stdout.String(), h.execs, h.stderr.String())
+			}
+			if got := read(t, envFile); got != "A=old\n" {
+				t.Fatalf("env %s changed .env in a broken home: %q", verb, got)
+			}
+		})
+	}
+
+	// Not root, /opt/lens root's: env set on a file of the caller's own
+	// runs in-process with A from the environment, without sudo.
+	t.Run("non-root beside a root /opt/lens", func(t *testing.T) {
+		h := newHarness(t, 1000, map[string]string{"A": "v"})
+		h.trusted["/opt/lens"] = true
+		envFile := filepath.Join(t.TempDir(), ".env")
+		if code := h.Main("env", []string{"set", envFile, "A"}); code != 0 || len(h.execs) != 0 {
+			t.Fatalf("non-root env set beside a root /opt/lens: exit %d execs %v: %s", code, h.execs, h.stderr.String())
+		}
+		if got := read(t, envFile); got != "A='v'\n" {
+			t.Fatalf(".env = %q", got)
+		}
+	})
+
+	// Not root, FILE in a root home: refused with what to do, never re-run
+	// under sudo with A dropped.
+	for _, verb := range []string{"set", "dump0"} {
+		t.Run("non-root "+verb+" in a root home", func(t *testing.T) {
+			h := newHarness(t, 1000, map[string]string{"A": "v"})
+			h.trusted["/opt/lens"] = true
+			args := []string{verb, "/opt/lens/.env"}
+			if verb == "set" {
+				args = append(args, "A")
+			}
+			if code := h.Main("env", args); code != 1 || len(h.execs) != 0 ||
+				!strings.Contains(h.stderr.String(), "/opt/lens is root's; run it as root") {
+				t.Fatalf("non-root env %s in a root home: exit %d execs %v: %s", verb, code, h.execs, h.stderr.String())
+			}
+		})
 	}
 }
 

@@ -99,17 +99,21 @@ warn() { printf '%s! %s%s\n' "$c_yellow" "$*" "$c_reset" >&2; }
 die()  { printf '%s✗ %s%s\n' "$c_red" "$*" "$c_reset" >&2; exit 1; }
 
 [[ $EUID -eq 0 || "${LENS_UPDATE_TEST_NONROOT:-0}" == 1 ]] || die "run as root: sudo lens update"
-# deployed_is SHA: the live install already runs SHA, so there is nothing to
-# update. .deployed-revision says so on the old layout. On the release
-# folders current must also name a release built from SHA, with bin going
-# through it: a current an operator pointed back by hand, or a bin link that
-# went missing, leaves .deployed-revision behind, and the update repairs them.
+# deployed_is SHA [ID]: the live install already runs SHA, so there is
+# nothing to update. .deployed-revision says so on the old layout. On the
+# release folders current must also name a release built from SHA, with bin
+# going through it: a current an operator pointed back by hand, or a bin link
+# that went missing, leaves .deployed-revision behind, and the update repairs
+# them. Given ID (a signed release's tag), current must be releases/ID too: a
+# source build of the same commit (releases/src-<sha12>-<utc>) is not the
+# signed release, and the update switches to it.
 deployed_is() {
   local cur
   [[ "$(cat "$APP_DIR/.deployed-revision" 2>/dev/null || true)" == "$1" ]] || return 1
   [[ "$NEW_LAYOUT" == 1 ]] || return 0
   cur="$(lens_l2_target "$APP_DIR" current)"
   [[ -n "$cur" && "$(readlink -- "$APP_DIR/bin" 2>/dev/null)" == current/bin ]] || return 1
+  [[ -z "${2:-}" || "$cur" == "$2" ]] || return 1
   [[ "$(lens_l2_revision "$APP_DIR" "$cur" 2>/dev/null)" == "$1" ]]
 }
 
@@ -236,7 +240,7 @@ if [[ "$FROM_SOURCE" != "1" ]]; then
       warn "rolling back from deployed commit ${deployed_sha:0:12} to ancestor release $RELEASE_TAG (${after_sha:0:12})"
     fi
 
-    if [[ -z "${LENS_UPDATE_BASE_SHA:-}" && "$before_sha" == "$after_sha" ]] && deployed_is "$after_sha"; then
+    if [[ -z "${LENS_UPDATE_BASE_SHA:-}" && "$before_sha" == "$after_sha" ]] && deployed_is "$after_sha" "$RELEASE_TAG"; then
       ok "already on $RELEASE_TAG (${after_sha:0:12}) — nothing to update"; exit 0
     fi
     if [[ "$before_sha" != "$after_sha" ]]; then

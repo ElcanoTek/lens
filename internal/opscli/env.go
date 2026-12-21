@@ -45,7 +45,11 @@ func (c *CLI) env(args []string) int {
 			fmt.Fprintln(c.Stderr, "usage: lens env dump0 FILE")
 			return 2
 		}
-		return c.envDump0(args[0])
+		path := absPath(args[0])
+		if c.refuseFileHome("env dump0", path) {
+			return 1
+		}
+		return c.envDump0(path)
 	case "set":
 		// Internal (bootstrap.sh): merge KEY=$KEY for each named key into
 		// FILE. Values come from the environment, never argv, so they do not
@@ -54,11 +58,41 @@ func (c *CLI) env(args []string) int {
 			fmt.Fprintln(c.Stderr, "usage: lens env set FILE KEY...")
 			return 2
 		}
-		return c.envSet(args[0], args[1:])
+		path := absPath(args[0])
+		if c.refuseFileHome("env set", path) {
+			return 1
+		}
+		return c.envSet(path, args[1:])
 	default:
 		fmt.Fprintln(c.Stderr, "usage: lens env [show|edit]")
 		return 1
 	}
+}
+
+// envNamesFile reports whether env's arguments are a verb that acts on the
+// FILE it names (set, dump0) rather than on LENS_APP_DIR's .env.
+func envNamesFile(args []string) bool {
+	return len(args) > 0 && (args[0] == "set" || args[0] == "dump0")
+}
+
+// refuseFileHome is the layout gate for env set and env dump0, asked of the
+// folder of the file they were given (absolute), the home they really act
+// on, not of LENS_APP_DIR. A caller who is not root never re-runs them under
+// sudo: sudo would drop the KEY variables env set reads its values from. On
+// a folder root owns such a caller is refused, as it could not write there;
+// for root a folder that is a root home on neither layout (BrokenLayout) is
+// refused, as for every other root step.
+func (c *CLI) refuseFileHome(cmd, path string) bool {
+	home := filepath.Dir(path)
+	if c.Geteuid() != 0 && c.HomeIsRoots(home) {
+		fmt.Fprintf(c.Stderr, "lens %s: %s is root's; run it as root\n", cmd, home)
+		return true
+	}
+	if err := c.brokenLayoutAt(home); err != nil {
+		fmt.Fprintf(c.Stderr, "lens %s: %v\n", cmd, err)
+		return true
+	}
+	return false
 }
 
 func (c *CLI) missingEnv() int {

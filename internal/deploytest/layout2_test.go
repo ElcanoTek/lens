@@ -144,15 +144,23 @@ func newL2Box(t *testing.T) *l2Box {
 	// systemd-down present every lens.service call fails, as when systemctl
 	// cannot reach systemd. With stop-fails-from holding N, the Nth stop
 	// counted from then on (stop-count) and every later one fails and
-	// leaves the service running.
+	// leaves the service running. A masked unit (a link to /dev/null in
+	// etc-units, or runtime-masked present, as a mask in /run) answers
+	// LoadState=masked and refuses enable and start.
 	unit, active := filepath.Join(b.units, "lens.service"), filepath.Join(dir, "lens-active")
+	masked := `{ [ "$(readlink "` + filepath.Join(b.etcUnits, "lens.service") + `")" = /dev/null ] || [ -e "` +
+		filepath.Join(dir, "runtime-masked") + `" ]; }`
 	stopFrom, stopCount := filepath.Join(dir, "stop-fails-from"), filepath.Join(dir, "stop-count")
 	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"
 case "$*" in
   *lens.service*) [ ! -e "`+filepath.Join(dir, "systemd-down")+`" ] || { echo "Failed to connect to bus: No such file or directory" >&2; exit 1; } ;;
 esac
 case "$*" in
-  "start lens.service") : > "`+active+`" ;;
+  "enable lens.service"|"start lens.service")
+    if `+masked+`; then echo "Failed to $1 unit: Unit lens.service is masked." >&2; exit 1; fi
+    [ "$1" = enable ] || : > "`+active+`" ;;
+  "show -p LoadState lens.service")
+    if `+masked+`; then echo LoadState=masked; elif [ -f "`+unit+`" ]; then echo LoadState=loaded; else echo LoadState=not-found; fi ;;
   "stop lens.service")
     [ -f "`+unit+`" ] || { echo "Unit lens.service not loaded." >&2; exit 5; }
     if [ -f "`+stopFrom+`" ]; then
@@ -161,7 +169,7 @@ case "$*" in
     fi
     rm -f "`+active+`" ;;
   "show -p LoadState -p ActiveState lens.service")
-    if [ -f "`+unit+`" ]; then echo LoadState=loaded; else echo LoadState=not-found; fi
+    if `+masked+`; then echo LoadState=masked; elif [ -f "`+unit+`" ]; then echo LoadState=loaded; else echo LoadState=not-found; fi
     if [ -f "`+active+`" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi ;;
 esac`)
 	// The health check fails as many times as health-fails says, then
@@ -846,6 +854,44 @@ func TestUpdateRefusesATagThatPredatesLayout2(t *testing.T) {
 	b.assertOn(t, tag, sha)
 }
 
+// A box running a source build of a commit (releases/src-<sha12>-<utc>)
+// is not on the signed release of that commit: an update to the tag stages
+// and switches to releases/<tag> instead of reporting it is already there.
+// Once on it, the same update is nothing to do.
+func TestUpdateToTheTagOfASourceBuiltCommitSwitchesToTheSignedRelease(t *testing.T) {
+	b := newL2Box(t)
+	requireTools(t, "sha256sum", "awk")
+	const tag = "v2026.12.20.1"
+	f := newReleaseFixture(t, tag, strings.Repeat("0", 40))
+	write(t, filepath.Join(b.origin, "scripts/cosign.lock"), readFile(t, filepath.Join(f.root, "scripts/cosign.lock")), 0o644)
+	sha := b.commit(t, "release 1, with the fixture's cosign pinned")
+	b.git(t, b.origin, "tag", tag)
+	mustOK(t, "bootstrap from source", b.bootstrap(t, b.origin))
+	src := b.link(t, "current")
+	if !strings.HasPrefix(src, "src-"+sha[:12]+"-") {
+		t.Fatalf("current is %q, want a source build of %s", src, sha[:12])
+	}
+	f.update(func(f *releaseFixture) {
+		f.commit = sha
+		f.layout = 2
+		f.binaryBody = []byte(strings.NewReplacer("@COMMIT@", sha, "@REAL@", b.real).Replace(l2Lens))
+	})
+	kv := append(f.env(), "LENS_FROM_SOURCE=0", "LENS_UPDATE_TAG="+tag, "LENS_DEPLOY_TMP="+filepath.Join(b.dir, "deploy-tmp"))
+	r := b.update(t, kv...)
+	mustOK(t, "update to the tag of the commit the box runs", r)
+	if strings.Contains(r.stdout, "nothing to update") {
+		t.Fatalf("on %s, update said it was already on %s:\n%s", src, tag, r.stdout)
+	}
+	b.assertOn(t, tag, sha)
+
+	r = b.update(t, kv...)
+	mustOK(t, "the same tag again", r)
+	if !strings.Contains(r.stdout, "already on "+tag) {
+		t.Fatalf("on %s, an update to it was not a no-op:\n%s", tag, r.stdout)
+	}
+	b.assertOn(t, tag, sha)
+}
+
 // A bootstrap re-run that reuses the root-only clone first brings it to
 // origin's default branch, as a fresh clone is, so root runs the newest
 // bootstrap.sh, not the one the last install or update left checked out.
@@ -1415,6 +1461,52 @@ func TestBootstrapRerunStopsTheServiceOnlyAfterPreflight(t *testing.T) {
 	if b.link(t, "previous") != "" {
 		t.Fatalf("previous is %q, want none", b.link(t, "previous"))
 	}
+}
+
+// A masked lens.service could not be started on the new release, so the
+// switch refuses it in preflight, before the service stops or anything
+// switches, and says how to unmask: a mask in /etc/systemd/system (a link to
+// /dev/null) and one systemd reports from elsewhere (a runtime mask) alike.
+// Unmasked, the same update goes through.
+func TestASwitchRefusesAMaskedUnitBeforeAnythingChanges(t *testing.T) {
+	b := newL2Box(t)
+	sha1 := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	sha2 := b.commit(t, "release 2")
+	etcMask, runtimeMask := filepath.Join(b.etcUnits, "lens.service"), filepath.Join(b.dir, "runtime-masked")
+	for _, tc := range []struct {
+		name       string
+		mask, gone func() error
+	}{
+		{"etc", func() error { return os.Symlink("/dev/null", etcMask) }, func() error { return os.Remove(etcMask) }},
+		{"runtime", func() error { return os.WriteFile(runtimeMask, nil, 0o600) }, func() error { return os.Remove(runtimeMask) }},
+	} {
+		if err := tc.mask(); err != nil {
+			t.Fatal(err)
+		}
+		write(t, b.systemctlLog, "", 0o644)
+		write(t, b.migrateLog, "", 0o644)
+		r := b.update(t)
+		if r.code == 0 || !strings.Contains(r.stderr, "lens.service is masked") || !strings.Contains(r.stderr, "systemctl unmask lens.service") {
+			t.Fatalf("%s mask: exit %d\n%s\n%s", tc.name, r.code, r.stdout, r.stderr)
+		}
+		if log := readFile(t, b.systemctlLog); strings.Contains(log, "stop") {
+			t.Fatalf("%s mask: the service was stopped before the preflight failed:\n%s", tc.name, log)
+		}
+		if log := readFile(t, b.migrateLog); log != "" {
+			t.Fatalf("%s mask: the access database step ran:\n%s", tc.name, log)
+		}
+		b.assertOn(t, r1, sha1)
+		if b.link(t, "previous") != "" {
+			t.Fatalf("%s mask: previous is %q, want none", tc.name, b.link(t, "previous"))
+		}
+		if err := tc.gone(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustOK(t, "update once unmasked", b.update(t))
+	b.assertOn(t, b.link(t, "current"), sha2)
 }
 
 // The release switch goes past stopping lens.service only when systemd
