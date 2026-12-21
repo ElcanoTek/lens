@@ -398,7 +398,14 @@ _lens_l2_activate_undo() {
       fi
       ;;
     switched)
+      # The way back moves current only once systemd says the service is
+      # stopped, as the way forward does: a release is never switched under
+      # a service that may still run, and "stopped" is never claimed unseen.
       systemctl stop lens.service 2>/dev/null || true
+      if ! lens_l2_service_stopped; then
+        warn "could not confirm that lens.service stopped; not switching back. current is releases/$L2A_ID: lens status, then lens rollback (to releases/${old:-?}) once systemd answers"
+        return 0
+      fi
       if [[ -z "$old" || "$old" == "$L2A_ID" ]]; then
         warn "no other release to switch back to; lens.service is stopped on releases/$L2A_ID; lens logs"
         return 0

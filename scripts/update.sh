@@ -665,7 +665,8 @@ if [[ "$NEW_LAYOUT" == 1 && -z "$STAGED_ID" ]]; then
       || die "signed release verification failed for $RELEASE_TAG; live install untouched"
     release_id="$RELEASE_TAG"
   fi
-  built="$("$staged_bin" --version 2>/dev/null || true)"
+  # Both must hold: the binary exits 0 and names the commit.
+  built="$("$staged_bin" --version 2>/dev/null)" || die "staged bin/lens --version failed (printed: ${built:-nothing}); live install untouched"
   [[ "$built" == *"$after_sha"* ]] || die "staged bin/lens does not report ${after_sha:0:12} (got: ${built:-nothing}); live install untouched"
   lens_l2_stage "$staged_bin" "$APP_DIR" "$release_id" "$SRC_DIR" "$after_sha" "$staged_bin" \
     || die "could not stage releases/$release_id (see above); live install untouched"

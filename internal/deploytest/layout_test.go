@@ -170,6 +170,49 @@ func trustedScratch(t *testing.T) string {
 	})
 }
 
+// The verified binary and bash must agree about the layout. On the old
+// path (bash: a home the service owns) a staged binary that reads the home
+// as release folders stops the update before anything in the live tree, the
+// unit or the CLI changes, and before the service stops.
+func TestUpdateStopsWhenTheLayoutChecksDisagree(t *testing.T) {
+	b := newUpdateBox(t)
+	installedRelease(t, b.app)
+	r := b.run(t, "FAKE_TRUSTED=1")
+	if r.code == 0 || !strings.Contains(r.stderr, "the layout checks disagree about "+b.app+" (bash: old layout") {
+		t.Fatalf("exit %d:\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if exists(b.systemctlLog) && strings.Contains(readFile(t, b.systemctlLog), "stop") {
+		t.Fatalf("the service was stopped:\n%s", readFile(t, b.systemctlLog))
+	}
+	if readFile(t, filepath.Join(b.app, "releases", "v2026.12.20.1", "bin", "lens")) != installedLens {
+		t.Fatal("the installed release changed")
+	}
+	b.assertPythonRelease(t)
+	// The same box, with a binary that agrees (FAKE_TRUSTED unset: not
+	// root-trusted), is not stopped by this check.
+	if r := b.run(t); strings.Contains(r.stderr, "the layout checks disagree") {
+		t.Fatalf("stopped without a disagreement:\n%s", r.stderr)
+	}
+}
+
+// Bootstrap's old path asks the verified binary the same question before
+// its sync: a binary that reads the home as release folders stops it before
+// rsync --delete runs over the home.
+func TestBootstrapStopsWhenTheLayoutChecksDisagree(t *testing.T) {
+	block := between(t, read(t, "scripts/bootstrap.sh"), "# The verified binary confirms step 2's answer", "rsync -a --delete")
+	app, priv := t.TempDir(), t.TempDir()
+	installedRelease(t, app)
+	for trusted, want := range map[string]bool{"0": false, "1": true} {
+		write(t, filepath.Join(priv, "lens"), "#!/bin/sh\n[ \"$1 $2\" = \"internal check-trusted\" ] && [ "+trusted+" = 1 ]\n", 0o755)
+		r := runCmd(t, []string{bashPath(t), "-euc", `. "$1"; die() { echo "DIE $*" >&2; exit 3; }; APP_DIR="$2" PRIV_DIR="$3"
+` + block + `echo synced`, "test", lib(t), app, priv})
+		stopped := r.code == 3 && strings.Contains(r.stderr, "DIE the layout checks disagree about "+app)
+		if stopped != want || (!want && (r.code != 0 || !strings.Contains(r.stdout, "synced"))) {
+			t.Fatalf("binary trusts the home: %s: exit %d\n%s\n%s", trusted, r.code, r.stdout, r.stderr)
+		}
+	}
+}
+
 // installedRelease puts a release folder in app, current pointing at it, as
 // a completed release-folder install has: without one a root-owned home is
 // not on the new layout.

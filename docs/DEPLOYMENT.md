@@ -552,10 +552,11 @@ On such a box:
      reachable as `previous` (unless both were built from the same commit,
      so `lens rebuild` keeps the rollback target); the target's unit, CLI
      and motd are installed, the service starts, and `/health` is checked.
-  4. On any failure in 2 or 3 (or an interrupt) it switches back. The
-     release to return to is verified first, and one that no longer
-     verifies is never switched back to: the service is left stopped and
-     the reason printed. Otherwise `current`, `previous`, the unit and the
+  4. On any failure in 2 or 3 (or an interrupt) it switches back, once
+     systemd answers that the service stopped (otherwise `current` stays
+     where it is and the reason is printed). The release to return to is
+     verified first, and one that no longer verifies is never switched
+     back to: the service is left stopped and the reason printed. Otherwise `current`, `previous`, the unit and the
      CLI are put back and it is started and health-checked. Older releases
      are pruned only after the new one is healthy.
 - `lens rollback` checks `previous` with the current release's binary (never

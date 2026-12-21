@@ -27,14 +27,22 @@ import (
 // is l2Lens: it reports the commit it was built from and hands every other
 // verb but migrate-access-db and podman (logged and skipped: they run as the
 // service through the runner, which has its own tests) to the real binary.
+// Two test hooks act only in the release built from the commit they name:
+// LENS_TEST_VERSION_FAILS makes --version print its line and exit 1, and
+// LENS_TEST_DISTRUST makes check-trusted refuse.
 // The source carries deploy/layout, the layout-2 marker no published
 // release carries yet; everything here runs only because of it.
 
 const l2Lens = `#!/bin/sh
 case "$1" in
-  --version) echo "lens test (@COMMIT@)" ;;
+  --version)
+    echo "lens test (@COMMIT@)"
+    [ "${LENS_TEST_VERSION_FAILS:-}" != "@COMMIT@" ] ;;
   internal)
     case "$2" in
+      check-trusted)
+        if [ "${LENS_TEST_DISTRUST:-}" = "@COMMIT@" ]; then echo "$3: not root-trusted (test)" >&2; exit 1; fi
+        exec "@REAL@" "$@" ;;
       migrate-access-db) shift 2; echo "migrate $*" >> "$MIGRATE_LOG" ;;
       podman) shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "podman $* (.local: $l)" >> "$MIGRATE_LOG" ;;
       *) exec "@REAL@" "$@" ;;
@@ -129,19 +137,30 @@ func newL2Box(t *testing.T) *l2Box {
 	b.commit(t, "release 1")
 
 	// As systemd does, stop fails for a unit that is not installed (a
-	// fresh box), and show answers not-found for it. With
+	// fresh box), and show answers not-found for it; start marks the
+	// service active and a stop that works marks it inactive. With
 	// systemd-down present every lens.service call fails, as when systemctl
-	// cannot reach systemd.
-	unit := filepath.Join(b.units, "lens.service")
+	// cannot reach systemd. With stop-fails-from holding N, the Nth stop
+	// counted from then on (stop-count) and every later one fails and
+	// leaves the service running.
+	unit, active := filepath.Join(b.units, "lens.service"), filepath.Join(dir, "lens-active")
+	stopFrom, stopCount := filepath.Join(dir, "stop-fails-from"), filepath.Join(dir, "stop-count")
 	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"
 case "$*" in
   *lens.service*) [ ! -e "`+filepath.Join(dir, "systemd-down")+`" ] || { echo "Failed to connect to bus: No such file or directory" >&2; exit 1; } ;;
 esac
 case "$*" in
-  "stop lens.service") [ -f "`+unit+`" ] || { echo "Unit lens.service not loaded." >&2; exit 5; } ;;
+  "start lens.service") : > "`+active+`" ;;
+  "stop lens.service")
+    [ -f "`+unit+`" ] || { echo "Unit lens.service not loaded." >&2; exit 5; }
+    if [ -f "`+stopFrom+`" ]; then
+      n=$(($(cat "`+stopCount+`" 2>/dev/null || echo 0) + 1)); echo "$n" > "`+stopCount+`"
+      [ "$n" -lt "$(cat "`+stopFrom+`")" ] || { echo "Job for lens.service failed." >&2; exit 1; }
+    fi
+    rm -f "`+active+`" ;;
   "show -p LoadState -p ActiveState lens.service")
     if [ -f "`+unit+`" ]; then echo LoadState=loaded; else echo LoadState=not-found; fi
-    echo ActiveState=inactive ;;
+    if [ -f "`+active+`" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi ;;
 esac`)
 	// The health check fails as many times as health-fails says, then
 	// answers 200; every other curl call is the real one.
@@ -200,9 +219,9 @@ func (b *l2Box) env(kv ...string) []string {
 	}, kv...)
 }
 
-func (b *l2Box) bootstrap(t *testing.T, from string) result {
+func (b *l2Box) bootstrap(t *testing.T, from string, kv ...string) result {
 	t.Helper()
-	return runCmd(t, []string{bashPath(t), filepath.Join(from, "scripts/bootstrap.sh")}, env(b.env()...))
+	return runCmd(t, []string{bashPath(t), filepath.Join(from, "scripts/bootstrap.sh")}, env(b.env(kv...)...))
 }
 
 // update runs `lens update` as the operator CLI does on this layout: the
@@ -1307,7 +1326,7 @@ func TestASwitchBackVerifiesTheReleaseItReturnsTo(t *testing.T) {
 				t.Error("the CLI is not the new release's")
 			}
 			log := readFile(t, b.systemctlLog)
-			if !strings.HasSuffix(strings.TrimSpace(log), "stop lens.service") {
+			if exists(filepath.Join(b.dir, "lens-active")) || strings.LastIndex(log, "start lens.service") > strings.LastIndex(log, "stop lens.service") {
 				t.Errorf("the service was not left stopped:\n%s", log)
 			}
 		})
@@ -1360,6 +1379,171 @@ func TestActivationStopsWhenSystemdCannotSayTheServiceStopped(t *testing.T) {
 	b.assertOn(t, r1, sha1)
 	if b.link(t, "previous") != "" {
 		t.Fatalf("previous is %q, want none", b.link(t, "previous"))
+	}
+}
+
+// A staged release's binary must both exit 0 from --version and name the
+// commit it was built from: one that prints the right commit and then fails
+// is refused before anything stops, by update and by a bootstrap re-run.
+func TestAStagedBinaryWhoseVersionFailsIsRefused(t *testing.T) {
+	for _, via := range []string{"update", "bootstrap"} {
+		t.Run(via, func(t *testing.T) {
+			b := newL2Box(t)
+			sha1 := b.git(t, b.origin, "rev-parse", "HEAD")
+			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+			r1 := b.link(t, "current")
+			sha2 := b.commit(t, "release 2")
+			write(t, b.systemctlLog, "", 0o644)
+			var r result
+			if via == "update" {
+				r = b.update(t, "LENS_TEST_VERSION_FAILS="+sha2)
+			} else {
+				r = b.bootstrap(t, b.origin, "LENS_TEST_VERSION_FAILS="+sha2)
+			}
+			if r.code == 0 || !strings.Contains(r.stderr, "--version failed (printed: lens test ("+sha2+"))") {
+				t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+			}
+			if log := readFile(t, b.systemctlLog); strings.Contains(log, "stop") {
+				t.Fatalf("the service was stopped:\n%s", log)
+			}
+			b.assertOn(t, r1, sha1)
+		})
+	}
+}
+
+// On the release-folder path the staged release's own binary confirms that
+// the home is root-trusted before the switch; when it disagrees with the
+// check that let the update this far, the update stops with the service
+// running and nothing switched.
+func TestUpdateStopsWhenTheStagedReleaseDistrustsTheHome(t *testing.T) {
+	b := newL2Box(t)
+	sha1 := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	sha2 := b.commit(t, "release 2")
+	write(t, b.systemctlLog, "", 0o644)
+	write(t, b.migrateLog, "", 0o644)
+	r := b.update(t, "LENS_TEST_DISTRUST="+sha2)
+	if r.code == 0 || !strings.Contains(r.stderr, "the layout checks disagree about "+b.app) {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if log := readFile(t, b.systemctlLog); strings.Contains(log, "stop") {
+		t.Fatalf("the service was stopped:\n%s", log)
+	}
+	if log := readFile(t, b.migrateLog); log != "" {
+		t.Fatalf("the access database step ran:\n%s", log)
+	}
+	b.assertOn(t, r1, sha1)
+}
+
+// A switch back after a failed health check moves current only once
+// systemd says the service stopped: when the stop on the way back fails
+// and the service is still running, current stays on the new release, the
+// old one is not reinstalled under it, and the reason is printed.
+func TestASwitchBackWaitsForTheServiceToStop(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	b.commit(t, "release 2")
+	write(t, b.healthFails, "1", 0o600)
+	// The update's own stop works; the one on the way back fails.
+	write(t, filepath.Join(b.dir, "stop-fails-from"), "2", 0o644)
+	r := b.update(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "could not confirm that lens.service stopped; not switching back") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if strings.Contains(r.stdout+r.stderr, "previous Lens release restored") {
+		t.Fatalf("switched back under a running service:\n%s\n%s", r.stdout, r.stderr)
+	}
+	r2 := b.link(t, "current")
+	if r2 == r1 || b.link(t, "previous") != r1 {
+		t.Fatalf("current %q previous %q, want the new release and %q", r2, b.link(t, "previous"), r1)
+	}
+	if got, want := readFile(t, filepath.Join(b.units, "lens.service")), readFile(t, filepath.Join(b.app, "releases", r2, "deploy/lens-layout2.service")); got != want {
+		t.Error("the unit is not the new release's")
+	}
+}
+
+// A release-folder install stopped at any command while it stages and
+// switches a release (a dropped SSH session, a full disk, a crash) leaves a
+// home the next run reads as the new layout, or one it stops on with the
+// reason: never the old layout, which would hand the tree and .env to the
+// service and install the old unit. Each run is killed before the next
+// command lens_l2_stage and lens_l2_switch run (the steps every update,
+// bootstrap and rollback share), until one runs to the end. Both a new
+// release and the re-stage of a corrupt current release, which retires it
+// just before the rename, are covered.
+func TestAnInterruptedReleaseSwitchNeverReadsAsTheOldLayout(t *testing.T) {
+	b := newL2Box(t)
+	sha := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	// The binary that seals and verifies lives outside the home, which each
+	// run restores from a copy of the installed one.
+	verifier := filepath.Join(b.dir, "verifier-lens")
+	write(t, verifier, readFile(t, filepath.Join(b.app, "releases", r1, "bin/lens")), 0o755)
+	tmpl := filepath.Join(b.dir, "home-template")
+	if out, err := exec.Command("cp", "-a", b.app, tmpl).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	counter, stopped := filepath.Join(b.dir, "commands"), filepath.Join(b.dir, "stopped")
+	// Every command counts, in subshells too (the count is a file); the one
+	// numbered STOP_AT kills the whole run before it executes.
+	prelude := `for c in mktemp mkdir cp mv rm ln chmod; do
+  eval "$c() { local n; n=\$((\$(<\"\$COUNTER\") + 1)); echo \$n > \"\$COUNTER\"; if [[ \$n == \$STOP_AT ]]; then : > \"\$STOPPED\"; kill -9 \$\$; fi; command $c \"\$@\"; }"
+done
+warn() { echo "! $*" >&2; }
+`
+	for _, tc := range []struct{ name, id string }{{"a new release", "v2026.12.21.1"}, {"a corrupt current release", r1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			for stop := 1; ; stop++ {
+				if stop > 80 {
+					t.Fatal("the switch never ran to the end")
+				}
+				for _, p := range []string{b.app, stopped} {
+					if err := os.RemoveAll(p); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if out, err := exec.Command("cp", "-a", tmpl, b.app).CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+				if tc.id == r1 {
+					write(t, filepath.Join(b.app, "releases", r1, "deploy/motd"), "changed\n", 0o644)
+				}
+				write(t, counter, "0", 0o644)
+				r := runCmd(t, []string{bashPath(t), "-uc", `. "$1"; . "$2"; ` + prelude +
+					`lens_l2_stage "$3" "$4" "$5" "$6" "$7" "$3" && lens_l2_switch "$4" "$5"`, "test",
+					lib(t), filepath.Join(repo(t), "scripts/lib/layout2.sh"), verifier, b.app, tc.id, b.src, sha},
+					extend("COUNTER="+counter, "STOPPED="+stopped, fmt.Sprintf("STOP_AT=%d", stop)))
+				killed := exists(stopped)
+				if !killed && r.code != 0 {
+					t.Fatalf("stop %d: the switch failed on its own (%d): %s", stop, r.code, r.stderr)
+				}
+				got, d := layoutDecision(t, "scripts/update.sh", b.app)
+				switch {
+				case got == "1":
+				case got == "" && d.code == 3 && strings.Contains(d.stderr, "DIE"):
+				default:
+					t.Fatalf("killed before command %d: the next run reads NEW_LAYOUT=%q (%d: %s)", stop, got, d.code, d.stderr)
+				}
+				var st syscall.Stat_t
+				if err := syscall.Lstat(filepath.Join(b.app, ".env"), &st); err != nil || st.Uid != 0 {
+					t.Fatalf("killed before command %d: .env is not root's (%v, uid %d)", stop, err, st.Uid)
+				}
+				if killed {
+					continue
+				}
+				if cur := b.link(t, "current"); cur != tc.id || got != "1" {
+					t.Fatalf("after the whole switch current is %q (NEW_LAYOUT %q), want %q", cur, got, tc.id)
+				}
+				if out, err := exec.Command(verifier, "internal", "release-verify", filepath.Join(b.app, "releases", tc.id)).CombinedOutput(); err != nil {
+					t.Fatalf("releases/%s does not verify after the switch: %v %s", tc.id, err, out)
+				}
+				t.Logf("killed at each of %d commands, then ran to the end", stop-1)
+				return
+			}
+		})
 	}
 }
 

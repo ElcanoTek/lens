@@ -404,7 +404,8 @@ if [[ "$NEW_LAYOUT" == 1 ]]; then
       || die "signed release verification failed for $RELEASE_TAG"
     release_id="$RELEASE_TAG"
   fi
-  built="$("$staged_bin" --version 2>/dev/null || true)"
+  # Both must hold: the binary exits 0 and names the commit.
+  built="$("$staged_bin" --version 2>/dev/null)" || die "the staged bin/lens --version failed (printed: ${built:-nothing})"
   [[ "$built" == *"$deploy_sha"* ]] || die "the staged bin/lens does not report ${deploy_sha:0:12} (got: ${built:-nothing})"
   # The binary root just verified or built re-checks what bash checked
   # before one existed.
