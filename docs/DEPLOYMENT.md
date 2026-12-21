@@ -544,8 +544,10 @@ On such a box:
      target release, and no unit file in `/etc/systemd/system` shadows the
      one installed. A failure here leaves the service running.
   2. Only then is the service stopped and the access database migrated (as
-     the service). If that fails, nothing has switched and the service is
-     started again.
+     the service). The migration waits for systemd to answer that the
+     service is inactive, failed or not loaded; any other answer, or none
+     (systemctl cannot reach systemd), stops the switch here. If this step
+     fails, nothing has switched and the service is started again.
   3. `current` moves to the target, and the release it leaves stays
      reachable as `previous` (unless both were built from the same commit,
      so `lens rebuild` keeps the rollback target); the target's unit, CLI

@@ -309,11 +309,12 @@ lens_l2_activate() {
   fi
   L2A_BIN="$bin" L2A_APP="$app" L2A_ID="$id" L2A_OLD_CUR="$old_cur" L2A_OLD_PREV="$old_prev" L2A_STAGE=stopped
   trap '_lens_l2_activate_undo; exit 130' INT TERM HUP
-  # 2. Stop, and the step that needs the service stopped. A unit that is
-  # not loaded yet (a fresh install) has nothing to stop; one still active
-  # after a failed stop does.
-  if ! systemctl stop lens.service 2>/dev/null && systemctl is-active --quiet lens.service; then
-    echo "could not stop lens.service" >&2
+  # 2. Stop, and the step that needs the service stopped. The stop fails
+  # for a unit that is not loaded yet (a fresh install), so its exit status
+  # is not the answer: systemd's is.
+  systemctl stop lens.service 2>/dev/null || true
+  if ! lens_l2_service_stopped; then
+    echo "could not confirm that lens.service stopped (systemctl stop and show did not say it is inactive, failed or not loaded); nothing switched" >&2
     _lens_l2_activate_undo
     return 1
   fi
@@ -359,6 +360,24 @@ lens_l2_activate() {
     lens_l2_set_previous "$app" "" || warn "could not clear previous"
   fi
   return 0
+}
+
+# lens_l2_service_stopped: 0 only when systemd answers that lens.service is
+# inactive or failed, which is also what it answers for a unit that is not
+# loaded (LoadState=not-found, ActiveState=inactive). An error (systemctl
+# cannot reach systemd) or any other state (active, deactivating, a unit
+# whose file was removed while it runs) is 1: the step before the switch
+# needs the service stopped, and "could not ask" is not "stopped".
+lens_l2_service_stopped() {
+  local out k v load="" active=""
+  out="$(systemctl show -p LoadState -p ActiveState lens.service 2>/dev/null)" || return 1
+  while IFS='=' read -r k v; do
+    case "$k" in
+      LoadState) load="$v" ;;
+      ActiveState) active="$v" ;;
+    esac
+  done <<<"$out"
+  [[ -n "$load" ]] && [[ "$active" == inactive || "$active" == failed ]]
 }
 
 # _lens_l2_activate_undo: lens_l2_activate's way back (see there).

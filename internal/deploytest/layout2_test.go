@@ -128,12 +128,20 @@ func newL2Box(t *testing.T) *l2Box {
 	b.git(t, b.origin, "init", "-q", "-b", "main")
 	b.commit(t, "release 1")
 
-	// As systemd does, stop and is-active fail for a unit that is not
-	// installed (a fresh box).
+	// As systemd does, stop fails for a unit that is not installed (a
+	// fresh box), and show answers not-found for it. With
+	// systemd-down present every lens.service call fails, as when systemctl
+	// cannot reach systemd.
+	unit := filepath.Join(b.units, "lens.service")
 	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"
 case "$*" in
-  "stop lens.service") [ -f "`+filepath.Join(b.units, "lens.service")+`" ] || { echo "Unit lens.service not loaded." >&2; exit 5; } ;;
-  "is-active --quiet lens.service") [ -f "`+filepath.Join(b.units, "lens.service")+`" ] || exit 3 ;;
+  *lens.service*) [ ! -e "`+filepath.Join(dir, "systemd-down")+`" ] || { echo "Failed to connect to bus: No such file or directory" >&2; exit 1; } ;;
+esac
+case "$*" in
+  "stop lens.service") [ -f "`+unit+`" ] || { echo "Unit lens.service not loaded." >&2; exit 5; } ;;
+  "show -p LoadState -p ActiveState lens.service")
+    if [ -f "`+unit+`" ]; then echo LoadState=loaded; else echo LoadState=not-found; fi
+    echo ActiveState=inactive ;;
 esac`)
 	// The health check fails as many times as health-fails says, then
 	// answers 200; every other curl call is the real one.
@@ -1323,6 +1331,31 @@ func TestBootstrapRerunStopsTheServiceOnlyAfterPreflight(t *testing.T) {
 	}
 	if log := readFile(t, b.systemctlLog); strings.Contains(log, "stop") {
 		t.Fatalf("the service was stopped before the preflight failed:\n%s", log)
+	}
+	b.assertOn(t, r1, sha1)
+	if b.link(t, "previous") != "" {
+		t.Fatalf("previous is %q, want none", b.link(t, "previous"))
+	}
+}
+
+// The release switch goes past stopping lens.service only when systemd
+// says it is stopped or not loaded. When systemctl cannot reach systemd,
+// stop and is-active both fail; that is no answer, so the access database
+// step never runs, nothing is switched, and the reason is printed.
+func TestActivationStopsWhenSystemdCannotSayTheServiceStopped(t *testing.T) {
+	b := newL2Box(t)
+	sha1 := b.git(t, b.origin, "rev-parse", "HEAD")
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	r1 := b.link(t, "current")
+	b.commit(t, "release 2")
+	write(t, b.migrateLog, "", 0o644)
+	write(t, filepath.Join(b.dir, "systemd-down"), "", 0o644)
+	r := b.update(t)
+	if r.code == 0 || !strings.Contains(r.stderr, "could not confirm that lens.service stopped") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if log := readFile(t, b.migrateLog); log != "" {
+		t.Fatalf("the access database step ran without a stopped service:\n%s", log)
 	}
 	b.assertOn(t, r1, sha1)
 	if b.link(t, "previous") != "" {
