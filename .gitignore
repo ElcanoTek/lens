@@ -21,6 +21,7 @@ managed-files/inputs/.breakdowns/
 
 # Go build output, coverage and test binaries
 /bin/
+/lens
 coverage.out
 coverage.html
 *.test
