@@ -131,14 +131,34 @@ func TestInternalReleaseVerbs(t *testing.T) {
 }
 
 // R5: as root on the new layout `lens run` and `lens manage` refuse to run
-// the pipeline; on any other box (an untrusted home, or a trusted one with no
-// release folders) they run as before.
-func TestRootPipelineIsRefusedOnlyOnTheNewLayout(t *testing.T) {
+// the pipeline; R1: so do they, and serve, in a folder that is not
+// root-trusted (an old-layout home the service owns, /tmp), whose .env and
+// config.json root would load. In a trusted folder with no release folders
+// they run. lens migrate-access-db never runs as root.
+func TestRootPipelineIsRefusedOnTheNewLayoutAndOffTrustedFolders(t *testing.T) {
 	runnertest.RequireRoot(t)
+	t.Setenv("LENS_HOME", "")
 	t.Setenv("LENS_APP_DIR", t.TempDir())
-	if refuseRootPipeline("run") {
-		t.Fatal("refused on a box without the new layout")
+	t.Chdir(t.TempDir())
+	if !refuseRootPipeline("run") || !refuseRootPipeline("manage") {
+		t.Fatal("the pipeline runs as root in a folder that is not root-trusted")
 	}
+	if code := run([]string{"serve", "--help"}); code != 2 {
+		t.Fatalf("lens serve as root in an untrusted folder: exit %d, want the refusal (2)", code)
+	}
+	if code := run([]string{"migrate-access-db", "--help"}); code != 1 {
+		t.Fatalf("lens migrate-access-db as root off the new layout: exit %d, want the refusal (1)", code)
+	}
+	plain := runnertest.TrustedScratch(t, "lens-plain-wd-", trust.Check)
+	t.Chdir(plain)
+	if refuseRootPipeline("run") {
+		t.Fatal("refused in a root-trusted folder that is no Lens home")
+	}
+	t.Setenv("LENS_HOME", t.TempDir())
+	if code := run([]string{"serve", "--help"}); code != 2 {
+		t.Fatalf("lens serve as root with an untrusted LENS_HOME: exit %d, want the refusal (2)", code)
+	}
+	t.Setenv("LENS_HOME", "")
 	home := runnertest.TrustedScratch(t, "lens-pipeline-", trust.Check)
 	t.Setenv("LENS_APP_DIR", home)
 	if refuseRootPipeline("run") {
@@ -170,10 +190,11 @@ func TestRootPipelineIsRefusedOnlyOnTheNewLayout(t *testing.T) {
 	if code := run([]string{"migrate-access-db", "--help"}); code != 1 {
 		t.Fatalf("lens migrate-access-db as root on the new layout: exit %d, want the refusal (1)", code)
 	}
-	// The old layout (a home that is not root-trusted): both run, as on main.
+	// The old layout (a home that is not root-trusted): serve runs only in
+	// a trusted folder, and migrate-access-db not at all.
 	t.Setenv("LENS_APP_DIR", t.TempDir())
-	if run([]string{"serve", "--help"}) != 0 || run([]string{"migrate-access-db", "--help"}) != 0 {
-		t.Fatal("serve or migrate-access-db --help refused on the old layout")
+	if run([]string{"serve", "--help"}) != 0 || run([]string{"migrate-access-db", "--help"}) != 1 {
+		t.Fatal("serve --help refused in a trusted folder, or migrate-access-db ran as root, with an old-layout LENS_APP_DIR")
 	}
 }
 
@@ -253,8 +274,9 @@ func TestRootRefusalsCheckTheHomeTheCommandUses(t *testing.T) {
 	}
 	t.Setenv("LENS_HOME", "")
 
-	// No release home in use: everything runs, as on main. A root-owned
-	// working directory holding a file named current is not a release home.
+	// No release home in use, in a root-trusted folder: the pipeline runs.
+	// A root-owned working directory holding a file named current is not a
+	// release home. migrate-access-db is root's never.
 	plain := runnertest.TrustedScratch(t, "lens-plain-", trust.Check)
 	if err := os.WriteFile(filepath.Join(plain, "current"), []byte("x\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -265,7 +287,7 @@ func TestRootRefusalsCheckTheHomeTheCommandUses(t *testing.T) {
 	}
 	old := t.TempDir()
 	if run([]string{"migrate-access-db", "--legacy", filepath.Join(old, "data", "access.db"),
-		"--env-file", filepath.Join(old, ".env"), "--help"}) != 0 {
-		t.Error("lens migrate-access-db --help refused on an old-layout home")
+		"--env-file", filepath.Join(old, ".env"), "--help"}) != 1 {
+		t.Error("lens migrate-access-db ran as root on an old-layout home")
 	}
 }

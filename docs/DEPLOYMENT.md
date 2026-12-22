@@ -853,19 +853,23 @@ root-only (0700) folder on its own filesystem, under a UTC stamp:
 
 `/opt/lens/data` held the access database before it moved to
 `/var/lib/lens`. It is retired (renamed, not copied) by the access-database
-step of the next release switch, while the service is stopped, once neither
-`LENS_ACCESS_DB` nor `LENS_API_TOKEN_DB` in `/opt/lens/.env` points into it;
-`lens migrate-layout` does the same in its step 8. A setting that still
-points there keeps the folder, and the step says why.
+step of the next release switch, while the service is stopped, once
+`/opt/lens/.env` leaves `LENS_ACCESS_DB` and `LENS_API_TOKEN_DB` unset or
+names a path in `/var/lib/lens` for each; `lens migrate-layout` does the same
+in its step 8. Anything else keeps the folder, and the step says why: a path
+outside `/var/lib/lens` (root does not resolve where it leads, so a path
+through a symlink to the home counts as possibly in it), a line in a form
+systemd, the shell and Lens might read differently (as `lens env set`
+writes it is fine), or a `.env` that does not parse.
 
 After every healthy update, `lens internal purge-retired` deletes each
 stamped tree in those folders that is more than 14 days old. It works by
 descriptor, never by path: every directory is opened with `O_NOFOLLOW`, so a
 symlink planted inside a retired tree is removed as a link, never followed;
 it never opens anything but a directory, and never reads, chowns or chmods
-anything; it stays on the tree's own filesystem (a mount inside it is left);
-and it removes only what root, the service or the service's subordinate ids
-own. Whatever it leaves is printed with the reason (`! left PATH: ...`), the
+anything; and it stays on the tree's own filesystem (a mount inside it is
+left). Who owns an entry does not matter: unlinking a name changes nothing
+it pointed at. Whatever it leaves is printed with the reason (`! left PATH: ...`), the
 update still succeeds, and the next update tries again. To look at a retired
 tree before it goes, copy it out within the 14 days; to keep it, move it out
 of the retired folder. The spool's retired cron and `at` jobs
@@ -1270,8 +1274,11 @@ The service's files are read and written only as the `lens` account, never by
 root (a root `tar` would follow whatever the service left in them): `tar`
 runs as `lens` through `systemd-run` (no terminal, a clean environment) and
 streams to root's side over a pipe. Root's own files (`.env`, `.env.shared`,
-`config.json`) are read by root. For a manual backup, briefly stop Lens so
-SQLite and its write-ahead log cannot change while `tar` reads them:
+`config.json`, whichever exist) are read by root. For a manual backup,
+briefly stop Lens so SQLite cannot change while `tar` reads it. The whole
+state directory is archived, not just the `.db` files: a stopped service can
+leave recent changes (sign-ins, allowlist edits, revocations) only in
+`access.db-wal`, which SQLite replays on the next open.
 
 ```bash
 # On SELinux-enforcing Fedora add -p SELinuxContext=system_u:system_r:unconfined_service_t:s0
@@ -1279,23 +1286,32 @@ SQLite and its write-ahead log cannot change while `tar` reads them:
 asl() { sudo systemd-run --quiet --pipe --wait --collect -p User=lens -p Group=lens "$@"; }
 sudo systemctl stop lens.service
 asl -p WorkingDirectory=/opt/lens tar -czf - managed-files/outputs > lens-files-$(date +%F).tar.gz
-asl -p WorkingDirectory=/var/lib/lens tar -czf - access.db api_tokens.db > lens-db-$(date +%F).tar.gz   # drop api_tokens.db if no token was ever minted
-sudo tar -C /opt/lens -czf lens-config-$(date +%F).tar.gz .env config.json   # .env.shared too, if present
+asl -p WorkingDirectory=/var/lib/lens tar -czf - . > lens-db-$(date +%F).tar.gz
+sudo tar -C /opt/lens --ignore-failed-read -czf lens-config-$(date +%F).tar.gz .env .env.shared config.json   # a missing one is skipped with a warning
 sudo systemctl start lens.service
 ```
 
-To restore, stop Lens and unpack each stream as the account that owns it:
-the service's files as `lens` (it writes them as its own, never as root),
-and the configuration with `lens env set` / `lens config edit`, or as root
-into `/opt/lens` with `root:lens 0640`:
+To restore, stop Lens and unpack each stream as the account that owns it.
+The service's files go back as `lens` (it writes them as its own, never as
+root); first remove any write-ahead log left in the state directory, which
+SQLite would otherwise replay into the restored database. The configuration
+is unpacked into a root-only folder and each file put in place the way
+`lens env set` writes one: a copy owned `root:lens 0640` next to it, renamed
+over it.
 
 ```bash
 sudo systemctl stop lens.service
 asl -p WorkingDirectory=/opt/lens tar -xzf - < lens-files-YYYY-MM-DD.tar.gz
+asl -p WorkingDirectory=/var/lib/lens rm -f -- access.db-wal access.db-shm api_tokens.db-wal api_tokens.db-shm
 asl -p WorkingDirectory=/var/lib/lens tar -xzf - < lens-db-YYYY-MM-DD.tar.gz
-sudo tar -C /opt/lens --no-same-owner -xzf lens-config-YYYY-MM-DD.tar.gz \
-  && sudo chown root:lens /opt/lens/.env /opt/lens/config.json \
-  && sudo chmod 0640 /opt/lens/.env /opt/lens/config.json
+d=$(sudo mktemp -d /root/lens-restore.XXXXXX)
+sudo tar -C "$d" --no-same-owner -xzf lens-config-YYYY-MM-DD.tar.gz
+for f in .env .env.shared config.json; do
+  sudo test -f "$d/$f" || continue
+  sudo install -o root -g lens -m 0640 "$d/$f" "/opt/lens/$f.restore" \
+    && sudo mv -f "/opt/lens/$f.restore" "/opt/lens/$f"
+done
+sudo rm -rf -- "$d"
 sudo systemctl start lens.service
 lens doctor
 ```

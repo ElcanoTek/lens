@@ -242,8 +242,23 @@ func (c *CLI) envEditRootFile(path string) int {
 	return 0
 }
 
+// envDump0 prints FILE's bindings as KEY\0VALUE\0. As root it reads only
+// a file in a root-trusted folder (R1), as env set writes only there; for
+// anyone the file is opened without following a link or blocking on a FIFO,
+// and must be a regular file of bounded size (readConfig).
 func (c *CLI) envDump0(path string) int {
-	pairs, err := dotenv.ValuesFile(path, false)
+	if c.Geteuid() == 0 {
+		if err := c.Trusted(filepath.Dir(path)); err != nil {
+			fmt.Fprintf(c.Stderr, "lens env dump0: %s is not in a root-trusted folder, so root does not read it: %v\n", path, err)
+			return 1
+		}
+	}
+	raw, err := readConfig(path, false)
+	if err != nil {
+		fmt.Fprintf(c.Stderr, "lens env dump0: %v\n", err)
+		return 1
+	}
+	pairs, err := dotenv.Values(bytes.NewReader(raw), false)
 	if err != nil {
 		fmt.Fprintf(c.Stderr, "lens env dump0: %v\n", err)
 		return 1

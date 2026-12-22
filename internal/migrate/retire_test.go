@@ -5,6 +5,7 @@ package migrate
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,8 +43,7 @@ func purgeOpts(dirs ...string) (PurgeOptions, *bytes.Buffer, *bytes.Buffer) {
 	euid := uint32(os.Geteuid())
 	return PurgeOptions{
 		Dirs: dirs, Keep: RetiredKeep, Now: purgeNow, RootUID: euid,
-		Deletable: func(uid uint32) bool { return uid == euid },
-		Stdout:    &out, Stderr: &errb,
+		Stdout: &out, Stderr: &errb,
 	}, &out, &errb
 }
 
@@ -118,24 +118,62 @@ func TestPurgeDeletesOldRetiredTreesWithoutFollowingLinks(t *testing.T) {
 	}
 }
 
-// A tree the purge cannot empty (here an entry of another owner, neither
-// root's nor the service's) is left with the folders above it, reported,
-// and the purge fails so the update warns; the rest of it and the other
-// trees still go. Root only: the test gives a file another owner.
-func TestPurgeLeavesWhatItMayNotDelete(t *testing.T) {
+// Whose entries a retired tree holds does not matter: everything in it is
+// unlinked by name in root's 0700 folders, which changes nothing a name
+// pointed at, so an entry of another owner (an operator's old clone, carried
+// into a retired tree) goes too instead of keeping the tree, and warning,
+// on every update. Root only: the test gives a file another owner.
+func TestPurgeDeletesEntriesOfAnyOwner(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to give a file another owner")
 	}
 	root := t.TempDir()
 	base := filepath.Join(root, ".lens-retired")
 	mkdirMode(t, base, 0o700)
-	stuck := filepath.Join(base, "20261201T000000Z")
-	foreign := filepath.Join(stuck, "a", "foreign")
+	old := filepath.Join(base, "20261201T000000Z")
+	foreign := filepath.Join(old, "lens-src", "foreign")
 	writeTestFile(t, foreign, "x")
-	writeTestFile(t, filepath.Join(stuck, "b", "mine"), "x")
-	if err := os.Lchown(foreign, 4242, 4242); err != nil {
+	for _, p := range []string{foreign, filepath.Dir(foreign)} {
+		if err := os.Lchown(p, 4242, 4242); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(old, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	o, _, errb := purgeOpts(base)
+	if err := Purge(o); err != nil {
+		t.Fatalf("Purge: %v\n%s", err, errb)
+	}
+	if exists(old) {
+		t.Error("a retired tree with another owner's entries was left")
+	}
+}
+
+// A tree the purge cannot empty (here a mount inside it) is left with the
+// folders above it, reported, and the purge fails so the update warns; the
+// rest of it and the other trees still go. Root only: it mounts a tmpfs.
+func TestPurgeLeavesWhatItMayNotDelete(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to mount")
+	}
+	root := t.TempDir()
+	base := filepath.Join(root, ".lens-retired")
+	mkdirMode(t, base, 0o700)
+	stuck := filepath.Join(base, "20261201T000000Z")
+	mnt := filepath.Join(stuck, "a", "mnt")
+	if err := os.MkdirAll(mnt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(stuck, "b", "mine"), "x")
+	if err := unix.Mount("tmpfs", mnt, "tmpfs", 0, ""); err != nil {
+		if os.Getenv("LENS_TEST_REQUIRE_MOUNT") == "" {
+			t.Skipf("cannot mount here: %v", err)
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(mnt, unix.MNT_DETACH) })
+	writeTestFile(t, filepath.Join(mnt, "inside"), "x")
 	if err := os.Chmod(stuck, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -150,8 +188,8 @@ func TestPurgeLeavesWhatItMayNotDelete(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "1 retired folder") {
 		t.Fatalf("Purge = %v, want one folder left", err)
 	}
-	if !exists(foreign) || !exists(stuck) {
-		t.Error("the folder with a foreign entry was not left in place")
+	if !exists(filepath.Join(mnt, "inside")) || !exists(stuck) {
+		t.Error("the folder with a mount in it was not left in place")
 	}
 	if exists(filepath.Join(stuck, "b")) {
 		t.Error("the deletable part of the stuck tree was not purged")
@@ -159,8 +197,43 @@ func TestPurgeLeavesWhatItMayNotDelete(t *testing.T) {
 	if exists(other) {
 		t.Error("the other old tree was not purged")
 	}
-	if !strings.Contains(errb.String(), "left "+foreign) {
-		t.Errorf("stderr does not report the foreign entry: %s", errb)
+	if !strings.Contains(errb.String(), "left "+mnt) {
+		t.Errorf("stderr does not report the mount: %s", errb)
+	}
+}
+
+// The folder above a .lens-retired is trust-checked before the purge looks
+// at anything in it: on an untrusted or FUSE parent even an lstat of the
+// .lens-retired name would be answered by whoever controls that folder.
+func TestPurgeChecksTheParentBeforeLookingInIt(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, ".lens-retired")
+	mkdirMode(t, base, 0o700)
+	old := filepath.Join(base, "20261201T000000Z")
+	writeTestFile(t, filepath.Join(old, "x"), "x")
+	if err := os.Chmod(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	o, _, errb := purgeOpts(base)
+	o.Trusted = func(p string) error {
+		asked = append(asked, p)
+		if p == root {
+			return errors.New("untrusted")
+		}
+		return nil
+	}
+	if err := Purge(o); err == nil {
+		t.Fatal("Purge under an untrusted parent succeeded")
+	}
+	if strings.Join(asked, " ") != root {
+		t.Errorf("Trusted was asked %v, want only the parent %s first", asked, root)
+	}
+	if !exists(old) {
+		t.Error("a tree under an untrusted parent was deleted")
+	}
+	if !strings.Contains(errb.String(), "untrusted") {
+		t.Errorf("stderr: %s", errb)
 	}
 }
 
@@ -250,7 +323,7 @@ func TestRetireDataMovesDataOnceNothingReadsIt(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(app, ".env"), "LENS_ACCESS_DB='/var/lib/lens/access.db'\nOPENROUTER_API_KEY='k'\n")
 	var out bytes.Buffer
-	if err := RetireData(app, uint32(os.Geteuid()), purgeNow, &out); err != nil {
+	if err := RetireData(app, "/var/lib/lens", uint32(os.Geteuid()), purgeNow, &out); err != nil {
 		t.Fatal(err)
 	}
 	if exists(filepath.Join(app, "data")) {
@@ -277,24 +350,36 @@ func TestRetireDataMovesDataOnceNothingReadsIt(t *testing.T) {
 		t.Error("the retired data was not purged after 14 days")
 	}
 	// A second call finds nothing to do.
-	if err := RetireData(app, uint32(os.Geteuid()), purgeNow, &out); err != nil {
+	if err := RetireData(app, "/var/lib/lens", uint32(os.Geteuid()), purgeNow, &out); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// data stays while .env still names a database in it, relative or
-// absolute, for either database.
+// data stays unless .env provably puts both databases in the state
+// directory: a database named in data (relative or absolute), anywhere else
+// root cannot judge (a path through a symlink to the home, which the
+// service would follow into data), or in a line the readers of .env might
+// take differently (a file that does not parse, a value quoted in pieces,
+// a bare export, a line not in envline's form).
 func TestRetireDataKeepsDataStillInUse(t *testing.T) {
 	for _, env := range []string{
 		"LENS_ACCESS_DB='data/access.db'\n",
 		"LENS_ACCESS_DB=\"/var/lib/lens/access.db\"\nLENS_API_TOKEN_DB=PLACEHOLDER/data/api_tokens.db\n",
 		"LENS_ACCESS_DB=PLACEHOLDER/data/sub/../access.db\n",
+		"LENS_ACCESS_DB='/srv/lens/data/custom.db'\n",
+		"LENS_ACCESS_DB='/var/lib/lens/../../../srv/lens/data/a.db'\n",
+		"LENS_ACCESS_DB=\"PLACEHOLDER/data/\"custom.db\n",
+		"A='unclosed\nLENS_ACCESS_DB='/var/lib/lens/access.db'\n",
+		"LENS_ACCESS_DB='/var/lib/lens/access.db'\nexport LENS_ACCESS_DB\n",
+		"LENS_ACCESS_DB=/var/lib/lens/access.db\n",
+		"export LENS_ACCESS_DB='/var/lib/lens/access.db'\n",
+		"LENS_ACCESS_DB='/var/lib/lens/access.db' # moved\n",
 	} {
 		app := t.TempDir()
 		writeTestFile(t, filepath.Join(app, "data", "access.db"), "live")
 		writeTestFile(t, filepath.Join(app, ".env"), strings.ReplaceAll(env, "PLACEHOLDER", app))
 		var out bytes.Buffer
-		if err := RetireData(app, uint32(os.Geteuid()), purgeNow, &out); err != nil {
+		if err := RetireData(app, "/var/lib/lens", uint32(os.Geteuid()), purgeNow, &out); err != nil {
 			t.Fatal(err)
 		}
 		if !exists(filepath.Join(app, "data", "access.db")) {
@@ -306,19 +391,35 @@ func TestRetireDataKeepsDataStillInUse(t *testing.T) {
 	}
 }
 
+// .env in the form lens env set writes, with both databases in the state
+// directory and comments that mention them, lets data go.
+func TestRetireDataRetiresWhenBothDatabasesAreInTheStateDirectory(t *testing.T) {
+	app := t.TempDir()
+	writeTestFile(t, filepath.Join(app, "data", "access.db"), "old")
+	writeTestFile(t, filepath.Join(app, ".env"), "# LENS_ACCESS_DB used to be data/access.db\n"+
+		"LENS_ACCESS_DB='/var/lib/lens/access.db'\r\nLENS_API_TOKEN_DB='/var/lib/lens/tokens/api_tokens.db'\nX='y'\n")
+	var out bytes.Buffer
+	if err := RetireData(app, "/var/lib/lens/", uint32(os.Geteuid()), purgeNow, &out); err != nil {
+		t.Fatal(err)
+	}
+	if exists(filepath.Join(app, "data")) {
+		t.Errorf("data stayed: %s", &out)
+	}
+}
+
 // Without a .env the databases are at their defaults, in the state
 // directory, so data goes; a home without data is nothing to do.
 func TestRetireDataWithoutEnvOrData(t *testing.T) {
 	app := t.TempDir()
 	var out bytes.Buffer
-	if err := RetireData(app, uint32(os.Geteuid()), purgeNow, &out); err != nil {
+	if err := RetireData(app, "/var/lib/lens", uint32(os.Geteuid()), purgeNow, &out); err != nil {
 		t.Fatal(err)
 	}
 	if exists(filepath.Join(app, ".lens-retired")) {
 		t.Error("a home without data got a retired folder")
 	}
 	writeTestFile(t, filepath.Join(app, "data", "access.db"), "x")
-	if err := RetireData(app, uint32(os.Geteuid()), purgeNow, &out); err != nil {
+	if err := RetireData(app, "/var/lib/lens", uint32(os.Geteuid()), purgeNow, &out); err != nil {
 		t.Fatal(err)
 	}
 	if exists(filepath.Join(app, "data")) {

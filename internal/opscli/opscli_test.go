@@ -12,6 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ElcanoTek/lens/internal/dotenv"
 	"github.com/ElcanoTek/lens/internal/runner"
@@ -309,6 +312,53 @@ func TestEnvSetAsRootRefusesAnUntrustedFolder(t *testing.T) {
 	}
 }
 
+// R1: root reads a .env with env dump0 only in a root-trusted folder, as
+// env set writes only there, and never through a link or from a FIFO (which
+// would block it): a service that owns the folder could otherwise point
+// root at a root-only file, or hang bootstrap.
+func TestEnvDump0AsRootReadsOnlyATrustedRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	if err := os.WriteFile(path, []byte("A='v'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0, nil)
+	if code := h.Main("env", []string{"dump0", path}); code != 1 || !strings.Contains(h.stderr.String(), "not in a root-trusted folder") || h.stdout.Len() != 0 {
+		t.Fatalf("untrusted folder: code=%d out=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	h = newHarness(t, 0, nil)
+	h.trusted[dir], h.bare[dir] = true, true
+	if code := h.Main("env", []string{"dump0", path}); code != 0 || h.stdout.String() != "A\x00v\x00" {
+		t.Fatalf("trusted folder: code=%d out=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("ROOT_ONLY='x'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "linked.env")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo.env")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{link, fifo} {
+		h = newHarness(t, 0, nil)
+		h.trusted[dir], h.bare[dir] = true, true
+		done := make(chan int, 1)
+		go func() { done <- h.Main("env", []string{"dump0", p}) }()
+		select {
+		case code := <-done:
+			if code != 1 || h.stdout.Len() != 0 {
+				t.Errorf("%s: code=%d out=%q", p, code, h.stdout.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: env dump0 blocked", p)
+		}
+	}
+}
+
 func TestEnvSetMatchesPythonDotenvSetKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".env")
 	orig := "# keep me\nTYPESAFE_API_KEY='existing-secret'\nOTHER_SETTING='preserved'\nexport AUTH_CLIENT_ID=old\nMULTI=\"line one\nline two\"\nTAIL=no-newline"
@@ -348,6 +398,7 @@ func TestBootstrapEnvRoundTripPreservesExistingKey(t *testing.T) {
 		env := map[string]string{"TYPESAFE_API_KEY": "provided-secret", "OPENROUTER_API_KEY": "test"}
 		if existing {
 			h := newHarness(t, 0, nil)
+			h.trusted[filepath.Dir(path)], h.bare[filepath.Dir(path)] = true, true
 			if code := h.Main("env", []string{"dump0", path}); code != 0 {
 				t.Fatal(h.stderr.String())
 			}

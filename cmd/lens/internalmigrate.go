@@ -35,7 +35,7 @@ type migrateDeps struct {
 	setEnv func(path, user string, values [][2]string) error
 	// retireData retires <app>/data once .env names no database in it
 	// (migrate.RetireData).
-	retireData     func(app string, stdout io.Writer) error
+	retireData     func(app, state string, stdout io.Writer) error
 	stdout, stderr io.Writer
 }
 
@@ -46,8 +46,8 @@ func realMigrateDeps() migrateDeps {
 			return runner.New(user, home).Run(ctx, spec)
 		},
 		setEnv: opscli.SetRootEnv,
-		retireData: func(app string, stdout io.Writer) error {
-			return migrate.RetireData(app, 0, time.Now().UTC(), stdout)
+		retireData: func(app, state string, stdout io.Writer) error {
+			return migrate.RetireData(app, state, 0, time.Now().UTC(), stdout)
 		},
 		stdout: os.Stdout, stderr: os.Stderr,
 	}
@@ -139,7 +139,7 @@ func (d migrateDeps) migrate(args []string) int {
 		}
 		fmt.Fprintf(d.stdout, "updated LENS_ACCESS_DB in %s\n", envFile)
 	}
-	if err := d.retireData(app, d.stdout); err != nil {
+	if err := d.retireData(app, state, d.stdout); err != nil {
 		return fail("%v", err)
 	}
 	return 0

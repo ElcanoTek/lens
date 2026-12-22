@@ -13,12 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
 
-	"github.com/ElcanoTek/lens/internal/dotenv"
-	"github.com/ElcanoTek/lens/internal/runner"
+	"github.com/ElcanoTek/lens/internal/envline"
 	"github.com/ElcanoTek/lens/internal/trust"
 )
 
@@ -76,10 +76,6 @@ type PurgeOptions struct {
 	// RootUID owns each .lens-retired folder and each stamped folder in it
 	// (0; the test user in tests).
 	RootUID uint32
-	// Deletable says whose entries the purge may delete: root, the service
-	// account and its subordinate uids. Anything else is left where it is
-	// and reported, with the folders above it.
-	Deletable func(uid uint32) bool
 	// Trusted is the root-trusted check (trust.Check) each .lens-retired
 	// folder must pass; nil skips it (tests outside a root-owned tree).
 	Trusted        func(string) error
@@ -111,9 +107,6 @@ const maxPurgeDepth = 256
 // with what is still in it and reported; the next update tries again. The
 // error says how many were left.
 func Purge(o PurgeOptions) error {
-	if o.Deletable == nil {
-		return errors.New("purge: no owner rule")
-	}
 	left := 0
 	for _, base := range o.Dirs {
 		n, err := purgeBase(o, base)
@@ -133,6 +126,13 @@ func Purge(o PurgeOptions) error {
 // purgeBase purges the old stamped folders in one .lens-retired folder and
 // returns how many it had to leave.
 func purgeBase(o PurgeOptions, base string) (int, error) {
+	// The folder above is asked first: a FUSE or untrusted parent would
+	// answer the lstat itself.
+	if o.Trusted != nil {
+		if err := o.Trusted(filepath.Dir(base)); err != nil {
+			return 0, err
+		}
+	}
 	if _, err := os.Lstat(base); errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
@@ -209,11 +209,8 @@ func (p purger) remove(parent int, path, name string, depth int) bool {
 	case err != nil:
 		return leave(err.Error())
 	}
-	switch {
-	case sx.Dev_major != p.major || sx.Dev_minor != p.minor || sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0:
+	if sx.Dev_major != p.major || sx.Dev_minor != p.minor || sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0 {
 		return leave("on another filesystem or a mount point")
-	case !p.o.Deletable(sx.Uid):
-		return leave(fmt.Sprintf("owned by uid %d, neither root's nor the service's", sx.Uid))
 	}
 	if uint32(sx.Mode)&unix.S_IFMT != unix.S_IFDIR {
 		if err := unix.Unlinkat(parent, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
@@ -271,32 +268,27 @@ func dirNames(fd int) ([]string, error) {
 const dataDir = "data"
 
 // RetireData moves <app>/data into the home's root-only .lens-retired once
-// nothing reads it: neither LENS_ACCESS_DB nor LENS_API_TOKEN_DB in root's
-// .env (resolved against the home, as the service resolves them) is in it.
-// `lens internal migrate-access-db` calls it after the access database step
-// succeeded with the service stopped, so the database the service uses is
-// already in the state directory (or central auth keeps none). It says what
-// it did on stdout, or why it left data where it is; an error means
-// something it could not tell or do. Root reads only its own .env, looks at
-// the top-level name with one statx, and renames it (R2): nothing below
-// data is opened.
-func RetireData(app string, rootUID uint32, now time.Time, stdout io.Writer) error {
-	envFile := filepath.Join(app, ".env")
-	for _, key := range []string{"LENS_ACCESS_DB", "LENS_API_TOKEN_DB"} {
-		value, err := envValue(envFile, key)
-		if err != nil {
-			return err
-		}
-		if value == "" {
-			continue // unset: the default, in the state directory
-		}
-		if !filepath.IsAbs(value) {
-			value = filepath.Join(app, value)
-		}
-		if atOrBelow(filepath.Clean(value), filepath.Join(app, dataDir)) {
-			fmt.Fprintf(stdout, "kept %s: %s names %s\n", filepath.Join(app, dataDir), key, value)
-			return nil
-		}
+// nothing reads it: root's .env leaves LENS_ACCESS_DB and LENS_API_TOKEN_DB
+// unset (their defaults are in /var/lib/lens) or sets them to a path in the
+// state directory, and says so in the form every reader takes the same way
+// (dataStillNamed). Anything else keeps data: a database set anywhere else
+// may be in it by a path root cannot judge (a symlink to the home, a
+// relative path, a reader that parses the line differently), and keeping
+// data only costs disk. `lens internal migrate-access-db` calls it after
+// the access database step succeeded with the service stopped, so the
+// database the service uses is already in the state directory (or central
+// auth keeps none). It says what it did on stdout, or why it left data
+// where it is; an error means something it could not tell or do. Root
+// reads only its own .env, looks at the top-level name with one statx, and
+// renames it (R2): nothing below data is opened.
+func RetireData(app, state string, rootUID uint32, now time.Time, stdout io.Writer) error {
+	why, err := dataStillNamed(filepath.Join(app, ".env"), state)
+	if err != nil {
+		return err
+	}
+	if why != "" {
+		fmt.Fprintf(stdout, "kept %s: %s\n", filepath.Join(app, dataDir), why)
+		return nil
 	}
 	afd, err := unix.Open(app, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -335,28 +327,63 @@ func RetireData(app string, rootUID uint32, now time.Time, stdout io.Writer) err
 	return nil
 }
 
-// envValue is KEY's last value in a root-written .env ("" when the file or
-// the key is absent), parsed as the service's dotenv parses it. The file is
-// root's on the new layout; it is read without following a link or
-// blocking.
-func envValue(path, key string) (string, error) {
-	raw, err := readNoFollow(path, maxConfig)
+// dataStillNamed says why root's .env may still name a database in the
+// legacy data folder ("" when it cannot). The file is root's on the new
+// layout; it is read without following a link or blocking, and a missing
+// file names nothing. The answer is "" only when the readers of .env agree
+// (systemd's EnvironmentFile, the shell words migrate-access-db reads and
+// the service's dotenv): the file parses with no statement skipped, and
+// every line that mentions a database key, other than a comment starting
+// in its first column, is exactly the KEY='value' line envline.Format writes
+// (as `lens env set` and migration do), or KEY="value" for a value with
+// nothing double quotes treat specially; and each database key set is an
+// absolute path at or below state. Values are compared as written, never
+// resolved (R7).
+func dataStillNamed(envFile, state string) (string, error) {
+	raw, err := readNoFollow(envFile, maxConfig)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return "", nil
 	case err != nil:
 		return "", err
 	}
-	value := ""
-	for _, b := range dotenv.ParseBindings(string(raw)) {
-		if b.Key != nil && *b.Key == key {
-			value = ""
-			if b.Value != nil {
-				value = *b.Value
-			}
+	pairs, err := parseEnv(raw)
+	if err != nil {
+		return ".env " + err.Error() + ", so where its databases are is not certain", nil
+	}
+	canonical := map[string]bool{}
+	for _, p := range pairs {
+		if !dbKey(p.Key) {
+			continue
+		}
+		if p.Value == nil {
+			return p.Key + " is named without a value", nil
+		}
+		line, ok := envline.Format(p.Key, *p.Value)
+		if !ok {
+			return p.Key + "'s value is read differently by systemd, the shell and Lens", nil
+		}
+		canonical[strings.TrimSuffix(line, "\n")] = true
+		if !strings.ContainsAny(*p.Value, "\"\\$`") {
+			// KEY="value" reads the same too when nothing in value is
+			// special inside double quotes.
+			canonical[p.Key+`="`+*p.Value+`"`] = true
+		}
+		v := *p.Value
+		if !filepath.IsAbs(v) || !atOrBelow(filepath.Clean(v), filepath.Clean(state)) {
+			return fmt.Sprintf("%s=%s is not in %s", p.Key, safeName(v), state), nil
 		}
 	}
-	return value, nil
+	for i, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.HasPrefix(line, "#") {
+			continue // a comment to every reader
+		}
+		if (strings.Contains(line, "LENS_ACCESS_DB") || strings.Contains(line, "LENS_API_TOKEN_DB")) && !canonical[line] {
+			return fmt.Sprintf(".env line %d names a database in a form not every reader takes the same way", i+1), nil
+		}
+	}
+	return "", nil
 }
 
 // retiredFolder makes a fresh <dir>/.lens-retired/<stamp>-XXXXXX, root-only.
@@ -386,19 +413,19 @@ func retiredFolder(dir string, rootUID uint32, now time.Time) (string, error) {
 	return out, nil
 }
 
-// PurgeMain is `lens internal purge-retired --app-dir DIR --state-dir DIR
-// [--user USER]`, which update.sh runs as root from the release it just
-// made current, once that release is healthy: Purge over RetiredDirs, with
-// the service account and its subordinate uids as the owners whose entries
-// may go besides root's.
-func PurgeMain(args []string, user string, stdout, stderr io.Writer) int {
+// PurgeMain is `lens internal purge-retired --app-dir DIR --state-dir DIR`,
+// which update.sh and bootstrap run as root from the release they just made
+// current, once that release is healthy: Purge over RetiredDirs. Whose
+// entries are inside does not matter: every retired tree is in root's 0700
+// folders, nothing is followed or opened but a directory, and unlinking a
+// name changes nothing it pointed at.
+func PurgeMain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("lens internal purge-retired", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	appDir := fs.String("app-dir", "", "the Lens home (root-trusted)")
 	stateDir := fs.String("state-dir", "", "the service's state directory (/var/lib/lens)")
-	fs.StringVar(&user, "user", user, "the service account")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *appDir == "" || *stateDir == "" {
-		fmt.Fprintln(stderr, "usage: lens internal purge-retired --app-dir DIR --state-dir DIR [--user USER]")
+		fmt.Fprintln(stderr, "usage: lens internal purge-retired --app-dir DIR --state-dir DIR")
 		return 2
 	}
 	fail := func(err error) int {
@@ -412,22 +439,9 @@ func PurgeMain(args []string, user string, stdout, stderr io.Writer) int {
 	if err := trust.Check(app); err != nil {
 		return fail(err)
 	}
-	acct, err := runner.LookupAccount(user)
-	if err != nil {
-		return fail(fmt.Errorf("service account %q: %w", user, err))
-	}
-	if acct.UID == 0 {
-		return fail(errors.New("the service account is root"))
-	}
-	subuid, err := readSubIDs("/etc/subuid", acct.Name, acct.UID)
-	if err != nil {
-		return fail(err)
-	}
-	ids := serviceIDs{uid: acct.UID, subuid: subuid}
-	err = Purge(PurgeOptions{
+	err := Purge(PurgeOptions{
 		Dirs: RetiredDirs(app, state), Keep: RetiredKeep, Now: time.Now().UTC(),
-		Deletable: func(uid uint32) bool { return uid == 0 || ids.owns(uid) },
-		Trusted:   trust.Check, Stdout: stdout, Stderr: stderr,
+		Trusted: trust.Check, Stdout: stdout, Stderr: stderr,
 	})
 	if err != nil {
 		return fail(err)

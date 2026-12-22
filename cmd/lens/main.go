@@ -6,6 +6,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -105,11 +106,11 @@ func run(args []string) int {
 		}
 		return submit.Main(rest)
 	case "migrate-access-db":
-		// Only root is stopped on a broken home: a caller who is not root
-		// (the service half lens internal migrate-access-db runs, or an
-		// operator outside the group of a 0750 home) acts on nothing of
-		// root's, and may not even see inside the home it would ask about.
-		if (os.Geteuid() == 0 && refuseBrokenHome(cmd)) || refuseRootMigrate(rest) {
+		// Only root is stopped, and always: a caller who is not root (the
+		// service half lens internal migrate-access-db runs, or an operator
+		// outside the group of a 0750 home) acts on nothing of root's, and
+		// may not even see inside the home it would ask about.
+		if refuseRootMigrate() {
 			return 1
 		}
 		return auth.MigrateAccessDBMain(rest)
@@ -132,46 +133,57 @@ func run(args []string) int {
 
 // refuseRootPipeline refuses `lens run`, `lens manage` and `lens serve` as
 // root when a Lens home they would use is on the new layout (F-127 redesign,
-// R5): LENS_APP_DIR, and the home they really work in, LENS_HOME or the
-// working directory (serve's home; run's and manage's files). The pipeline
-// fetches what input lists name and parses what comes back, which root never
-// does, and its files belong in the service's managed-files, not root's
-// home. Other boxes keep the old behaviour.
+// R5), or is not root-trusted (R1): LENS_APP_DIR, and the home they really
+// work in, LENS_HOME or the working directory (serve's home; run's and
+// manage's files). The pipeline fetches what input lists name and parses
+// what comes back, which root never does, and its files belong in the
+// service's managed-files, not root's home; in a folder that is not
+// root-trusted (an old-layout /opt/lens the service owns, /tmp) it would
+// also load a .env and config.json someone else wrote into root's process.
+// Root may still run it in a root-trusted folder that is no Lens home.
 func refuseRootPipeline(cmd string) bool {
 	if os.Geteuid() != 0 {
 		return false
 	}
 	wd, _ := os.Getwd()
-	return refuseRoot(cmd, opscli.RootRefusal(os.Getenv("LENS_HOME"), wd),
+	home := os.Getenv("LENS_HOME")
+	err := opscli.RootRefusal(home, wd)
+	if err == nil {
+		err = untrustedHome(trust.Check, home, wd)
+	}
+	return refuseRoot(cmd, err,
 		fmt.Sprintf("run it as the service account (sudo -u %s lens %s ...)", opscli.ServiceUser(), cmd))
 }
 
-// refuseRootMigrate refuses `lens migrate-access-db` as root when a Lens
-// home it would act on is on the new layout: LENS_APP_DIR, and the folders of
-// the paths its --env-file, --legacy and --target name, each made absolute
-// and asked with every directory above it (RootRefusal), so HOME/.env,
-// HOME/data/access.db and HOME/managed-files/access.db all reach HOME. It works on
-// /var/lib/lens, the service's there, by path. There root's form is
-// `lens internal migrate-access-db`, which update.sh and bootstrap run and
-// which runs the migration as the service.
-func refuseRootMigrate(args []string) bool {
+// untrustedHome is the first of dirs (made absolute; empty ones skipped)
+// that check finds not root-trusted, as an error naming it.
+func untrustedHome(check func(string) error, dirs ...string) error {
+	for _, d := range dirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(d); err == nil {
+			d = abs
+		}
+		if err := check(d); err != nil {
+			return fmt.Errorf("%s is not root-trusted, so root does not load its .env or config.json: %w", d, err)
+		}
+	}
+	return nil
+}
+
+// refuseRootMigrate refuses `lens migrate-access-db` as root, always: it
+// reads and writes the service's database files by path, following what
+// the service left there, and rewrites .env. Root's form is `lens internal
+// migrate-access-db`, which update.sh and bootstrap run and which runs the
+// migration as the service through the runner (R6). Only the old layout's
+// update ran it as root, and that path is gone (an unmigrated box's update
+// stops before it, at the layout check).
+func refuseRootMigrate() bool {
 	if os.Geteuid() != 0 {
 		return false
 	}
-	var homes []string
-	for i, a := range args {
-		name, value, ok := strings.Cut(a, "=")
-		if !ok && i+1 < len(args) {
-			value = args[i+1]
-		}
-		switch name {
-		case "--env-file", "--legacy", "--target":
-			if value != "" {
-				homes = append(homes, filepath.Dir(filepath.Clean(value)))
-			}
-		}
-	}
-	return refuseRoot("migrate-access-db", opscli.RootRefusal(homes...),
+	return refuseRoot("migrate-access-db", errors.New("it acts on the service's files"),
 		fmt.Sprintf("lens update runs it as the service (lens internal migrate-access-db --app-dir %s --state-dir /var/lib/lens --user %s)",
 			opscli.AppDir(), opscli.ServiceUser()))
 }
@@ -302,7 +314,7 @@ func internalMain(args []string) int {
 		case "migrate-access-db":
 			return migrateAccessDBAsService(rest)
 		case "purge-retired":
-			return migrate.PurgeMain(rest, opscli.ServiceUser(), os.Stdout, os.Stderr)
+			return migrate.PurgeMain(rest, os.Stdout, os.Stderr)
 		case "doctor-service":
 			if os.Geteuid() == 0 {
 				fmt.Fprintln(os.Stderr, "lens internal doctor-service runs as the service account, not root")

@@ -51,6 +51,16 @@ func TestRootGateFailsEachForbiddenShape(t *testing.T) {
 		{"scripts/update.sh", `d="$(mktemp -d -t lens.XXXXXX)"`, "mktemp in /tmp or $TMPDIR", `d="$(mktemp -d "$(dirname -- "$APP_DIR")/.lens-new-XXXXXX")"`},
 		{"scripts/update.sh", `d="$(mktemp -d lens.XXXXXX)"`, "mktemp outside a named folder", `d="$(mktemp -d "$base/x-XXXXXX")"`},
 		{"scripts/update.sh", `d="$(mktemp -p "$APP_DIR" x.XXXXXX)"`, "mktemp -p outside lens_mktemp", `d="$(mktemp "$dir/.Caddyfile.XXXXXX")"`},
+		{"deploy/lens-layout2.service", `RuntimeDirectory=lens`, "*Directory= in a unit", `PrivateTmp=no`},
+		{"scripts/lib/deploy.sh", `rm -f -r "$APP_DIR/data"`, "rm -r on an S path", `rm -f -- "$APP_DIR/.env.tmp"`},
+		{"scripts/lib/deploy.sh", `rm -f "$STATE_DIR/x" -r`, "rm -r on an S path", `rm -f -r "$incoming"`},
+		{"scripts/update.sh", `rm --force --recursive /var/lib/lens/x`, "rm -r on an S path", `rm --force -- "$prev"`},
+		{"scripts/update.sh", `d="$(mktemp -d "lens.XXXXXX")"`, "mktemp outside a named folder", `d="$(mktemp -d "$base/x-XXXXXX")"`},
+		{"scripts/update.sh", `d="$(mktemp -d 'lens.XXXXXX')"`, "mktemp outside a named folder", `d="$(mktemp -d '/opt/.x-XXXXXX')"`},
+		{"scripts/update.sh", `d="$(mktemp --directory)"`, "mktemp without a T parent", `d="$(lens_mktemp --directory)"`},
+		{"scripts/update.sh", `d="$(mktemp --suffix=.json -q)"`, "mktemp without a T parent", `d="$(mktemp --suffix=.json "$dir/x.XXXXXX")"`},
+		{"scripts/update.sh", `d="$(mktemp -d "$STATE_DIR/x.XXXXXX")"`, "mktemp in an S path", `d="$(mktemp -d "$APP_DIR/releases/.build-XXXXXX")"`},
+		{"scripts/update.sh", `d="$(mktemp "$APP_DIR/managed-files/x.XXXXXX")"`, "mktemp in an S path", `d="$(mktemp "$APP_DIR/.env.XXXXXX")"`},
 	} {
 		t.Run(tc.rule+" in "+tc.file, func(t *testing.T) {
 			dir := t.TempDir()

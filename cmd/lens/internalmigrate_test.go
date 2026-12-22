@@ -59,8 +59,8 @@ func newMigrateHarness(t *testing.T, env string) *migrateHarness {
 			h.envWrites = append(h.envWrites, v...)
 			return nil
 		},
-		retireData: func(app string, stdout io.Writer) error {
-			return migrate.RetireData(app, uint32(os.Geteuid()), time.Now().UTC(), stdout)
+		retireData: func(app, state string, stdout io.Writer) error {
+			return migrate.RetireData(app, state, uint32(os.Geteuid()), time.Now().UTC(), stdout)
 		},
 	}
 	h.stdout, h.stderr = &h.out, &h.err

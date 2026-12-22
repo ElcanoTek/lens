@@ -16,13 +16,15 @@
 #   rsync into $APP_DIR           the home is release folders, switched by
 #                                 rename, never synced over (R4)
 #   StateDirectory= (and Cache-,  systemd chowns them recursively as root on
-#     Logs-, Configuration-)      every start (R2)
+#     Logs-, Configuration-,      every start (R2)
+#     Runtime-)
 #   cp or rm on an S path         root never reads, copies or deletes the
 #                                 service's files (R2; the purge of retired
 #                                 trees is Go, by descriptor)
 #   mktemp without a T parent     a template under a named folder (or
 #                                 lens_mktemp, in root-only /run/lens-deploy),
-#                                 never /tmp, $TMPDIR or mktemp's default (R8)
+#                                 never /tmp, $TMPDIR, mktemp's default, the
+#                                 working directory or an S path (R1)
 # A check that is right to fail on a line is not silenced here: change the
 # line, or, if the rule is wrong, the rule and its test
 # (internal/deploytest/rootgate_test.go).
@@ -65,18 +67,23 @@ code() {
 }
 
 S='(managed-files|/data([/"[:space:]]|$)|/\.local([/"[:space:]]|$)|/\.config([/"[:space:]]|$)|/\.cache([/"[:space:]]|$)|/var/lib/lens|STATE_DIR|/spool([/"[:space:]]|$))'
+# mktemp's options that name no folder: -d, -q, -u, alone or together, and
+# their long forms, --suffix included.
+MKFLAGS='[[:space:]]+(-[dqu]+|--(directory|quiet|dry-run|suffix(=[^[:space:]]*)?))'
 rules=(
   'chown -R|\bchown\b[^;&|]*[[:space:]](-[a-zA-Z]*R[a-zA-Z]*|--recursive)\b'
   'chown of .env|\bchown\b[^;&|]*(\.env|ENV_FILE)\b'
   'shell redirection into .env|[^0-9&]>>?[[:space:]]*"?[^[:space:];&|]*(\.env|ENV_FILE)\b'
   'tee into .env|\btee\b[^;&|]*(\.env|ENV_FILE)\b'
   'rsync into $APP_DIR|\brsync\b[^;&|]*(\$\{?APP_DIR|\$\{?HOME_DIR|/opt/lens([/"[:space:]]|$))'
-  '*Directory= in a unit|(State|Cache|Logs|Configuration)Directory='
+  '*Directory= in a unit|(State|Cache|Logs|Configuration|Runtime)Directory='
   'cp on an S path|(^|[^[:alnum:]_.-])cp[[:space:]][^;&|]*'"$S"
-  'rm -r on an S path|(^|[^[:alnum:]_.-])rm[[:space:]]+(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)[^;&|]*'"$S"
+  'rm -r on an S path|(^|[^[:alnum:]_.-])rm[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)([[:space:]][^;&|]*)?'"$S"
+  'rm -r on an S path|(^|[^[:alnum:]_.-])rm[[:space:]][^;&|]*'"$S"'[^;&|]*[[:space:]](-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)([[:space:];&|)]|$)'
   'mktemp in /tmp or $TMPDIR|(^|[^[:alnum:]_])mktemp\b[^;&|)]*(/tmp|/var/tmp|TMPDIR|--tmpdir|[[:space:]]-t\b)'
-  'mktemp without a T parent|(^|[^[:alnum:]_])mktemp([[:space:]]+-[dqu]+)*[[:space:]]*($|[;&|)])'
-  'mktemp outside a named folder|(^|[^[:alnum:]_])mktemp([[:space:]]+-[dqu]+)*[[:space:]]+[^"[:space:]-]'
+  'mktemp without a T parent|(^|[^[:alnum:]_])mktemp('"$MKFLAGS"')*[[:space:]]*($|[;&|)])'
+  'mktemp outside a named folder|(^|[^[:alnum:]_])mktemp('"$MKFLAGS"')*[[:space:]]+(--[[:space:]]+)?["'"'"']?[^"'"'"'$/[:space:]-]'
+  'mktemp in an S path|(^|[^[:alnum:]_])mktemp\b[^;&|)]*'"$S"
 )
 # The one sanctioned default: lens_mktemp's own definition, which names its
 # root-only folder with -p.

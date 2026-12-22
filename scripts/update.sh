@@ -608,7 +608,7 @@ lens_l2_prune "$NEW_BIN" "$APP_DIR" || warn "could not prune every older release
 # Trees retired into the root-only .lens-retired folders (the legacy home
 # and data, the old clone, releases that no longer verified) are kept 14
 # days for a look, then deleted by descriptor (R2's exception (b)).
-"$NEW_BIN" internal purge-retired --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER" \
+"$NEW_BIN" internal purge-retired --app-dir "$APP_DIR" --state-dir "$STATE_DIR" \
   || warn "could not purge every retired tree (see above); the next update tries again"
 
 say
