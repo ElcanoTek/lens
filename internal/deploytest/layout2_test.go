@@ -774,10 +774,11 @@ func TestUpdateMakesTheServiceFoldersBeforePodman(t *testing.T) {
 // made are in the service's storage, the update finds the image and pulls
 // nothing, and removes the volume. Root's own podman storage never sees the
 // image, and nothing root owns appears in the service's folders. Needs root and a rootless podman that works for the
-// service account (LENS_TEST_REQUIRE_PODMAN=1 makes its absence a failure).
+// service account; CI sets LENS_TEST_REQUIRE_PODMAN=1, which makes a
+// missing or broken podman a failure, never a skip.
 func TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner(t *testing.T) {
 	b := newL2Box(t)
-	unavailable := b.realPodman(t)
+	b.realPodman(t)
 	const image = "localhost/lens-deploytest:runner"
 	const firecrawlVolume = "elcano-firecrawl_nuq-postgres-data"
 	const firecrawlWarning = "could not remove all of the retired Firecrawl stack"
@@ -786,11 +787,6 @@ func TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner(t *testing.T) {
 
 	r := b.bootstrap(t, b.origin, kv...)
 	mustOK(t, "bootstrap with deep scrapes", r)
-	// Whether rootless podman works for the service here at all, through
-	// the runner, in the home bootstrap made.
-	if p := runCmd(t, []string{b.real, "internal", "podman", "--app-dir", b.app, "--user", b.user, "--", "info"}, env(b.env()...)); p.code != 0 {
-		unavailable("rootless podman does not work for %s here (exit %d):\n%s", b.user, p.code, p.stderr)
-	}
 	if !strings.Contains(r.stdout, "pre-pulling "+image) || !strings.Contains(r.stderr, "could not pre-pull "+image) {
 		t.Fatalf("bootstrap did not look for the image as the service and warn it could not pull it:\n%s\n%s", r.stdout, r.stderr)
 	}
@@ -863,12 +859,13 @@ func TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner(t *testing.T) {
 // the podman stub goes, the service account gets subordinate ids (as
 // lens_l2_podman gives it when it has none), and /run/user/<uid>, which
 // systemd-logind makes when the service's user manager starts (the
-// systemctl stub does not), is made here. It skips, or with LENS_TEST_REQUIRE_PODMAN=1 fails, when
-// /usr/bin/podman is missing or rootless podman does not work for the
-// service. Cleanup stops the service's pause process and puts the runtime
-// folder and /etc/subuid and /etc/subgid back. It returns how to give up
-// when a later probe finds rootless podman unusable.
-func (b *l2Box) realPodman(t *testing.T) func(format string, args ...any) {
+// systemctl stub does not), is made here. It skips, or with
+// LENS_TEST_REQUIRE_PODMAN=1 fails, when /usr/bin/podman is missing or
+// rootless podman does not work for the service on this host, which it asks
+// podman directly (runuser), never through the runner: a runner that cannot
+// start podman fails the test. Cleanup stops the service's pause process and
+// puts the runtime folder and /etc/subuid and /etc/subgid back.
+func (b *l2Box) realPodman(t *testing.T) {
 	t.Helper()
 	unavailable := func(format string, args ...any) {
 		t.Helper()
@@ -880,7 +877,7 @@ func (b *l2Box) realPodman(t *testing.T) func(format string, args ...any) {
 	if _, err := os.Stat(runner.PodmanPath); err != nil {
 		unavailable("needs %s: %v", runner.PodmanPath, err)
 	}
-	requireTools(t, "tar", "usermod")
+	requireTools(t, "tar", "usermod", "runuser")
 	if err := os.Remove(filepath.Join(b.stubs, "podman")); err != nil {
 		t.Fatal(err)
 	}
@@ -931,7 +928,22 @@ func (b *l2Box) realPodman(t *testing.T) func(format string, args ...any) {
 			unavailable("usermod --add-subuids for %s: %v\n%s", b.user, err, out)
 		}
 	}
-	return unavailable
+	// Whether rootless podman works for the service here at all, asked
+	// without the runner (the code under test): as the service, with a
+	// home of its own, by runuser. Only this host check may skip.
+	probe := filepath.Join(b.dir, "podman-probe")
+	if err := os.Mkdir(probe, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(probe, uid, b.gid); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("runuser", "-u", b.user, "--", "env", "-i", "PATH=/usr/bin:/bin", "HOME="+probe,
+		"XDG_RUNTIME_DIR="+runtime, runner.PodmanPath, "info")
+	cmd.Dir = probe
+	if out, err := cmd.CombinedOutput(); err != nil {
+		unavailable("rootless podman does not work for %s on this host, run directly by runuser: %v\n%s", b.user, err, out)
+	}
 }
 
 // The Firecrawl cleanup on update only ever warns: a cleanup that removed
