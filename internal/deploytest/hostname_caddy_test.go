@@ -322,6 +322,32 @@ func TestCaddyEnsureGlobalServesNoHTTP3AndNoAdminAPI(t *testing.T) {
 	}
 }
 
+// A Caddyfile that already has everything is left alone, the same file,
+// on a minimal RHEL without diffutils (no cmp): bootstrap re-runs edit
+// the live Caddyfile in place, so a comparison that needs cmp would
+// replace it on every run.
+func TestCaddyEnsureGlobalLeavesAFinishedFileAloneWithoutCmp(t *testing.T) {
+	stubs := t.TempDir()
+	stub(t, stubs, "cmp", `echo "cmp: command not found" >&2; exit 127`)
+	caddyfile := filepath.Join(t.TempDir(), "Caddyfile")
+	write(t, caddyfile, "{\n\temail ops@example.org\n"+managed+"}\n\n"+sites, 0o640)
+	before, err := os.Stat(caddyfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := caddyHelper(t, `PATH="$3:$PATH"; rc=0; lens_caddy_ensure_global "$2" || rc=$?; echo "RC=$rc"`, caddyfile, stubs)
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "RC=0" {
+		t.Fatalf("%+v", r)
+	}
+	after, err := os.Stat(caddyfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("a Caddyfile with nothing to add was replaced")
+	}
+}
+
 // The swap keeps the file's group (a root:caddy 0640 Caddyfile must stay
 // readable by the caddy user), not just its mode.
 func TestCaddyEnsureGlobalKeepsOwnership(t *testing.T) {

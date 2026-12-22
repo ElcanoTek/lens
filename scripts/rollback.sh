@@ -42,6 +42,10 @@ die()  { printf '✗ %s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 || "${LENS_UPDATE_TEST_NONROOT:-0}" == 1 ]] || die "run as root: sudo lens rollback"
 lens_lock "$@"
 
+if lens_migration_pending "$APP_DIR"; then
+  lens_migration_refusal "$APP_DIR" >&2
+  die "not rolling back a box lens migrate-layout is part way through"
+fi
 layout_rc=0
 lens_layout2_home "$APP_DIR" || layout_rc=$?
 [[ "$layout_rc" == 0 ]] || die "$APP_DIR has no release folders to roll back between"

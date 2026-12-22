@@ -328,6 +328,13 @@ func (c *CLI) writeRootConfig(path string, data []byte, gid int) error {
 	return d.Sync()
 }
 
+// WriteRootConfig is writeRootConfig for the other root writers of
+// configuration (lens migrate-layout): data replaces path, root:gid 0640,
+// by rename in a root-trusted directory.
+func WriteRootConfig(path string, data []byte, gid int) error {
+	return New().writeRootConfig(path, data, gid)
+}
+
 // serviceGID is the service account's primary group, which reads root's
 // configuration files.
 func (c *CLI) serviceGID() (int, error) {

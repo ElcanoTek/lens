@@ -503,6 +503,8 @@ func newSSHBox(t *testing.T, keys int) sshBox {
 case "$1" in -t) [ "${STUB_T_FAIL:-0}" != 1 ];; -T) echo "authorizedkeysfile .ssh/authorized_keys"; `+
 		`echo "passwordauthentication ${STUB_PA:-no}"; echo "pubkeyauthentication ${STUB_PK:-yes}";; esac`)
 	stub(t, b.bin, "systemctl", `echo "systemctl $*" >> "$STUB_LOG"; true`)
+	// A minimal RHEL has no diffutils: cmp fails as a missing command does.
+	stub(t, b.bin, "cmp", `echo "cmp $*" >> "$STUB_LOG"; echo "cmp: command not found" >&2; exit 127`)
 	b.conf = filepath.Join(b.root, "etc/ssh/sshd_config.d/01-no-password-login.conf")
 	return b
 }

@@ -13,67 +13,91 @@ import (
 	"testing"
 )
 
-// LENS_APP_DIR=/opt/lens/ is the same home as /opt/lens: the staging tree
-// and the rollback snapshot sit beside it, never inside it, where the swap's
-// rsync --delete would remove them mid-update.
-func TestUpdateWithATrailingSlashStagesBesideTheHome(t *testing.T) {
+// LENS_APP_DIR=/opt/lens/ is the same home as /opt/lens: everything the
+// update makes lands in the home's releases/, never beside or above it under
+// a name spelled from the slash.
+func TestUpdateWithATrailingSlashStagesInTheHome(t *testing.T) {
 	for _, suffix := range []string{"/", "/.", "/./", "//."} {
 		t.Run(suffix, func(t *testing.T) {
-			b := newUpdateBox(t)
-			r := b.run(t, "APP_DIR="+b.app+suffix, "SRC_DIR="+b.src+suffix)
-			if r.code != 0 {
-				t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+			b := newL2Box(t)
+			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+			sha2 := b.commit(t, "release 2")
+			// The clone is told by --repo as lens update tells it, spelled
+			// with the suffix too (an unsuffixed --repo would override
+			// LENS_SRC_DIR and leave its spelling untested).
+			trustLog := filepath.Join(t.TempDir(), "trust.log")
+			mustOK(t, "update", runCmd(t, []string{bashPath(t), filepath.Join(b.app, "current/scripts/update.sh"), "--repo", b.src + suffix},
+				env(b.env("APP_DIR="+b.app+suffix, "LENS_SRC_DIR="+b.src+suffix, "TRUST_LOG="+trustLog)...)))
+			b.assertOn(t, b.link(t, "current"), sha2)
+			// Root checks the clone, and names it, as filepath.Clean spells
+			// it (lens_clean_dir), not as it was given.
+			if got := readFile(t, trustLog); !strings.Contains(got, "check-trusted-tree "+b.src+"\n") || strings.Contains(got, b.src+suffix) {
+				t.Errorf("root's check of the clone:\n%s", got)
 			}
-			if inside, _ := filepath.Glob(filepath.Join(b.app, ".*.*")); len(inside) != 0 {
-				t.Fatalf("staging or snapshot inside the home: %v", inside)
+			if got := b.git(t, b.src, "rev-parse", "HEAD"); got != sha2 {
+				t.Errorf("the clone is at %s, want %s", got, sha2)
 			}
-			if snaps, _ := filepath.Glob(b.app + ".rollback.*"); len(snaps) != 1 ||
-				readFile(t, filepath.Join(snaps[0], "web_service.py")) != "python" {
-				t.Fatalf("snapshot beside the home: %v", snaps)
+			// Nothing named from the home's or the clone's spelling beside
+			// them (lens.*, .lens*, lens-src.*: staging, snapshots,
+			// binaries) or inside their parent.
+			ents, err := os.ReadDir(b.dir)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if !strings.Contains(readFile(t, filepath.Join(b.app, "bin/lens")), b.sha) {
-				t.Fatal("release not deployed")
+			for _, e := range ents {
+				if strings.HasPrefix(e.Name(), "lens.") || strings.HasPrefix(e.Name(), ".lens") ||
+					strings.HasPrefix(e.Name(), filepath.Base(b.src)+".") {
+					t.Errorf("beside the home: %s", e.Name())
+				}
 			}
-			b.assertState(t)
 		})
 	}
 }
 
 // The operator CLI names the service account LENS_APP_USER and carries that
-// across sudo (APP_USER does not cross it), so update.sh must give the
-// service's files to that account, not to "lens".
+// across sudo (APP_USER does not cross it), so update.sh must run the
+// service's steps as that account, not as "lens".
 func TestUpdateHonoursLensAppUser(t *testing.T) {
-	b := newUpdateBox(t)
-	chownLog := filepath.Join(b.dir, "chown.log")
-	stub(t, b.stubs, "chown", `echo "$*" >> "`+chownLog+`"`)
-	svc := serviceUser(t)
-	r := b.run(t, "APP_USER=", "LENS_APP_USER="+svc)
-	if r.code != 0 {
-		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	b.commit(t, "release 2")
+	if err := os.Remove(b.migrateLog); err != nil {
+		t.Fatal(err)
 	}
-	calls := readFile(t, chownLog)
-	if !strings.Contains(calls, "-R "+svc+":"+svc+" ") || strings.Contains(calls, "lens:lens") {
-		t.Fatalf("chown calls:\n%s", calls)
+	mustOK(t, "update", b.update(t, "APP_USER=", "LENS_APP_USER="+b.user))
+	if calls := readFile(t, b.migrateLog); !strings.Contains(calls, "--user "+b.user) || strings.Contains(calls, "--user lens ") {
+		t.Fatalf("service steps:\n%s", calls)
 	}
 }
 
 // Root's update starts from umask 022 whatever its caller's was: under
-// Fedora's 0002 the release directories it builds would be group-writable.
+// Fedora's 0002 the release it stages would be group-writable.
 func TestUpdateUnderAGroupWritableUmaskInstallsNoGroupWritableRelease(t *testing.T) {
-	b := newUpdateBox(t)
-	r := runCmd(t, []string{bashPath(t), "-c", `umask 0002; exec bash "$1"`, "test", filepath.Join(b.src, "scripts/update.sh")},
-		extend(b.env(t)...))
-	if r.code != 0 {
-		t.Fatalf("update failed (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
-	}
-	for _, rel := range []string{"bin", "bin/lens"} {
-		fi, err := os.Stat(filepath.Join(b.app, rel))
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	b.commit(t, "release 2")
+	mustOK(t, "update", runCmd(t, []string{bashPath(t), "-c", `umask 0002; exec bash "$@"`, "test",
+		filepath.Join(b.app, "current/scripts/update.sh"), "--repo", b.src}, env(b.env()...)))
+	rel := filepath.Join(b.app, "releases", b.link(t, "current"))
+	err := filepath.Walk(b.app, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
-		if fi.Mode().Perm()&0o022 != 0 {
-			t.Errorf("%s is %v: writable by group or others", rel, fi.Mode())
+		rp, _ := filepath.Rel(b.app, p)
+		top := strings.SplitN(rp, "/", 2)[0]
+		if top == "managed-files" || top == ".local" || top == ".config" || top == ".cache" {
+			return filepath.SkipDir // the service's
 		}
+		if fi.Mode()&os.ModeSymlink == 0 && fi.Mode().Perm()&0o022 != 0 {
+			t.Errorf("%s is %v: writable by group or others", p, fi.Mode())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists(rel) {
+		t.Fatal("no release")
 	}
 }
 

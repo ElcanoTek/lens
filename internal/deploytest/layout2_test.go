@@ -25,13 +25,13 @@ import (
 // every directory is root-trusted, with the real lens binary answering the
 // trust, seal, verify, env and service-dir questions. Each release's bin/lens
 // is l2Lens: it reports the commit it was built from and hands every other
-// verb but migrate-access-db and podman (logged and skipped: they run as the
+// verb but migrate-access-db, podman and firecrawl (logged and skipped: they run as the
 // service through the runner, which has its own tests) to the real binary.
 // Two test hooks act only in the release built from the commit they name:
 // LENS_TEST_VERSION_FAILS makes --version print its line and exit 1, and
 // LENS_TEST_DISTRUST makes check-trusted refuse.
-// The source carries deploy/layout, the layout-2 marker no published
-// release carries yet; everything here runs only because of it.
+// The source carries deploy/layout, the layout-2 marker; everything here
+// runs only because of it.
 
 const l2Lens = `#!/bin/sh
 case "$1" in
@@ -43,8 +43,18 @@ case "$1" in
       check-trusted)
         if [ "${LENS_TEST_DISTRUST:-}" = "@COMMIT@" ]; then echo "$3: not root-trusted (test)" >&2; exit 1; fi
         exec "@REAL@" "$@" ;;
+      check-trusted-tree) [ -z "${TRUST_LOG:-}" ] || echo "$*" >> "$TRUST_LOG"; exec "@REAL@" "$@" ;;
       migrate-access-db) shift 2; echo "migrate $*" >> "$MIGRATE_LOG" ;;
-      podman) shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "podman $* (.local: $l)" >> "$MIGRATE_LOG" ;;
+      podman|firecrawl) v="$2"; shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "$v $* (.local: $l)" >> "$MIGRATE_LOG"
+        # LENS_TEST_FIRECRAWL answers firecrawl as the real verb does when
+        # it removed something, could not list, or could not remove all.
+        if [ "$v" = firecrawl ]; then
+          case "${LENS_TEST_FIRECRAWL:-}" in
+            removed) echo "removed the retired Firecrawl stack's 1 container, 1 volume" ;;
+            list-fails) echo "lens internal firecrawl-service: podman volume ls -q: exit status 125" >&2; exit 1 ;;
+            remove-fails) echo "lens internal firecrawl-service: could not remove all of the retired Firecrawl stack's 1 image (an image another container uses is kept): podman rmi docker.io/library/redis:alpine: exit status 1" >&2; exit 1 ;;
+          esac
+        fi ;;
       *) exec "@REAL@" "$@" ;;
     esac ;;
   env) exec "@REAL@" "$@" ;;
@@ -55,6 +65,7 @@ esac
 // the real binary (REAL_LENS, from the environment). SETUID_BUILD makes the
 // build emit a setuid binary.
 const l2Makefile = "build:\n" +
+	"\tif [ -n \"$(FAIL_BUILD)\" ]; then echo 'build failed (FAIL_BUILD)' >&2; exit 1; fi\n" +
 	"\tmkdir -p bin\n" +
 	"\tsed -e 's/@COMMIT@/$(COMMIT)/' -e 's|@REAL@|$(REAL_LENS)|' l2-lens.sh > bin/lens\n" +
 	"\tchmod 755 bin/lens\n" +
@@ -62,8 +73,10 @@ const l2Makefile = "build:\n" +
 
 type l2Box struct {
 	dir, origin, src, app, units, etcUnits, cli, motd, state, stubs, real string
-	migrateLog, systemctlLog, healthFails, user                           string
-	gid                                                                   int
+	migrateLog, systemctlLog, healthFails, user, caddyLog                 string
+	// r1 and sha1 are the release bootstrap installed (newL2CaddyBox).
+	r1, sha1 string
+	gid      int
 	// seededEnv is .env as seedInstanceData found it.
 	seededEnv string
 }
@@ -81,7 +94,7 @@ func newL2Box(t *testing.T) *l2Box {
 		cli: filepath.Join(dir, "bin", "lens"), motd: filepath.Join(dir, "motd"), state: filepath.Join(dir, "state"),
 		stubs: filepath.Join(dir, "stubs"), migrateLog: filepath.Join(dir, "migrate.log"),
 		systemctlLog: filepath.Join(dir, "systemctl.log"), healthFails: filepath.Join(dir, "health-fails"),
-		user: serviceUser(t)}
+		caddyLog: filepath.Join(dir, "caddy.log"), user: serviceUser(t)}
 	g, err := user.Lookup(b.user)
 	if err != nil {
 		t.Fatal(err)
@@ -151,11 +164,35 @@ func newL2Box(t *testing.T) *l2Box {
 	masked := `{ [ "$(readlink "` + filepath.Join(b.etcUnits, "lens.service") + `")" = /dev/null ] || [ -e "` +
 		filepath.Join(dir, "runtime-masked") + `" ]; }`
 	stopFrom, stopCount := filepath.Join(dir, "stop-fails-from"), filepath.Join(dir, "stop-count")
+	//
+	// Caddy (the update's Caddy step, caddy_update_test.go) is running
+	// unless STUB_CADDY_INACTIVE, and restarts unless STUB_CADDY_RESTART_FAIL.
+	// STUB_CADDY_DIES: a restart onto a Caddyfile holding `admin off` reports
+	// success, then Caddy exits (it reports ready before its config loads); a
+	// restart onto any other file runs. b.caddyState holds the state a restart
+	// left. STUB_SYSTEMD_BUS_DOWN: systemctl cannot reach systemd to ask about
+	// Caddy. STUB_KILL_ON_CADDY_RESTART: the update is killed (SIGTERM, as
+	// from a dropped SSH session) right after its first Caddy restart.
 	stub(t, b.stubs, "systemctl", `echo "$*" >> "`+b.systemctlLog+`"
 case "$*" in
   *lens.service*) [ ! -e "`+filepath.Join(dir, "systemd-down")+`" ] || { echo "Failed to connect to bus: No such file or directory" >&2; exit 1; } ;;
+  *caddy.service*) if [ -n "$STUB_SYSTEMD_BUS_DOWN" ]; then echo "Failed to connect to bus: No such file or directory" >&2; exit 1; fi ;;
 esac
 case "$*" in
+  "show -p ActiveState --value caddy.service"|"is-active --quiet caddy.service")
+    state=active
+    [ -z "$STUB_CADDY_INACTIVE" ] || state=inactive
+    [ ! -f "`+b.caddyState()+`" ] || state=$(cat "`+b.caddyState()+`")
+    [ "$1" = show ] && echo "$state"
+    [ "$1" = show ] || [ "$state" = active ] || exit 3 ;;
+  "restart caddy.service")
+    [ -z "$STUB_CADDY_RESTART_FAIL" ] || exit 1
+    state=active
+    if [ -n "$STUB_CADDY_DIES" ] && grep -q "admin off" "`+b.caddyfile()+`"; then state=failed; fi
+    echo "$state" > "`+b.caddyState()+`"
+    if [ -n "$STUB_KILL_ON_CADDY_RESTART" ] && [ ! -e "`+b.caddyState()+`.killed" ]; then
+      : > "`+b.caddyState()+`.killed"; kill -TERM "$PPID"
+    fi ;;
   "enable lens.service"|"start lens.service")
     if `+masked+`; then echo "Failed to $1 unit: Unit lens.service is masked." >&2; exit 1; fi
     [ "$1" = enable ] || : > "`+active+`" ;;
@@ -184,11 +221,45 @@ esac`)
     if [ "$n" -gt 0 ]; then echo $((n - 1)) > "`+b.healthFails+`"; printf 500; else printf 200; fi ;;
   *) exec "`+realCurl+`" "$@" ;;
 esac`)
-	for _, name := range []string{"dnf", "go", "usermod", "loginctl", "restorecon", "useradd"} {
+	for _, name := range []string{"dnf", "go", "usermod", "loginctl", "useradd"} {
 		stub(t, b.stubs, name, "exit 0")
 	}
 	stub(t, b.stubs, "podman", "exit 1")
+	// A minimal RHEL has no diffutils: cmp fails as a missing command does,
+	// and says it ran (cmp.log, assertNoCmp).
+	stub(t, b.stubs, "cmp", `echo "cmp $*" >> "`+filepath.Join(b.dir, "cmp.log")+`"; echo "cmp: command not found" >&2; exit 127`)
+	// restorecon fails as SELinux would refuse a relabel of the Caddyfile
+	// when STUB_RESTORECON_FAIL is set; every other relabel works.
+	stub(t, b.stubs, "restorecon", `case "$*" in
+  *`+b.caddyfile()+`*) [ -z "$STUB_RESTORECON_FAIL" ] || { echo "restorecon: Could not set context for $*: Operation not permitted" >&2; exit 1; } ;;
+esac`)
+	// sha256sum fails without output when STUB_SHA256_FAIL is set. Without
+	// a real one there is nothing to wrap: the scripts' own lookup fails as
+	// it would on such a box, and the tests that set STUB_SHA256_FAIL ask
+	// for it themselves (requireTools).
+	if realSHA, err := exec.LookPath("sha256sum"); err == nil {
+		stub(t, b.stubs, "sha256sum", `[ -z "$STUB_SHA256_FAIL" ] || exit 1
+exec "`+realSHA+`" "$@"`)
+	}
+	// caddy validate passes unless STUB_CADDY_INVALID. Installed, but the
+	// update only reaches it on a box with a Caddyfile (b.withCaddyfile).
+	stub(t, b.stubs, "caddy", `echo "$*" >> "`+b.caddyLog+`"
+if [ "$1" = validate ] && grep -q "admin off" "$3"; then echo "(validated: admin off)" >> "`+b.caddyLog+`"; fi
+if [ -n "$STUB_CADDY_INVALID" ]; then
+  echo '{"level":"info","ts":1,"msg":"using config from file"}'
+  echo '{"level":"error","ts":1,"msg":"adapting config using caddyfile: Caddyfile:3: unrecognized global option: bogus"}'
+  exit 1
+fi`)
 	return b
+}
+
+// assertNoCmp: nothing ran cmp, which a minimal RHEL lacks (diffutils);
+// the scripts compare with sha256sum (lens_same_bytes).
+func (b *l2Box) assertNoCmp(t *testing.T, when string) {
+	t.Helper()
+	if p := filepath.Join(b.dir, "cmp.log"); exists(p) {
+		t.Errorf("%s ran cmp:\n%s", when, readFile(t, p))
+	}
 }
 
 func (b *l2Box) git(t *testing.T, dir string, args ...string) string {
@@ -490,6 +561,7 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	b.assertOn(t, r2, sha2)
 	b.assertInstanceData(t, "update 2")
 	b.assertMigrateCalls(t, "update 2")
+	b.assertNoCmp(t, "bootstrap and update 2")
 	if b.link(t, "previous") != r1 {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r1)
 	}
@@ -605,18 +677,60 @@ func TestUpdateMakesTheServiceFoldersBeforePodman(t *testing.T) {
 	b.commit(t, "release 2")
 	mustOK(t, "update with podman", b.update(t, "LENS_UPDATE_SKIP_DEEP=0"))
 	var calls []string
+	firecrawl := false
 	for _, line := range strings.Split(readFile(t, b.migrateLog), "\n") {
-		if strings.HasPrefix(line, "podman ") {
+		if strings.HasPrefix(line, "podman ") || strings.HasPrefix(line, "firecrawl ") {
 			calls = append(calls, line)
 		}
+		// The retired Firecrawl stack's leftovers, which a migrated box
+		// carries in .local, are removed as the service on every update.
+		firecrawl = firecrawl || strings.HasPrefix(line, "firecrawl --app-dir "+b.app+" --user "+b.user+" ")
 	}
 	if len(calls) == 0 {
 		t.Fatal("the update ran no podman step")
+	}
+	if !firecrawl {
+		t.Errorf("the update did not remove the retired Firecrawl stack:\n%s", strings.Join(calls, "\n"))
 	}
 	for _, c := range calls {
 		if !strings.HasSuffix(c, "(.local: yes)") {
 			t.Errorf("podman ran before the service's folders existed: %s", c)
 		}
+	}
+}
+
+// The Firecrawl cleanup on update only ever warns: a cleanup that removed
+// something is reported, and one that could not list the service's podman
+// storage or could not remove all of it (an image another container still
+// uses) warns, never reports success, and does not fail the update, which
+// switches to the new release and starts it as usual.
+func TestUpdateWarnsOnAFirecrawlCleanupItCouldNotFinish(t *testing.T) {
+	const removed = "removed the retired Firecrawl stack's 1 container, 1 volume"
+	const warned = "could not remove all of the retired Firecrawl stack as "
+	for _, tc := range []struct{ result, wantOut, wantErr string }{
+		{"removed", removed, ""},
+		{"list-fails", "", "podman volume ls -q: exit status 125"},
+		{"remove-fails", "", "could not remove all of the retired Firecrawl stack's 1 image"},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			b := newL2Box(t)
+			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+			sha2 := b.commit(t, "release 2")
+			r := b.update(t, "LENS_UPDATE_SKIP_DEEP=0", "LENS_TEST_FIRECRAWL="+tc.result)
+			mustOK(t, "update with a "+tc.result+" Firecrawl cleanup", r)
+			out := r.stdout + r.stderr
+			if !strings.Contains(readFile(t, b.migrateLog), "firecrawl --app-dir "+b.app+" --user "+b.user+" ") {
+				t.Fatalf("the update did not run the Firecrawl cleanup:\n%s", out)
+			}
+			if tc.wantOut != "" {
+				if !strings.Contains(out, tc.wantOut) || strings.Contains(out, warned) {
+					t.Errorf("the cleanup's result was not reported as done:\n%s", out)
+				}
+			} else if !strings.Contains(out, tc.wantErr) || !strings.Contains(out, warned+b.user) || strings.Contains(out, removed) {
+				t.Errorf("a cleanup that did not finish was not warned about, or was reported as done:\n%s", out)
+			}
+			b.assertOn(t, b.link(t, "current"), sha2)
+		})
 	}
 }
 
@@ -996,6 +1110,126 @@ func TestUpdateToTheTagOfASourceBuiltCommitSwitchesToTheSignedRelease(t *testing
 		t.Fatalf("on %s, an update to it was not a no-op:\n%s", tag, r.stdout)
 	}
 	b.assertOn(t, tag, sha)
+}
+
+// A signed release update on the release folders, the one an old-layout
+// test covered before migrate-layout made that path unreachable: it never
+// runs Go or make, and an automatic update refuses a latest release older
+// than the one the box runs (lens_release_older) before the service stops,
+// while naming that release with --tag rolls back to it.
+func TestASignedReleaseUpdateNeedsNoGoAndRefusesAnAutomaticDowngrade(t *testing.T) {
+	b := newL2Box(t)
+	requireTools(t, "sha256sum", "awk")
+	const older, newer = "v2026.12.20.1", "v2026.12.20.2"
+	f := newReleaseFixture(t, newer, strings.Repeat("0", 40))
+	write(t, filepath.Join(b.origin, "scripts/cosign.lock"), readFile(t, filepath.Join(f.root, "scripts/cosign.lock")), 0o644)
+	sha1 := b.commit(t, "release 1, with the fixture's cosign pinned")
+	b.git(t, b.origin, "tag", older)
+	sha2 := b.commit(t, "release 2")
+	b.git(t, b.origin, "tag", newer)
+	mustOK(t, "bootstrap from source", b.bootstrap(t, b.origin))
+	for _, tool := range []string{"go", "make"} {
+		stub(t, b.stubs, tool, "echo '"+tool+" must not run for a signed release' >&2; exit 1")
+	}
+	// The release binary reports its version, as a published one does.
+	binary := func(tag, sha string) []byte {
+		return []byte(strings.NewReplacer("lens test (@COMMIT@)", "lens "+strings.TrimPrefix(tag, "v")+" ("+sha+")",
+			"@COMMIT@", sha, "@REAL@", b.real).Replace(l2Lens))
+	}
+	kv := append(f.env(), "LENS_FROM_SOURCE=0", "LENS_DEPLOY_TMP="+filepath.Join(b.dir, "deploy-tmp"))
+
+	// A download that does not match the signed SHA256SUMS stops before the
+	// service is touched, and the box stays on the release it runs.
+	source, sourceSha := b.link(t, "current"), b.git(t, b.src, "rev-parse", "HEAD")
+	f.update(func(f *releaseFixture) {
+		f.tag, f.commit, f.layout, f.binaryBody, f.tamperBin = newer, sha2, 2, binary(newer, sha2), true
+	})
+	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	if r := b.update(t, kv...); r.code == 0 || !strings.Contains(r.stderr, "lens-linux-amd64 does not match the signed SHA256SUMS") ||
+		!strings.Contains(r.stderr, "live install untouched") {
+		t.Fatalf("an update with a tampered release binary was not refused for it (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops {
+		t.Fatalf("the service was stopped before the tampered binary was refused (%d stops, was %d)", got, stops)
+	}
+	b.assertOn(t, source, sourceSha)
+
+	f.update(func(f *releaseFixture) { f.tamperBin = false })
+	mustOK(t, "signed update to the latest release", b.update(t, kv...))
+	b.assertOn(t, newer, sha2)
+
+	f.update(func(f *releaseFixture) { f.tag, f.commit, f.binaryBody = older, sha1, binary(older, sha1) })
+	stops = strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	r := b.update(t, kv...)
+	if r.code == 0 || !strings.Contains(r.stderr, "refusing automatic downgrade from 2026.12.20.2 to older release "+older) {
+		t.Fatalf("an automatic update to an older latest release was not refused (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops {
+		t.Fatalf("the refused downgrade stopped the service (%d stops, was %d)", got, stops)
+	}
+	b.assertOn(t, newer, sha2)
+
+	mustOK(t, "update --tag "+older, b.update(t, append(kv, "LENS_UPDATE_TAG="+older)...))
+	b.assertOn(t, older, sha1)
+}
+
+// A source build that fails stops the update before anything the box runs
+// is touched: the service is never stopped, current, previous, the unit,
+// the CLI and the instance's data are as they were, and no release folder
+// or staging tree is left behind.
+func TestUpdateBuildFailureLeavesTheLiveInstallUntouched(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	b.seedInstanceData(t)
+	r1, sha1 := b.link(t, "current"), b.git(t, b.src, "rev-parse", "HEAD")
+	before, err := os.ReadDir(filepath.Join(b.app, "releases"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.commit(t, "release 2, which does not build")
+	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	r := b.update(t, "FAIL_BUILD=1")
+	if r.code == 0 || !strings.Contains(r.stderr, "build failed (FAIL_BUILD)") || !strings.Contains(r.stderr, "live install untouched") {
+		t.Fatalf("a failed build did not stop the update (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops {
+		t.Fatalf("a failed build stopped the service (%d stops, was %d)", got, stops)
+	}
+	b.assertOn(t, r1, sha1)
+	b.assertInstanceData(t, "the failed build")
+	after, err := os.ReadDir(filepath.Join(b.app, "releases"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("a failed build left release folders: %v (was %v)", after, before)
+	}
+	if left, _ := filepath.Glob(filepath.Join(b.dir, "*.staging*")); len(left) != 0 {
+		t.Fatalf("a failed build left staging: %v", left)
+	}
+}
+
+// lens rebuild (LENS_UPDATE_NO_PULL=1, signed releases by default) of a
+// current release whose commit carries no release tag builds that commit
+// from source instead of failing on the missing tag.
+func TestRebuildOfAnUntaggedReleaseFallsBackToSource(t *testing.T) {
+	b := newL2Box(t)
+	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	sha := b.git(t, b.src, "rev-parse", "HEAD")
+	stops := strings.Count(readFile(t, b.systemctlLog), "stop lens.service")
+	r := b.update(t, "LENS_FROM_SOURCE=0", "LENS_UPDATE_NO_PULL=1")
+	mustOK(t, "rebuild of an untagged release", r)
+	if !strings.Contains(r.stdout, "has no release tag; building current checkout from source") {
+		t.Fatalf("the rebuild did not fall back to a source build:\n%s", r.stdout)
+	}
+	if got := strings.Count(readFile(t, b.systemctlLog), "stop lens.service"); got != stops+1 {
+		t.Fatalf("the rebuild did not switch to its build (%d stops, was %d)", got, stops)
+	}
+	cur := b.link(t, "current")
+	if !strings.HasPrefix(cur, "src-"+sha[:12]+"-") {
+		t.Fatalf("current is %q after the rebuild, want a source release of %s", cur, sha[:12])
+	}
+	b.assertOn(t, cur, sha)
 }
 
 // A bootstrap re-run that reuses the root-only clone first brings it to

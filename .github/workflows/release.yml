@@ -332,14 +332,20 @@ jobs:
           amd64_sha="$(sha256sum lens-linux-amd64 | awk '{print $1}')"
           arm64_sha="$(sha256sum lens-linux-arm64 | awk '{print $1}')"
           built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # "layout": 2 only when the published commit's own deploy/layout
+          # says so (read from git, not this default-branch checkout), so an
+          # older commit released by hand is never labelled layout 2.
+          layout="$("${repo_root}/scripts/release-layout.sh" "${HEAD_SHA}")"
+          echo "layout: ${layout:-none}"
           jq -n \
+            --arg layout "${layout}" \
             --arg tag "${TAG}" \
             --arg version "${TAG#v}" \
             --arg commit "${HEAD_SHA}" \
             --arg built_at "${built_at}" \
             --arg amd64 "${amd64_sha}" \
             --arg arm64 "${arm64_sha}" \
-            '{schema: 1, tag: $tag, version: $version, commit: $commit, built_at: $built_at, binaries: {"lens-linux-amd64": $amd64, "lens-linux-arm64": $arm64}}' > release.json
+            '{schema: 1, tag: $tag, version: $version, commit: $commit, built_at: $built_at, binaries: {"lens-linux-amd64": $amd64, "lens-linux-arm64": $arm64}} + (if $layout == "2" then {layout: 2} else {} end)' > release.json
           sha256sum lens-linux-amd64 lens-linux-arm64 release.json > SHA256SUMS
           cat SHA256SUMS
           for f in lens-linux-amd64 lens-linux-arm64 SHA256SUMS; do

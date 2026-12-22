@@ -127,6 +127,7 @@ func Diagnose(ctx context.Context, opts Options, h Host) []Check {
 	d.podmanPrerequisites()
 	d.fromService("chrome-image")
 	d.firecrawl()
+	d.fromService("firecrawl-leftovers")
 	d.sshd()
 	d.cockpit()
 	d.caddy()
@@ -186,11 +187,13 @@ func (d *diagnosis) tools() {
 
 // layout says which side of the F-127 redesign the box is on. On the old
 // layout the service account owns the whole Lens home, so root checks none
-// of it: the service half does, as the service.
+// of it: the service half does, as the service. Releases install only on the
+// new layout, so an old box fails here until it is migrated, out of band.
 func (d *diagnosis) layout() {
 	d.add("layout", d.newLayout, "the Lens home is root's (new layout)",
 		"old layout: the Lens home belongs to the service account, so doctor checks it only as "+d.opts.User+
-			" and root runs nothing from it; migration to the new layout comes in a later release", true)
+			" and root runs nothing from it; updates refuse it until it is moved once, out of band, with the verified "+
+			"binary of a new release: lens migrate-layout --tag <tag> (docs/DEPLOYMENT.md, \"Migrating a box to the new layout\")", false)
 }
 
 // readRootFile reads a file in T: only when the trust check passes, without
@@ -453,7 +456,13 @@ func (d *diagnosis) podmanPrerequisites() {
 func (d *diagnosis) firecrawl() {
 	code, load := d.run("systemctl", "show", "--property=LoadState", "--value", "firecrawl.service")
 	if code == 0 && load == "loaded" {
-		d.add("firecrawl", false, "", "Firecrawl was removed from Lens; run `lens update` to retire the old stack", true)
+		// An old-layout box's update stops before any step; migration
+		// retires the stack there.
+		by := "lens update"
+		if !d.newLayout {
+			by = "lens migrate-layout (see lens update)"
+		}
+		d.add("firecrawl", false, "", "Firecrawl was removed from Lens; "+by+" retires the old stack", true)
 	}
 }
 

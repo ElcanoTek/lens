@@ -121,6 +121,12 @@ deployed_is() {
 [[ -d "$APP_DIR" ]]      || die "no existing install at $APP_DIR"
 lens_lock "$@"
 
+# A box lens migrate-layout is part way through is finished by --resume
+# alone: an update could prune or replace the release its journal names.
+if lens_migration_pending "$APP_DIR"; then
+  lens_migration_refusal "$APP_DIR" >&2
+  die "not updating a box lens migrate-layout is part way through"
+fi
 # The new layout (F-127 redesign): $APP_DIR is root's (root-trusted), and
 # root reaches the service's files only by running a process as the service.
 # First answer from bash (no verified binary yet); the staged binary confirms
@@ -133,6 +139,14 @@ case "$layout_rc" in
   1) ;;
   *) die "stopping before anything changes" ;;
 esac
+# An old-layout box (the home is the service's) is moved to the new layout
+# once, out of band, by lens migrate-layout: this release updates only
+# release folders. Before every other step, the up-to-date check included,
+# so an old box never runs a binary from its home as root here.
+if [[ "$NEW_LAYOUT" != 1 ]]; then
+  lens_migrate_procedure >&2
+  die "$APP_DIR is on the old layout; nothing changed. Migrate it as above."
+fi
 # Set only by this script, when the current release's copy hands the
 # install to the copy in the release it just staged.
 STAGED_ID="${LENS_UPDATE_STAGED:-}"

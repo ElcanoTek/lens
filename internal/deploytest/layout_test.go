@@ -170,29 +170,19 @@ func trustedScratch(t *testing.T) string {
 	})
 }
 
-// The verified binary and bash must agree about the layout. On the old
-// path (bash: a home the service owns) a staged binary that reads the home
-// as release folders stops the update before anything in the live tree, the
-// unit or the CLI changes, and before the service stops.
-func TestUpdateStopsWhenTheLayoutChecksDisagree(t *testing.T) {
+// A home the service owns is the old layout whatever it holds: one that
+// holds release folders (the service can make a current link itself) is
+// refused like any other old box, before a binary from it, or from a
+// staged release, runs and before the service stops.
+func TestUpdateRefusesAServiceOwnedHomeHoldingReleaseFolders(t *testing.T) {
 	b := newUpdateBox(t)
 	installedRelease(t, b.app)
 	r := b.run(t, "FAKE_TRUSTED=1")
-	if r.code == 0 || !strings.Contains(r.stderr, "the layout checks disagree about "+b.app+" (bash: old layout") {
-		t.Fatalf("exit %d:\n%s\n%s", r.code, r.stdout, r.stderr)
-	}
-	if exists(b.systemctlLog) && strings.Contains(readFile(t, b.systemctlLog), "stop") {
-		t.Fatalf("the service was stopped:\n%s", readFile(t, b.systemctlLog))
-	}
+	b.assertRefused(t, r)
 	if readFile(t, filepath.Join(b.app, "releases", "v2026.12.20.1", "bin", "lens")) != installedLens {
 		t.Fatal("the installed release changed")
 	}
 	b.assertPythonRelease(t)
-	// The same box, with a binary that agrees (FAKE_TRUSTED unset: not
-	// root-trusted), is not stopped by this check.
-	if r := b.run(t); strings.Contains(r.stderr, "the layout checks disagree") {
-		t.Fatalf("stopped without a disagreement:\n%s", r.stderr)
-	}
 }
 
 // Bootstrap's old path asks the verified binary the same question before

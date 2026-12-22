@@ -387,12 +387,16 @@ Deploy and maintain
                                 (skip fetch — useful after a manual rollback)
   lens rollback                 switch back to the previous release folder and restart
                                 (boxes with release folders)
+  lens migrate-layout --tag vYYYY.MM.DD.N | --resume
+                                move a box installed before release folders to them, once,
+                                from that release's verified binary (lens migrate-layout --help)
   lens doctor [--json] [--strict] [--public-url https://HOST]
                                 read-only diagnostics (including auth + runtime)
   lens host check|update|tools|upgrade [--yes] [--dry-run]
                                 packages, optional Node/npm/Go, stable Fedora
   lens env [show]               print /opt/lens/.env (secrets redacted)
-  lens env edit                 edit /opt/lens/.env in $EDITOR, then: lens restart
+  lens env edit [FILE]          edit /opt/lens/.env in $EDITOR, then: lens restart
+                                (FILE: /opt/lens/.env.shared, on boxes with release folders)
   lens config edit              edit /opt/lens/config.json in $EDITOR (boxes with release
                                 folders), then: lens restart
   lens tls status|reload|restart   Caddy controls (if installed)

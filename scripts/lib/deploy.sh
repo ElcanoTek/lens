@@ -217,6 +217,54 @@ lens_l2_installed() {
   [[ -f "$1/current/bin/lens" && -x "$1/current/bin/lens" ]]
 }
 
+# lens_migration_pending APP: true while lens migrate-layout has started on
+# APP and not finished: its journal (root's, beside the home, retired when
+# the migration ends) is there. Every release switch refuses then: only
+# migrate-layout --resume carries on from the journal, and an update or a
+# rollback in between could prune or replace the release it names.
+lens_migration_pending() {
+  local journal
+  journal="$(dirname -- "$1")/.lens-migrate/state.json"
+  [[ -e "$journal" || -L "$journal" ]]
+}
+
+# lens_migration_refusal APP: the message for a refused step.
+lens_migration_refusal() {
+  printf '%s\n' "lens migrate-layout has not finished on $1 (journal in $(dirname -- "$1")/.lens-migrate); nothing changed." \
+    "Finish it first: run the binary you migrated with again as root with --resume" \
+    "(./lens-linux-<arch> migrate-layout --resume, or lens migrate-layout --resume once lens --version names that release)."
+}
+
+# lens_migrate_procedure: what update.sh and bootstrap.sh print, and stop
+# with, on a box still on the old layout (a Lens home the service account
+# owns): releases from now on install only on the new layout, and the move is
+# made once, out of band, by the verified binary of the release it moves to
+# (lens migrate-layout, internal/migrate). The text is migrate.Procedure's;
+# TestMigrateProcedureMatchesTheGoText keeps them the same.
+lens_migrate_procedure() {
+  cat <<'PROCEDURE'
+This box is on the old layout: /opt/lens belongs to the lens service account.
+Releases from now on install only on the new layout, so it is migrated once,
+out of band. Until then do not run lens update, lens rebuild, lens doctor or
+bootstrap.sh on it: each of them runs /opt/lens/bin/lens as root.
+As root, in a new folder only root can enter (mkdir -m 0700 /root/lens-migrate):
+  1. Download lens-linux-<arch>, lens-linux-<arch>.sigstore.json, SHA256SUMS,
+     SHA256SUMS.sigstore.json and release.json from the release you migrate
+     to, and the cosign release that release's scripts/cosign.lock names.
+  2. Check cosign's sha256 against cosign.lock.
+  3. Verify the downloads: cosign verify-blob --bundle FILE.sigstore.json FILE
+     for SHA256SUMS and lens-linux-<arch> (identity
+     https://github.com/ElcanoTek/lens/.github/workflows/release.yml@refs/heads/main,
+     issuer https://token.actions.githubusercontent.com), then
+     sha256sum -c --ignore-missing SHA256SUMS (lens-linux-<arch> and
+     release.json must both say OK), and check release.json says "layout": 2.
+  4. chmod 0755 lens-linux-<arch> && ./lens-linux-<arch> migrate-layout --tag <that tag>
+If it stops, fix what it says and run the same binary again as root:
+  ./lens-linux-<arch> migrate-layout --resume
+See docs/DEPLOYMENT.md, "Migrating a box to the new layout".
+PROCEDURE
+}
+
 # lens_layout2_home APP_DIR: bash's answer, before a verified binary exists,
 # to whether APP_DIR is on the new layout (F-127 redesign: root's home,
 # root-trusted, with release folders). Exit 0 for the new layout, 1 for the
@@ -257,8 +305,7 @@ lens_layout2_home() {
     echo "$1 is root's and holds files but no bin/lens: a new-layout home whose" \
       "release is missing (an install that stopped part way). Move the home aside" \
       "and re-run bootstrap, after making sure every directory on its path is" \
-      "root's without group or other write; or give the home to the service" \
-      "account (chown -R) to keep the old layout" >&2
+      "root's without group or other write" >&2
     return 2
   fi
   [[ "$(stat -L -c %u -- "$1" 2>/dev/null)" == 0 ]] || return 1
@@ -270,8 +317,7 @@ lens_layout2_home() {
   fi
   echo "$1 is root's and has a release installed, but its path is not root-trusted" \
     "(every directory on the way must be root's, without group or other write" \
-    "or an ACL, and every symlink on the way root's); fix the path, or give the" \
-    "home to the service account (chown -R) to keep the old layout" >&2
+    "or an ACL, and every symlink on the way root's); fix the path" >&2
   return 2
 }
 
@@ -505,6 +551,21 @@ lens_count_authorized_keys() {
   printf '%s' "$count"
 }
 
+# lens_same_bytes A B: whether A and B hold the same bytes ("-" as A reads
+# stdin). sha256sum (coreutils), not cmp: a minimal RHEL has no diffutils,
+# and a missing cmp would read every file as changed. A file that cannot be
+# read is never the same.
+lens_same_bytes() {
+  local a b
+  if [[ "$1" == - ]]; then
+    a="$(sha256sum)" || return 1
+  else
+    a="$({ sha256sum < "$1"; } 2>/dev/null)" || return 1
+  fi
+  b="$({ sha256sum < "$2"; } 2>/dev/null)" || return 1
+  [[ -n "$a" && "$a" == "$b" ]]
+}
+
 # Bootstrap only: install /etc/ssh/sshd_config.d/01-no-password-login.conf
 # (passwords off, root by key only), check it with `sshd -t`, reload sshd.
 # LENS_KEEP_SSH_PASSWORDS=1 skips it. Silent without sshd or sshd_config.d;
@@ -519,7 +580,7 @@ lens_ssh_key_only() {
   local dir="${SSH_KEY_ONLY_ROOT:-}/etc/ssh/sshd_config.d"
   local conf="$dir/01-no-password-login.conf" keys tmp prev="" eff
   command -v sshd >/dev/null 2>&1 && [[ -d "$dir" ]] || return 0
-  if [[ -f "$conf" ]] && printf '%s\n' "$SSH_KEY_ONLY_CONF" | cmp -s - "$conf"; then
+  if [[ -f "$conf" ]] && printf '%s\n' "$SSH_KEY_ONLY_CONF" | lens_same_bytes - "$conf"; then
     return 0
   fi
   keys="$(lens_count_authorized_keys)"

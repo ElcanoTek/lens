@@ -133,8 +133,10 @@ func TestRootHalfLeavesTheOldLayoutHomeAlone(t *testing.T) {
 			t.Errorf("root half looked at %s inside the old-layout home", p)
 		}
 	}
-	if c := checks["layout"]; c.Status != StatusWarn {
-		t.Errorf("layout = %+v", c)
+	// An old-layout box can no longer be updated: doctor fails it and points
+	// at the out-of-band migration.
+	if c := checks["layout"]; c.Status != StatusFail || !strings.Contains(c.Detail, "lens migrate-layout") {
+		t.Errorf("layout = %+v, want a failure naming lens migrate-layout", c)
 	}
 	for _, c := range checks {
 		if strings.Contains(c.Detail, app) {

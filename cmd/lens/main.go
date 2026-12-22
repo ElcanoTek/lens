@@ -17,6 +17,7 @@ import (
 	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/doctor"
 	"github.com/ElcanoTek/lens/internal/dotenv"
+	"github.com/ElcanoTek/lens/internal/migrate"
 	"github.com/ElcanoTek/lens/internal/opscli"
 	"github.com/ElcanoTek/lens/internal/pipeline"
 	"github.com/ElcanoTek/lens/internal/submit"
@@ -115,6 +116,12 @@ func run(args []string) int {
 
 	case "internal":
 		return internalMain(rest)
+
+	case "migrate-layout":
+		// The one-time move of an old-layout box to the new layout
+		// (internal/migrate): root only, from a verified release binary,
+		// never reading .env into its own environment.
+		return migrate.Main(rest, os.Stdout, os.Stderr, opscli.WriteRootConfig)
 
 	case "doctor", "start", "stop", "restart", "status", "logs", "update", "rebuild", "rollback", "host", "env", "config", "tls":
 		return opscli.Main(cmd, rest)
@@ -247,6 +254,17 @@ func serviceCommand(cmd string, args []string) int {
 //	    make the service's empty top-level folders in a new-layout home.
 //	lens internal podman --app-dir DIR [--user USER] -- ARGS...
 //	    podman ARGS as the service, through the runner.
+//	lens internal firecrawl --app-dir DIR [--user USER]
+//	    remove what the retired Firecrawl stack left in the service's
+//	    Podman storage: runs firecrawl-service as the service, through the
+//	    runner (internalfirecrawl.go).
+//	lens internal firecrawl-service
+//	    its service half; refused as root.
+//	lens internal export-config [--] FILE
+//	lens internal copy-legacy-cli --from DIR --to DIR
+//	lens internal service-modes --home DIR
+//	    lens migrate-layout's service-side steps, started as the service by
+//	    the runner (internallegacy.go); refused as root.
 //
 //	lens internal check-trusted [--] PATH...
 //	lens internal check-trusted-tree [--] PATH...
@@ -291,6 +309,16 @@ func internalMain(args []string) int {
 			return realHomeDeps().serviceDirsMain(rest)
 		case "podman":
 			return realHomeDeps().podmanMain(rest)
+		case "firecrawl":
+			return realHomeDeps().firecrawlMain(rest)
+		case "firecrawl-service":
+			return firecrawlServiceMain(rest, os.Stdout, os.Stderr)
+		case "export-config":
+			return exportConfigMain(rest, os.Stdout, os.Stderr)
+		case "copy-legacy-cli":
+			return copyLegacyCLIMain(rest, os.Stdout, os.Stderr)
+		case "service-modes":
+			return serviceModesMain(rest, os.Stdout, os.Stderr)
 		}
 	}
 	const usage = "usage: lens internal check-trusted|check-trusted-tree [--] PATH..."
