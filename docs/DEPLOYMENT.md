@@ -972,7 +972,11 @@ What it does, in order (each step is recorded in a root-only journal,
    `/var/lib/lens` that is a directory or symbolic link the service does not
    own (step 8, below). Leftovers of an earlier attempt
    are removed when they are root's all the way down, and refused otherwise.
-2. **Stop and clear the service account**: `lens.service`, `firecrawl.service`,
+2. **Stop and clear the service account**: the legacy `lens.service` in
+   `/etc/systemd/system` saved into the journal, disabled (so no boot-time
+   link survives to start Lens before step 10 enables it, healthy; a unit
+   installed with `systemctl link` keeps one through the unmask otherwise)
+   and removed; `lens.service`, `firecrawl.service`,
    `crond`, `atd` and `user@<uid>` masked and stopped (crond and atd are
    restarted at the end), linger off (on every run, `--resume` included,
    even when it was off at the start), its sessions ended, every process of it

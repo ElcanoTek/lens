@@ -16,7 +16,7 @@
 //     service account exists, and the new home is built beside the old one
 //     (/opt/.lens-new-XXXXXX: one sealed layout-2 release, current, bin) with
 //     a fresh root-only clone beside the old clone. Then the journal.
-//  2. Stop and clear: the legacy unit is saved and removed, lens.service,
+//  2. Stop and clear: the legacy unit is saved, disabled and removed, lens.service,
 //     the service's user manager, crond, atd (and an old firecrawl.service)
 //     are masked and stopped, linger is turned off, the service's crontab
 //     and at jobs are retired, its session ended, every process of it and
@@ -1005,8 +1005,9 @@ func (m *Migrator) stopAndClear() error {
 	return m.store.save(m.j)
 }
 
-// saveEtcUnit copies /etc/systemd/system/NAME into the journal directory and
-// removes it; a mask (a link to /dev/null) is left. /etc is root's (T).
+// saveEtcUnit copies /etc/systemd/system/NAME into the journal directory,
+// disables lens.service (its .wants links), and removes the file; a mask (a
+// link to /dev/null) is left. /etc is root's (T).
 func (m *Migrator) saveEtcUnit(name string) error {
 	path := filepath.Join(m.o.EtcUnitDir, name)
 	fi, err := os.Lstat(path)
@@ -1053,7 +1054,20 @@ func (m *Migrator) saveEtcUnit(name string) error {
 		return err
 	}
 	m.h.Crash("saved " + name)
-	if err := os.Remove(path); err != nil {
+	if name == lensUnit {
+		// Its .wants links go while the legacy unit is still there (a
+		// masked unit is ignored by disable): the mask hides them, but step
+		// 10's unmask leaves one that does not point at this path (a unit
+		// installed with systemctl link), and a power loss before Lens is
+		// healthy would then start it at boot with the journal pending.
+		// Step 10 enables lens.service once it is healthy. For a linked
+		// unit, disable removes the link here too.
+		if _, err := m.h.Systemctl("disable", "--", name); err != nil {
+			return fmt.Errorf("could not disable %s: %w", name, err)
+		}
+		m.h.Crash("disabled " + name)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return syncDir(m.o.EtcUnitDir)

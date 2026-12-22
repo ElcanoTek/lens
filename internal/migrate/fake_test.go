@@ -133,6 +133,23 @@ func (h *fakeHost) Systemctl(args ...string) (string, error) {
 	case "enable":
 		h.unit(name).enabled = true
 		return "", nil
+	case "disable":
+		// As systemd 252 does: a masked unit is ignored (exit 0, its
+		// .wants links kept), a unit with no file fails, and a linked unit
+		// loses its link in /etc as well as its .wants links.
+		link := filepath.Join(h.fx.o.EtcUnitDir, name)
+		fi, err := os.Lstat(link)
+		if err != nil {
+			return "", fmt.Errorf("unit file %s does not exist", name)
+		}
+		if target, _ := os.Readlink(link); target == "/dev/null" {
+			return "", nil
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(link)
+		}
+		h.unit(name).enabled = false
+		return "", nil
 	case "start":
 		u := h.unit(name)
 		if u.masked {
@@ -2095,6 +2112,57 @@ func TestMigrateInterruptedWhileLensStartsMasksItAgain(t *testing.T) {
 			}
 			fx.mustRun(true)
 			fx.checkMigrated()
+		})
+	}
+}
+
+// TestMigrateLosingPowerWhileLensStartsLeavesItOffAtBoot: a power loss or
+// kill -9 while step 10 waits for Lens's health check runs no handler, so
+// lens.service is left unmasked. Step 2 disabled the legacy unit before
+// masking it, so no .wants link is left to start it at boot (unmask removes
+// one pointing at the masked path, but not one a unit installed with
+// systemctl link has, as systemd 252 does), and resume finishes.
+func TestMigrateLosingPowerWhileLensStartsLeavesItOffAtBoot(t *testing.T) {
+	for _, linked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("linked=%v", linked), func(t *testing.T) {
+			fx := newFixture(t)
+			if linked {
+				etc := filepath.Join(fx.o.EtcUnitDir, lensUnit)
+				elsewhere := fx.path("srv", "lens.service")
+				fx.write(elsewhere, readString(t, etc), 0o644)
+				if err := os.Remove(etc); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(elsewhere, etc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fx.host.onHealth = func() {
+				fx.host.onHealth = nil
+				panic(crashed{"waiting for health"})
+			}
+			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at waiting for health") {
+				t.Fatalf("err = %v", err)
+			}
+			if !slices.Contains(fx.host.log, "systemctl disable -- "+lensUnit) {
+				t.Errorf("lens.service was not disabled: %v", fx.host.log)
+			}
+			fx.host.reboot()
+			if fx.host.units[lensUnit].active {
+				t.Fatal("lens.service came up at boot before the migration finished")
+			}
+			if _, err := os.Stat(fx.path("opt", ".lens-migrate", JournalName)); err != nil {
+				t.Fatal("the journal is gone")
+			}
+			fx.mustRun(true)
+			if !linked {
+				fx.checkMigrated() // which expects a saved copy, not a link
+			} else if !fx.host.units[lensUnit].active {
+				t.Error("lens.service is not running after the migration")
+			}
+			if !fx.host.units[lensUnit].enabled {
+				t.Error("lens.service is not enabled after the migration")
+			}
 		})
 	}
 }
