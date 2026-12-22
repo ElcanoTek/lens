@@ -513,3 +513,116 @@ func (b updateBox) caddyfile() string { return filepath.Join(b.dir, "caddy", "Ca
 // caddyState is where the systemctl stub keeps the state Caddy's last
 // restart left it in (outside the Caddyfile's directory).
 func (b updateBox) caddyState() string { return filepath.Join(b.dir, "caddy-state") }
+
+// Every box in production runs a Go release on the old layout, and its next
+// `lens update` runs THAT release's update.sh (testdata/go-release is
+// v2026.12.22.2's update.sh, version.sh and lib/, verbatim: the last release
+// before migrate-layout). By default it resolves the latest release, verifies
+// its signed manifest, checks the tag out and, seeing update.sh changed,
+// re-execs the new script (LENS_UPDATE_REEXEC=1); with --from-source it
+// fast-forwards the default branch and re-execs it in rebuild-only mode.
+// Either way the new script finds the old layout and stops before any step
+// with the out-of-band migration: the live release, its service, unit, CLI
+// and data stay untouched. The old script runs here as the test's user
+// through its own LENS_UPDATE_TEST_NONROOT hook, so this needs no root.
+func TestGoEraUpdateReexecsIntoTheOldLayoutRefusal(t *testing.T) {
+	requireTools(t, "curl", "sha256sum", "awk")
+	const oldTag, newTag = "v2026.12.22.2", "v2026.12.22.3"
+	for _, tc := range []struct {
+		name, reexec string
+		kv           []string
+	}{
+		{"signed release", "update.sh changed in this release — re-executing the verified release script", []string{"LENS_FROM_SOURCE=0"}},
+		{"from source", "update.sh changed in this update — re-executing the new version", []string{"LENS_FROM_SOURCE=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newUpdateBox(t)
+			f := newReleaseFixture(t, newTag, strings.Repeat("0", 40))
+			cosignLock := readFile(t, filepath.Join(f.root, "scripts/cosign.lock"))
+			gitIn := func(dir string, args ...string) string {
+				t.Helper()
+				cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v: %v\n%s", args, err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			// The checkout's history: the Go release the box runs (its
+			// scripts from testdata/go-release), then this release on top.
+			// Both pin the fixture's cosign, as both pin the real one.
+			work := filepath.Join(b.dir, "work")
+			if err := os.Rename(b.src, work); err != nil {
+				t.Fatal(err)
+			}
+			newTree := gitIn(work, "rev-parse", "HEAD")
+			for rel, from := range map[string]string{
+				"scripts/update.sh": "update.sh", "scripts/version.sh": "version.sh", "scripts/lib/deploy.sh": "lib/deploy.sh",
+				"scripts/lib/release.sh": "lib/release.sh", "scripts/lib/layout2.sh": "lib/layout2.sh",
+				"scripts/lib/caddy-site.sh": "lib/caddy-site.sh",
+			} {
+				write(t, filepath.Join(work, rel), readFile(t, filepath.Join(repo(t), "internal/deploytest/testdata/go-release", from)), 0o755)
+			}
+			write(t, filepath.Join(work, "scripts/cosign.lock"), cosignLock, 0o644)
+			gitIn(work, "add", "-A")
+			gitIn(work, "commit", "-q", "--amend", "-m", "go release "+oldTag)
+			oldRev := gitIn(work, "rev-parse", "HEAD")
+			gitIn(work, "tag", oldTag)
+			gitIn(work, "read-tree", "-u", "--reset", newTree)
+			write(t, filepath.Join(work, "scripts/cosign.lock"), cosignLock, 0o644)
+			gitIn(work, "add", "-A")
+			gitIn(work, "commit", "-q", "-m", "this release "+newTag)
+			newRev := gitIn(work, "rev-parse", "HEAD")
+			gitIn(work, "tag", newTag)
+			origin := filepath.Join(b.dir, "origin.git")
+			if out, err := exec.Command("git", "clone", "-q", "--bare", work, origin).CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+			if out, err := exec.Command("git", "clone", "-q", origin, b.src).CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+			// As its last signed update left it: the clone detached at the
+			// tag the box runs, and the live tree that release's.
+			gitIn(b.src, "checkout", "-q", "--detach", oldTag)
+			if _, err := os.Stat(filepath.Join(b.src, "deploy/layout")); err == nil {
+				t.Fatal("the Go release in the fixture carries the layout-2 marker")
+			}
+			bin := "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'lens " + strings.TrimPrefix(oldTag, "v") + " (" + oldRev + ")'; exit 0; }\n" +
+				"echo \"$*\" >> " + filepath.Join(b.dir, "ran") + "\n"
+			write(t, filepath.Join(b.app, "bin/lens"), bin, 0o755)
+			write(t, filepath.Join(b.app, ".deployed-revision"), oldRev+"\n", 0o644)
+			giveOldHomeToService(t, b.app)
+			f.update(func(f *releaseFixture) { f.commit, f.layout = newRev, 2 })
+			// The real curl, for the release fixture; nothing reaches /health.
+			realCurl, err := exec.LookPath("curl")
+			if err != nil {
+				t.Skip("needs curl")
+			}
+			stub(t, b.stubs, "curl", `case "$*" in *127.0.0.1:8808/health*) echo "health checked" >&2; exit 1 ;; esac
+exec "`+realCurl+`" "$@"`)
+
+			// As `sudo lens update` starts it: no re-exec variables, no lock
+			// held, the old script's own deploy lock and fetch.
+			kv := append(f.env(), "LENS_UPDATE_NO_PULL=", "LENS_UPDATE_BASE_SHA=", "LENS_DEPLOY_LOCKED=",
+				"LENS_DEPLOY_TMP="+filepath.Join(b.dir, "deploy-tmp"))
+			r := b.run(t, append(kv, tc.kv...)...)
+			if !strings.Contains(r.stderr, tc.reexec) {
+				t.Fatalf("the Go-era script did not re-exec the new one (%d):\n%s\n%s", r.code, r.stdout, r.stderr)
+			}
+			b.assertRefused(t, r)
+			if exists(filepath.Join(b.dir, "ran")) {
+				t.Fatalf("the live bin/lens ran: %s", readFile(t, filepath.Join(b.dir, "ran")))
+			}
+			if got := readFile(t, filepath.Join(b.app, "bin/lens")); got != bin {
+				t.Fatal("the live bin/lens changed")
+			}
+			if got := strings.TrimSpace(readFile(t, filepath.Join(b.app, ".deployed-revision"))); got != oldRev {
+				t.Fatalf(".deployed-revision moved to %s", got)
+			}
+			if got := gitIn(b.src, "rev-parse", "HEAD"); got != newRev {
+				t.Fatalf("the clone is at %s, want this release's %s", got, newRev)
+			}
+			b.assertState(t)
+		})
+	}
+}

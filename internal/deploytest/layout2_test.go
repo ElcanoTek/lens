@@ -5,6 +5,7 @@ package deploytest
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/ElcanoTek/lens/internal/runner"
 	"github.com/ElcanoTek/lens/internal/runner/runnertest"
 )
 
@@ -26,7 +28,9 @@ import (
 // trust, seal, verify, env and service-dir questions. Each release's bin/lens
 // is l2Lens: it reports the commit it was built from and hands every other
 // verb but migrate-access-db, podman and firecrawl (logged and skipped: they run as the
-// service through the runner, which has its own tests) to the real binary.
+// service through the runner, which has its own tests; with
+// LENS_TEST_REAL_PODMAN=1 podman and firecrawl go to the real binary too)
+// to the real binary.
 // Two test hooks act only in the release built from the commit they name:
 // LENS_TEST_VERSION_FAILS makes --version print its line and exit 1, and
 // LENS_TEST_DISTRUST makes check-trusted refuse.
@@ -45,7 +49,11 @@ case "$1" in
         exec "@REAL@" "$@" ;;
       check-trusted-tree) [ -z "${TRUST_LOG:-}" ] || echo "$*" >> "$TRUST_LOG"; exec "@REAL@" "$@" ;;
       migrate-access-db) shift 2; echo "migrate $*" >> "$MIGRATE_LOG" ;;
-      podman|firecrawl) v="$2"; shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "$v $* (.local: $l)" >> "$MIGRATE_LOG"
+      podman|firecrawl)
+        # LENS_TEST_REAL_PODMAN: the real verb, run as the service through
+        # the runner (TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner).
+        if [ "${LENS_TEST_REAL_PODMAN:-}" = 1 ]; then echo "$2 (real)" >> "$MIGRATE_LOG"; exec "@REAL@" "$@"; fi
+        v="$2"; shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "$v $* (.local: $l)" >> "$MIGRATE_LOG"
         # LENS_TEST_FIRECRAWL answers firecrawl as the real verb does when
         # it removed something, could not list, or could not remove all.
         if [ "$v" = firecrawl ]; then
@@ -478,6 +486,43 @@ func (b *l2Box) assertOn(t *testing.T, id, commit string) {
 	}
 }
 
+// rootDoctor runs the real binary's lens doctor as root against the box and
+// returns its checks by name. Only the root half's checks of what root
+// installed (rootHalfInstallChecks) say anything here: the rest ask the host
+// (sshd, dnf, caddy) or the service half, which the runner starts only from
+// an installed binary, never this scratch copy.
+func (b *l2Box) rootDoctor(t *testing.T) map[string]string {
+	t.Helper()
+	r := runCmd(t, []string{b.real, "doctor", "--json"}, env(b.env("LENS_APP_DIR="+b.app)...))
+	var report struct {
+		Checks []struct{ Name, Status, Detail string } `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &report); err != nil {
+		t.Fatalf("lens doctor --json (%d): %v\n%s\n%s", r.code, err, r.stdout, r.stderr)
+	}
+	checks := map[string]string{}
+	for _, c := range report.Checks {
+		checks[c.Name] = c.Status + ": " + c.Detail
+	}
+	return checks
+}
+
+// rootHalfInstallChecks are doctor's root-half checks of what a
+// release-folder install puts in root's tree: the layout, the release
+// binary and the assets it carries, and root's .env and config.json.
+var rootHalfInstallChecks = []string{"layout", "binary", "assets", "env-permissions", "config-permissions"}
+
+// assertDoctorRootHalf fails unless every root-half install check is ok.
+func (b *l2Box) assertDoctorRootHalf(t *testing.T, after string) {
+	t.Helper()
+	checks := b.rootDoctor(t)
+	for _, name := range rootHalfInstallChecks {
+		if got, ok := checks[name]; !ok || !strings.HasPrefix(got, "ok: ") {
+			t.Errorf("after %s doctor's %s check is %q, want ok", after, name, got)
+		}
+	}
+}
+
 // A fresh install from a checkout marked layout 2: bootstrap makes the
 // root-only clone first (by git clone, as root), re-runs from it, and
 // installs root's home with one sealed release current; the unit, CLI and
@@ -501,6 +546,19 @@ func TestBootstrapInstallsReleaseFolders(t *testing.T) {
 		t.Error("a fresh install has a previous release")
 	}
 	b.assertMigrateCalls(t, "bootstrap")
+	// Doctor's root half passes what bootstrap installed, and is no
+	// rubber stamp: a .env other accounts can read fails it.
+	b.assertDoctorRootHalf(t, "bootstrap")
+	envFile := filepath.Join(b.app, ".env")
+	if err := os.Chmod(envFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.rootDoctor(t)["env-permissions"]; !strings.HasPrefix(got, "fail: ") {
+		t.Errorf("doctor passed a world-readable .env: %q", got)
+	}
+	if err := os.Chmod(envFile, 0o640); err != nil {
+		t.Fatal(err)
+	}
 	if log := readFile(t, b.systemctlLog); !strings.Contains(log, "enable lens.service\nstart lens.service") {
 		t.Errorf("the service was not enabled and started:\n%s", log)
 	}
@@ -521,6 +579,8 @@ func TestBootstrapInstallsReleaseFolders(t *testing.T) {
 	// A from-source re-run builds the tip of origin's default branch, as a
 	// fresh clone would, never what the clone was left on.
 	b.assertOn(t, b.link(t, "current"), sha2)
+
+	b.assertDoctorRootHalf(t, "a bootstrap re-run")
 
 	// A re-run from another checkout with a clone someone else can write
 	// into: the clone is retired, never used, and a fresh one made.
@@ -697,6 +757,165 @@ func TestUpdateMakesTheServiceFoldersBeforePodman(t *testing.T) {
 			t.Errorf("podman ran before the service's folders existed: %s", c)
 		}
 	}
+}
+
+// Podman through the runner end to end, with the real podman: bootstrap and
+// update run lens_l2_podman with deep scrapes on, and every podman call
+// (lens internal podman, lens internal firecrawl) runs as the service,
+// HOME the Lens home, in the service's own rootless storage. Bootstrap finds
+// no deep-scrape image and cannot pull one (a local name no registry
+// serves), and says so without failing; once an image is in the service's
+// storage, the update finds it there and pulls nothing. Root's own podman
+// storage never sees the image, and nothing root owns appears in the
+// service's folders. Needs root and a rootless podman that works for the
+// service account (LENS_TEST_REQUIRE_PODMAN=1 makes its absence a failure).
+func TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner(t *testing.T) {
+	b := newL2Box(t)
+	unavailable := b.realPodman(t)
+	const image = "localhost/lens-deploytest:runner"
+	kv := []string{"LENS_TEST_REAL_PODMAN=1", "LENS_DEEP_SCRAPE_IMAGE=" + image,
+		"LENS_BOOTSTRAP_SKIP_DEEP=0", "LENS_UPDATE_SKIP_DEEP=0"}
+
+	r := b.bootstrap(t, b.origin, kv...)
+	mustOK(t, "bootstrap with deep scrapes", r)
+	// Whether rootless podman works for the service here at all, through
+	// the runner, in the home bootstrap made.
+	if p := runCmd(t, []string{b.real, "internal", "podman", "--app-dir", b.app, "--user", b.user, "--", "info"}, env(b.env()...)); p.code != 0 {
+		unavailable("rootless podman does not work for %s here (exit %d):\n%s", b.user, p.code, p.stderr)
+	}
+	if !strings.Contains(r.stdout, "pre-pulling "+image) || !strings.Contains(r.stderr, "could not pre-pull "+image) {
+		t.Fatalf("bootstrap did not look for the image as the service and warn it could not pull it:\n%s\n%s", r.stdout, r.stderr)
+	}
+	for _, verb := range []string{"podman (real)", "firecrawl (real)"} {
+		if !strings.Contains(readFile(t, b.migrateLog), verb) {
+			t.Fatalf("bootstrap never ran lens internal %s:\n%s", verb, readFile(t, b.migrateLog))
+		}
+	}
+
+	// An image in the service's storage, put there through the runner.
+	rootfs := filepath.Join(b.dir, "image", "rootfs.tar")
+	if err := os.MkdirAll(filepath.Dir(rootfs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(b.dir, "image", "tree", "hello"), "hello\n", 0o644)
+	if out, err := exec.Command("tar", "-C", filepath.Join(b.dir, "image", "tree"), "-cf", rootfs, ".").CombinedOutput(); err != nil {
+		t.Fatalf("tar: %v\n%s", err, out)
+	}
+	if err := os.Chmod(rootfs, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, "podman import as the service", runCmd(t, []string{b.real, "internal", "podman", "--app-dir", b.app, "--user", b.user, "--",
+		"import", rootfs, image}, env(b.env()...)))
+
+	sha2 := b.commit(t, "release 2")
+	r = b.update(t, kv...)
+	mustOK(t, "update with deep scrapes", r)
+	if strings.Contains(r.stdout, "pre-pulling") || strings.Contains(r.stderr, "pull") {
+		t.Fatalf("the update did not find the image in the service's storage:\n%s\n%s", r.stdout, r.stderr)
+	}
+	b.assertOn(t, b.link(t, "current"), sha2)
+
+	// The image is the service's, not root's.
+	if out, err := exec.Command(runner.PodmanPath, "image", "exists", image).CombinedOutput(); err == nil {
+		t.Fatalf("root's podman storage holds %s: the import did not run as the service\n%s", image, out)
+	}
+	storage := filepath.Join(b.app, ".local", "share", "containers", "storage")
+	if _, err := os.Stat(storage); err != nil {
+		t.Fatalf("no rootless storage in the service's .local: %v", err)
+	}
+	for _, d := range []string{".local", ".config", ".cache"} {
+		err := filepath.WalkDir(filepath.Join(b.app, d), func(p string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			var st syscall.Stat_t
+			if err := syscall.Lstat(p, &st); err != nil {
+				return err
+			}
+			if st.Uid == 0 {
+				t.Errorf("%s is root's, in the service's %s", p, d)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// realPodman readies the box for the real podman, as the host would be:
+// the podman stub goes, the service account gets subordinate ids (as
+// lens_l2_podman gives it when it has none), and /run/user/<uid>, which
+// systemd-logind makes when the service's user manager starts (the
+// systemctl stub does not), is made here. It skips, or with LENS_TEST_REQUIRE_PODMAN=1 fails, when
+// /usr/bin/podman is missing or rootless podman does not work for the
+// service. Cleanup stops the service's pause process and puts the runtime
+// folder and /etc/subuid and /etc/subgid back. It returns how to give up
+// when a later probe finds rootless podman unusable.
+func (b *l2Box) realPodman(t *testing.T) func(format string, args ...any) {
+	t.Helper()
+	unavailable := func(format string, args ...any) {
+		t.Helper()
+		if os.Getenv("LENS_TEST_REQUIRE_PODMAN") == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
+	if _, err := os.Stat(runner.PodmanPath); err != nil {
+		unavailable("needs %s: %v", runner.PodmanPath, err)
+	}
+	requireTools(t, "tar", "usermod")
+	if err := os.Remove(filepath.Join(b.stubs, "podman")); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"/etc/subuid", "/etc/subgid"} {
+		saved, err := os.ReadFile(f)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		missing := os.IsNotExist(err)
+		t.Cleanup(func() {
+			if missing {
+				_ = os.Remove(f)
+			} else {
+				_ = os.WriteFile(f, saved, 0o644)
+			}
+		})
+	}
+	u, err := user.Lookup(b.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, _ := strconv.Atoi(u.Uid)
+	runtime := "/run/user/" + u.Uid
+	if _, err := os.Lstat(runtime); err == nil {
+		unavailable("%s already exists; this test makes and removes its own", runtime)
+	}
+	if err := os.MkdirAll(filepath.Dir(runtime), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(runtime, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(runtime, uid, b.gid); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// Rootless podman leaves a pause process holding the service's
+		// user namespace; it records its pid in the runtime folder.
+		if raw, err := os.ReadFile(filepath.Join(runtime, "libpod", "tmp", "pause.pid")); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 1 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		_ = os.RemoveAll(runtime)
+	})
+	if !strings.Contains(readFileOr("/etc/subuid"), b.user+":") {
+		if out, err := exec.Command("usermod", "--add-subuids", "200000-265535", "--add-subgids", "200000-265535", b.user).CombinedOutput(); err != nil {
+			unavailable("usermod --add-subuids for %s: %v\n%s", b.user, err, out)
+		}
+	}
+	return unavailable
 }
 
 // The Firecrawl cleanup on update only ever warns: a cleanup that removed
