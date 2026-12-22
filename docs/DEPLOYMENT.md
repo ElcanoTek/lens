@@ -973,12 +973,17 @@ What it does, in order (each step is recorded in a root-only journal,
    own (step 8, below). Leftovers of an earlier attempt
    are removed when they are root's all the way down, and refused otherwise.
 2. **Stop and clear the service account**: the legacy `lens.service` in
-   `/etc/systemd/system` saved into the journal, disabled (so no boot-time
-   link survives to start Lens before step 10 enables it, healthy; a unit
-   installed with `systemctl link` keeps one through the unmask otherwise)
-   and removed; `lens.service`, `firecrawl.service`,
+   `/etc/systemd/system` saved into the journal and removed;
+   `lens.service`, `firecrawl.service`,
    `crond`, `atd` and `user@<uid>` masked and stopped (crond and atd are
-   restarted at the end), linger off (on every run, `--resume` included,
+   restarted at the end), then `lens.service`'s boot links
+   (`/etc/systemd/system/*.wants`, `*.requires`, `*.upholds`) removed by
+   name, so a power loss before step 10 finds Lens healthy and enables it
+   never starts it at boot, wherever the old unit file was. Root removes
+   them as links in its own folders and never runs `systemctl disable` on
+   the old unit, which would parse a file a link may lead into the
+   service's tree; anything by that name there that is not a link stops the
+   migration to be looked at. Linger off (on every run, `--resume` included,
    even when it was off at the start), its sessions ended, every process of it
    and of its subuid range killed, its FUSE mounts under the home detached,
    and only then, with nothing of it left to run `crontab` or `at`, the
@@ -1023,7 +1028,9 @@ What it does, in order (each step is recorded in a root-only journal,
    or `.cache/` when it was in one of the folders step 5 carried, else from
    the legacy home; the message names the path), write `.env` with the setting pointing there
    (`sudo lens env edit`), then resume. A file you
-   write there is never rewritten, but resume holds it to what step 6 writes:
+   write there is never rewritten, but resume holds it to what step 6 writes
+   (a link or other non-file there is moved aside with the `sudo mv` resume
+   prints, and step 6 then writes it from the old home's):
    it must be root's, in group `lens`, `0640` with one link (as `lens env
    edit`, `lens env set` and `lens config edit` write it); a `.env` or
    `.env.shared` must start without a byte-order mark, parse, set only the

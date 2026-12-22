@@ -16,9 +16,10 @@
 //     service account exists, and the new home is built beside the old one
 //     (/opt/.lens-new-XXXXXX: one sealed layout-2 release, current, bin) with
 //     a fresh root-only clone beside the old clone. Then the journal.
-//  2. Stop and clear: the legacy unit is saved, disabled and removed, lens.service,
+//  2. Stop and clear: the legacy unit is saved and removed, lens.service,
 //     the service's user manager, crond, atd (and an old firecrawl.service)
-//     are masked and stopped, linger is turned off, the service's crontab
+//     are masked and stopped, lens.service's boot links removed by name,
+//     linger is turned off, the service's crontab
 //     and at jobs are retired, its session ended, every process of it and
 //     its subordinate uids killed, and their FUSE mounts detached. Masks
 //     survive a reboot; resume does all of it again first.
@@ -967,6 +968,12 @@ func (m *Migrator) stopAndClear() error {
 			return fmt.Errorf("%s is still %s after systemctl stop", u.Name, now.Active)
 		}
 	}
+	// Stopped and masked: now its boot links go, so step 10's unmask leaves
+	// nothing to start it at boot before it is healthy.
+	if err := m.unlinkEnablement(lensUnit); err != nil {
+		return err
+	}
+	m.h.Crash("unlinked " + lensUnit)
 	// Linger off whenever it is on now, not only when the journal says it
 	// was at the first run: one turned on since then would start the
 	// service's user manager again. Step 10 restores the journal's value.
@@ -1005,9 +1012,58 @@ func (m *Migrator) stopAndClear() error {
 	return m.store.save(m.j)
 }
 
-// saveEtcUnit copies /etc/systemd/system/NAME into the journal directory,
-// disables lens.service (its .wants links), and removes the file; a mask (a
-// link to /dev/null) is left. /etc is root's (T).
+// unlinkEnablement removes what starts NAME at boot: its links in
+// /etc/systemd/system/*.wants, *.requires and *.upholds (systemctl enable's
+// links, wherever the unit file is: /etc, /usr/lib, /usr/local/lib, or
+// linked in from elsewhere). The mask hides them, but step 10 unmasks
+// lens.service before it is healthy, and unmask removes only links that
+// point at the masked path, so one left would start Lens at boot after a
+// power loss there, with the journal pending; step 10 enables lens.service
+// once it is healthy. They are removed by name, as links in root's own
+// folders, never through systemctl disable, which parses the unit file
+// (on the old layout a link may lead to a file of the service's, whose
+// [Install] Also= would name other units to disable, or a FIFO or FUSE file
+// that never answers). Anything else by that name there is refused. It runs
+// in step 2, which every --resume before step 10 is done runs again, so the
+// link a resumed step 10's own enable left is gone before it unmasks too.
+func (m *Migrator) unlinkEnablement(name string) error {
+	var dirs []string
+	for _, kind := range []string{"wants", "requires", "upholds"} {
+		found, err := filepath.Glob(filepath.Join(m.o.EtcUnitDir, "*."+kind))
+		if err != nil {
+			return err
+		}
+		dirs = append(dirs, found...)
+	}
+	for _, dir := range dirs {
+		di, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		link := filepath.Join(dir, name)
+		fi, err := os.Lstat(link)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !di.IsDir() || fi.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("%s is not a link in a folder of /etc/systemd/system's; look at it by hand "+
+				"(systemd would start %s at boot through it)", link, name)
+		}
+		if err := os.Remove(link); err != nil {
+			return err
+		}
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// saveEtcUnit copies /etc/systemd/system/NAME into the journal directory and
+// removes it; a mask (a link to /dev/null) is left. /etc is root's (T).
 func (m *Migrator) saveEtcUnit(name string) error {
 	path := filepath.Join(m.o.EtcUnitDir, name)
 	fi, err := os.Lstat(path)
@@ -1054,20 +1110,7 @@ func (m *Migrator) saveEtcUnit(name string) error {
 		return err
 	}
 	m.h.Crash("saved " + name)
-	if name == lensUnit {
-		// Its .wants links go while the legacy unit is still there (a
-		// masked unit is ignored by disable): the mask hides them, but step
-		// 10's unmask leaves one that does not point at this path (a unit
-		// installed with systemctl link), and a power loss before Lens is
-		// healthy would then start it at boot with the journal pending.
-		// Step 10 enables lens.service once it is healthy. For a linked
-		// unit, disable removes the link here too.
-		if _, err := m.h.Systemctl("disable", "--", name); err != nil {
-			return fmt.Errorf("could not disable %s: %w", name, err)
-		}
-		m.h.Crash("disabled " + name)
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(path); err != nil {
 		return err
 	}
 	return syncDir(m.o.EtcUnitDir)
@@ -1578,7 +1621,14 @@ func (m *Migrator) checkWrittenOwner(dst, how string) error {
 	if err := unix.Lstat(dst, &st); err != nil {
 		return err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() || st.Gid != m.acct.GID ||
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		// lens env edit and lens config edit refuse a link (and read
+		// nothing else but a file), so it is moved aside; step 6 then
+		// writes the file from the old home's, as on a first run.
+		return fmt.Errorf("%s is not a file (a link, folder or other special file), which migration does not write; "+
+			"move it aside with: sudo mv -- %s %s.aside, then run migrate-layout --resume", dst, dst, dst)
+	}
+	if int(st.Uid) != os.Geteuid() || st.Gid != m.acct.GID ||
 		st.Mode&0o7777 != 0o640 || st.Nlink != 1 {
 		return fmt.Errorf("%s is not a file of root's in group %s with mode 0640 and one link (it is uid %d, gid %d, "+
 			"mode %06o, %d links), as migration writes it; write it with: %s (which sets both), then run migrate-layout --resume",

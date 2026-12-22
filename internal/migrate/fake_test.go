@@ -53,6 +53,8 @@ type fakeHost struct {
 	linger string // the linger flag file
 	// onHealth runs when the health check starts (a signal, in a test).
 	onHealth func()
+	// onEnable runs once systemctl enable has made its link.
+	onEnable func()
 	procs    []Proc
 	killed   []int
 	// onKill runs as a process of the service's is killed: what it did
@@ -84,6 +86,26 @@ func (h *fakeHost) unit(name string) *fakeUnit {
 	return u
 }
 
+// bootLinks are the links systemd starts lens.service through at boot (its
+// enablement): lens.service in /etc/systemd/system/*.wants, *.requires and
+// *.upholds. For lens.service these links on disk are its enablement, as in
+// systemd; other units keep a flag.
+func (h *fakeHost) bootLinks(name string) []string {
+	var links []string
+	for _, kind := range []string{"wants", "requires", "upholds"} {
+		found, _ := filepath.Glob(filepath.Join(h.fx.o.EtcUnitDir, "*."+kind, name))
+		links = append(links, found...)
+	}
+	return links
+}
+
+func (h *fakeHost) enabled(name string) bool {
+	if name == lensUnit {
+		return len(h.bootLinks(name)) > 0
+	}
+	return h.unit(name).enabled
+}
+
 func (h *fakeHost) Systemctl(args ...string) (string, error) {
 	h.record("systemctl %s", strings.Join(args, " "))
 	name := args[len(args)-1]
@@ -99,7 +121,7 @@ func (h *fakeHost) Systemctl(args ...string) (string, error) {
 				load, file = "masked", "masked"
 			case u.loaded:
 				load, file = "loaded", "disabled"
-				if u.enabled {
+				if h.enabled(name) {
 					file = "enabled"
 				}
 			}
@@ -125,6 +147,14 @@ func (h *fakeHost) Systemctl(args ...string) (string, error) {
 		if target, err := os.Readlink(link); err == nil && target == "/dev/null" {
 			_ = os.Remove(link)
 		}
+		// As systemd 252 does, unmask also removes the boot links that
+		// point at the mask's path (a unit copied into /etc), and only
+		// those.
+		for _, l := range h.bootLinks(name) {
+			if target, _ := os.Readlink(l); target == link {
+				_ = os.Remove(l)
+			}
+		}
 		h.unit(name).masked = false
 		return "", nil
 	case "stop":
@@ -132,23 +162,19 @@ func (h *fakeHost) Systemctl(args ...string) (string, error) {
 		return "", nil
 	case "enable":
 		h.unit(name).enabled = true
-		return "", nil
-	case "disable":
-		// As systemd 252 does: a masked unit is ignored (exit 0, its
-		// .wants links kept), a unit with no file fails, and a linked unit
-		// loses its link in /etc as well as its .wants links.
-		link := filepath.Join(h.fx.o.EtcUnitDir, name)
-		fi, err := os.Lstat(link)
-		if err != nil {
-			return "", fmt.Errorf("unit file %s does not exist", name)
+		if name == lensUnit {
+			wants := filepath.Join(h.fx.o.EtcUnitDir, "multi-user.target.wants")
+			if err := os.MkdirAll(wants, 0o755); err != nil {
+				return "", err
+			}
+			_ = os.Remove(filepath.Join(wants, name))
+			if err := os.Symlink(filepath.Join(h.fx.o.UnitDir, name), filepath.Join(wants, name)); err != nil {
+				return "", err
+			}
 		}
-		if target, _ := os.Readlink(link); target == "/dev/null" {
-			return "", nil
+		if h.onEnable != nil {
+			h.onEnable()
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			_ = os.Remove(link)
-		}
-		h.unit(name).enabled = false
 		return "", nil
 	case "start":
 		u := h.unit(name)
@@ -335,8 +361,8 @@ func (h *fakeHost) Crash(point string) {
 func (h *fakeHost) reboot() {
 	h.procs, h.mounts = nil, nil
 	_ = os.RemoveAll(h.fx.o.DeployTmp)
-	for _, u := range h.units {
-		u.active = u.enabled && !u.masked
+	for name, u := range h.units {
+		u.active = h.enabled(name) && !u.masked
 	}
 	if _, err := os.Stat(h.linger); err == nil && !h.unit("user@"+strconv.Itoa(int(h.fx.acct.UID))+".service").masked {
 		h.unit("user@" + strconv.Itoa(int(h.fx.acct.UID)) + ".service").active = true
@@ -508,6 +534,8 @@ func newFixture(t *testing.T) *fixture {
 
 	// systemd, cron and at, linger.
 	fx.write(filepath.Join(fx.o.EtcUnitDir, lensUnit), "[Service]\nEnvironmentFile=/opt/lens/.env\nExecStart=/opt/lens/bin/lens serve\n", 0o644)
+	// Enabled, as bootstrap leaves it (systemctl enable lens.service).
+	fx.bootLink(filepath.Join(fx.o.EtcUnitDir, lensUnit))
 	fx.write(filepath.Join(fx.o.CronSpool, "lens"), "* * * * * /opt/lens/bin/lens\n", 0o600)
 	fx.write(filepath.Join(fx.o.AtSpool, "a0001001b2c3d4"), "#!/bin/sh\n/opt/lens/bin/lens\n", 0o700)
 	fx.write(filepath.Join(fx.o.AtSpool, "a0002001b2c3d4"), "#!/bin/sh\n# someone else's\n", 0o700)
@@ -779,6 +807,19 @@ func (fx *fixture) runPrinted(err error, name string, edit func(shown string) st
 	}
 }
 
+// bootLink makes lens.service's multi-user.target.wants link, to target.
+func (fx *fixture) bootLink(target string) {
+	fx.t.Helper()
+	wants := filepath.Join(fx.o.EtcUnitDir, "multi-user.target.wants")
+	if err := os.MkdirAll(wants, 0o755); err != nil {
+		fx.t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(wants, lensUnit))
+	if err := os.Symlink(target, filepath.Join(wants, lensUnit)); err != nil {
+		fx.t.Fatal(err)
+	}
+}
+
 func (fx *fixture) mustRun(resume bool) {
 	fx.t.Helper()
 	if err := fx.run(resume); err != nil {
@@ -966,7 +1007,7 @@ func (fx *fixture) checkMigrated() {
 			t.Errorf("%s masked %v active %v", name, u.masked, u.active)
 		}
 	}
-	if !fx.host.units[lensUnit].enabled {
+	if !fx.host.enabled(lensUnit) {
 		t.Error("lens.service not enabled")
 	}
 	if fx.host.units[firecrawlUnit].active {
@@ -2008,6 +2049,41 @@ func TestMigrateResumeRemedyItPrintsFixesTheFile(t *testing.T) {
 	}
 }
 
+// TestMigrateResumeRemedyForALinkWorks: a link (or other non-file) where
+// resume expects a file root wrote cannot be fixed with lens env edit or
+// lens config edit, which refuse a link; resume prints a move aside, and
+// after it step 6 writes the file from the old home's.
+func TestMigrateResumeRemedyForALinkWorks(t *testing.T) {
+	mv := regexp.MustCompile(`sudo mv -- (\S+) (\S+), then run migrate-layout --resume`)
+	for _, name := range []string{".env", ".env.shared", "config.json"} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.host.crashAt = "step 5 done"
+			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+				t.Fatalf("run did not crash: %v", err)
+			}
+			path := filepath.Join(fx.o.App, name)
+			target := filepath.Join(t.TempDir(), name)
+			if err := testWriteConfig(target, []byte("{}\n"), int(fx.acct.GID)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+			err := fx.run(true)
+			m := mv.FindStringSubmatch(fmt.Sprint(err))
+			if m == nil || m[1] != path {
+				t.Fatalf("no move aside for %s in: %v", path, err)
+			}
+			if err := os.Rename(m[1], m[2]); err != nil {
+				t.Fatal(err)
+			}
+			fx.mustRun(true)
+			fx.checkMigrated()
+		})
+	}
+}
+
 // TestMigrateResumeChecksTheDatabasePathsOfAnOperatorEnv: a .env the
 // operator wrote after step 6 stopped gets step 6's database checks before
 // resume carries on: a path left in the home outside managed-files/ is
@@ -2118,24 +2194,39 @@ func TestMigrateInterruptedWhileLensStartsMasksItAgain(t *testing.T) {
 
 // TestMigrateLosingPowerWhileLensStartsLeavesItOffAtBoot: a power loss or
 // kill -9 while step 10 waits for Lens's health check runs no handler, so
-// lens.service is left unmasked. Step 2 disabled the legacy unit before
-// masking it, so no .wants link is left to start it at boot (unmask removes
-// one pointing at the masked path, but not one a unit installed with
-// systemctl link has, as systemd 252 does), and resume finishes.
+// lens.service is left unmasked. Step 2 removed its boot links by name, so
+// the reboot does not start it, wherever the legacy unit was: copied into
+// /etc (whose link unmask would remove anyway), linked in from elsewhere
+// with systemctl link, or in /usr/lib (whose links unmask keeps, as systemd
+// 252 does). Root never runs systemctl disable on the legacy unit, which
+// would parse a file a link may lead into the service's tree: [Install]
+// Also= there would have root disable other units.
 func TestMigrateLosingPowerWhileLensStartsLeavesItOffAtBoot(t *testing.T) {
-	for _, linked := range []bool{false, true} {
-		t.Run(fmt.Sprintf("linked=%v", linked), func(t *testing.T) {
+	for _, where := range []string{"copied", "linked", "usr-lib"} {
+		t.Run(where, func(t *testing.T) {
 			fx := newFixture(t)
-			if linked {
-				etc := filepath.Join(fx.o.EtcUnitDir, lensUnit)
-				elsewhere := fx.path("srv", "lens.service")
-				fx.write(elsewhere, readString(t, etc), 0o644)
+			etc := filepath.Join(fx.o.EtcUnitDir, lensUnit)
+			switch where {
+			case "linked":
+				// systemctl link to a file of the service's, naming
+				// another unit in Also=.
+				elsewhere := filepath.Join(fx.o.App, "deploy", "lens.service")
+				fx.write(elsewhere, readString(t, etc)+"[Install]\nWantedBy=multi-user.target\nAlso=sshd.service\n", 0o644)
+				fx.ownLegacy(elsewhere)
 				if err := os.Remove(etc); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(elsewhere, etc); err != nil {
 					t.Fatal(err)
 				}
+				fx.bootLink(elsewhere)
+			case "usr-lib":
+				usrLib := fx.path("usr", "lib", "systemd", "system", lensUnit)
+				fx.write(usrLib, readString(t, etc), 0o644)
+				if err := os.Remove(etc); err != nil {
+					t.Fatal(err)
+				}
+				fx.bootLink(usrLib)
 			}
 			fx.host.onHealth = func() {
 				fx.host.onHealth = nil
@@ -2144,8 +2235,10 @@ func TestMigrateLosingPowerWhileLensStartsLeavesItOffAtBoot(t *testing.T) {
 			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at waiting for health") {
 				t.Fatalf("err = %v", err)
 			}
-			if !slices.Contains(fx.host.log, "systemctl disable -- "+lensUnit) {
-				t.Errorf("lens.service was not disabled: %v", fx.host.log)
+			for _, l := range fx.host.log {
+				if strings.HasPrefix(l, "systemctl disable") {
+					t.Errorf("root ran %q, which parses the legacy unit", l)
+				}
 			}
 			fx.host.reboot()
 			if fx.host.units[lensUnit].active {
@@ -2155,16 +2248,80 @@ func TestMigrateLosingPowerWhileLensStartsLeavesItOffAtBoot(t *testing.T) {
 				t.Fatal("the journal is gone")
 			}
 			fx.mustRun(true)
-			if !linked {
-				fx.checkMigrated() // which expects a saved copy, not a link
+			if where == "copied" {
+				fx.checkMigrated() // which expects a saved copy of the legacy unit
 			} else if !fx.host.units[lensUnit].active {
 				t.Error("lens.service is not running after the migration")
 			}
-			if !fx.host.units[lensUnit].enabled {
+			if !fx.host.enabled(lensUnit) {
 				t.Error("lens.service is not enabled after the migration")
 			}
 		})
 	}
+}
+
+// TestMigrateResumeAfterTheEnableUnlinksItBeforeTheHealthWait: a run
+// interrupted just after step 10 enabled lens.service is stopped and masked
+// again, but the enable's own link stays (it points at the release's unit,
+// not at the mask's path, so unmask keeps it). The resume's stop and clear
+// removes it before step 10 unmasks, so a power loss in its health wait does
+// not start Lens at boot either.
+func TestMigrateResumeAfterTheEnableUnlinksItBeforeTheHealthWait(t *testing.T) {
+	fx := newFixture(t)
+	fx.host.onEnable = func() {
+		fx.host.onEnable = nil
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Error(err)
+		}
+		time.Sleep(200 * time.Millisecond) // the signal reaches the migration
+	}
+	if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("err = %v", err)
+	}
+	if !fx.host.units[lensUnit].masked || !fx.host.enabled(lensUnit) {
+		t.Fatalf("not masked with its enable link: %+v, links %v", *fx.host.units[lensUnit], fx.host.bootLinks(lensUnit))
+	}
+	fx.host.onHealth = func() {
+		fx.host.onHealth = nil
+		panic(crashed{"waiting for health"})
+	}
+	if err := fx.run(true); err == nil || !strings.Contains(err.Error(), "crashed at waiting for health") {
+		t.Fatalf("resume: %v", err)
+	}
+	fx.host.reboot()
+	if fx.host.units[lensUnit].active {
+		t.Fatal("lens.service came up at boot during the resume's health wait")
+	}
+	fx.mustRun(true)
+	fx.checkMigrated()
+}
+
+// TestMigrateStepTwoRefusesABootEntryThatIsNotALink: something other than a
+// link named lens.service in a .wants folder is not removed blind; step 2
+// stops and says where, and resume carries on once it is gone.
+func TestMigrateStepTwoRefusesABootEntryThatIsNotALink(t *testing.T) {
+	fx := newFixture(t)
+	wants := filepath.Join(fx.o.EtcUnitDir, "multi-user.target.wants", lensUnit)
+	if err := os.Remove(wants); err != nil {
+		t.Fatal(err)
+	}
+	fx.write(wants, "[Service]\n", 0o644)
+	err := fx.run(false)
+	if err == nil || !strings.Contains(err.Error(), wants) || !strings.Contains(err.Error(), "look at it by hand") {
+		t.Fatalf("err = %v", err)
+	}
+	// Stopped in step 2: Lens stopped, nothing swapped yet.
+	if fx.host.units[lensUnit].active {
+		t.Error("lens.service is running")
+	}
+	if _, err := os.Stat(filepath.Join(fx.o.App, "releases")); err == nil {
+		t.Error("the home was swapped before step 2 finished")
+	}
+	if err := os.Remove(wants); err != nil {
+		t.Fatal(err)
+	}
+	fx.mustRun(true)
+	fx.checkMigrated()
 }
 
 // TestMigratePreflightReadsTheLegacyConfigOnlyAsTheService: before step 2

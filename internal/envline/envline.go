@@ -45,7 +45,7 @@ func Format(key, value string) (line string, ok bool) {
 // does, U+0085, U+2028 and U+2029 included).
 func HasControl(s string) bool {
 	for _, r := range s {
-		if unicode.IsControl(r) || r == ' ' || r == ' ' {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return true
 		}
 	}
