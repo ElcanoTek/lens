@@ -152,7 +152,11 @@ func (f envFilter) env(name string, raw []byte) (filtered, error) {
 			continue
 		}
 		value := *p.Value
-		if key == "LENS_ACCESS_DB" || key == "LENS_API_TOKEN_DB" {
+		if dbKey(key) && name == ".env.shared" {
+			out.rejected = append(out.rejected, name+": "+key+" ("+sharedDBReason+")")
+			continue
+		}
+		if dbKey(key) {
 			v, err := f.dbPath(key, value)
 			if err != nil {
 				return filtered{}, err
@@ -172,6 +176,16 @@ func (f envFilter) env(name string, raw []byte) (filtered, error) {
 	return out, nil
 }
 
+// dbKey is a database path setting: the access database step (step 8) moves
+// the database it names, and only .env's.
+func dbKey(key string) bool { return key == "LENS_ACCESS_DB" || key == "LENS_API_TOKEN_DB" }
+
+// sharedDBReason is why a database path is not carried in .env.shared:
+// lens serve's unit loads only .env, Lens's own commands load only .env,
+// and step 8 reads and rewrites only .env, so a path there would be read by
+// nothing and left pointing at a database step 8 moved.
+const sharedDBReason = "Lens reads it only from .env; the access database step moves the database .env names"
+
 // envLine is envline.Format: KEY='value' or KEY="value", the forms
 // systemd's EnvironmentFile, POSIX shell words (lens internal
 // migrate-access-db) and the service's dotenv all read as the same bytes;
@@ -186,9 +200,8 @@ type unwritableError struct {
 }
 
 func (e *unwritableError) Error() string {
-	return fmt.Sprintf("%s's value has a backslash, a ${...} (which Lens's .env reader expands and systemd does not), "+
-		"or a single quote together with a double quote, $ or backtick: systemd, the shell and Lens's .env reader "+
-		"would each read it differently, so migration cannot write it; spell the value out without them", e.Key)
+	return fmt.Sprintf("%s's value has %s: systemd, the shell and Lens's .env reader would each read it differently, "+
+		"so migration cannot write it; spell the value out without them", e.Key, envline.Unportable)
 }
 
 // safeName is a key as it may be printed: control characters dropped.

@@ -34,8 +34,17 @@ func (c *CLI) env(args []string) int {
 		}
 		return c.envShow()
 	case "edit":
+		// lens env edit [FILE]: FILE (the home's .env.shared, say) only on
+		// the new layout; the Lens home's .env without one.
+		if len(args) > 1 {
+			fmt.Fprintln(c.Stderr, "usage: lens env edit [FILE]")
+			return 2
+		}
 		if c.Geteuid() != 0 {
-			return c.reexecAsRoot("env", []string{"edit"})
+			return c.reexecAsRoot("env", append([]string{"edit"}, args...))
+		}
+		if len(args) == 1 {
+			return c.envEditFile(args[0])
 		}
 		return c.envEdit()
 	case "dump0":
@@ -65,7 +74,7 @@ func (c *CLI) env(args []string) int {
 		}
 		return c.envSet(path, args[1:])
 	default:
-		fmt.Fprintln(c.Stderr, "usage: lens env [show|edit]")
+		fmt.Fprintln(c.Stderr, "usage: lens env [show|edit [FILE]]")
 		return 1
 	}
 }
@@ -187,6 +196,27 @@ func (c *CLI) envEdit() int {
 	return status
 }
 
+// envEditFile is `lens env edit FILE`: on the new layout, the Lens home's
+// .env or .env.shared, both root's (lens migrate-layout names the second
+// when a resume stops on it). It acts on nothing else, and on the old
+// layout, where the service owns the home, on nothing at all.
+func (c *CLI) envEditFile(arg string) int {
+	path := absPath(arg)
+	if !c.newLayout() {
+		fmt.Fprintf(c.Stderr, "lens env edit %s: a file is edited this way only on the new layout; use lens env edit\n", arg)
+		return 1
+	}
+	if path != c.envFile() && path != filepath.Join(c.appDir(), ".env.shared") {
+		fmt.Fprintf(c.Stderr, "lens env edit: %s is not %s or %s\n", path, c.envFile(), filepath.Join(c.appDir(), ".env.shared"))
+		return 1
+	}
+	return c.envEditRootFile(path)
+}
+
+// utf8BOM is the byte-order mark Lens's dotenv skips and systemd and the
+// shell read as part of the first key.
+var utf8BOM = []byte("\xef\xbb\xbf")
+
 // envTemplate starts a new .env on the new layout when there is none.
 const envTemplate = "# Lens settings, one KEY=value per line (see .env.example). Apply with: lens restart\n"
 
@@ -194,9 +224,13 @@ const envTemplate = "# Lens settings, one KEY=value per line (see .env.example).
 // (root:lens 0640), so the editor never opens it: it edits a copy in root's
 // private deploy directory, and the result is written back the one way root
 // writes configuration (writeRootConfig). A missing .env starts from a
-// template. An editor that fails leaves .env as it was.
-func (c *CLI) envEditRoot() int {
-	path := c.envFile()
+// template. An editor that fails leaves .env as it was. A leading
+// byte-order mark is dropped from the copy and from what is written back
+// (vim, for one, keeps a mark it read), since only one of the file's
+// readers skips it.
+func (c *CLI) envEditRoot() int { return c.envEditRootFile(c.envFile()) }
+
+func (c *CLI) envEditRootFile(path string) int {
 	current, err := readConfig(path, true)
 	if err != nil {
 		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
@@ -205,6 +239,7 @@ func (c *CLI) envEditRoot() int {
 	if current == nil {
 		current = []byte(envTemplate)
 	}
+	current = bytes.TrimPrefix(current, utf8BOM)
 	gid, err := c.serviceGID()
 	if err != nil {
 		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
@@ -234,7 +269,7 @@ func (c *CLI) envEditRoot() int {
 		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
 		return 1
 	}
-	if err := c.writeRootConfig(path, edited, gid); err != nil {
+	if err := c.writeRootConfig(path, bytes.TrimPrefix(edited, utf8BOM), gid); err != nil {
 		fmt.Fprintf(c.Stderr, "lens env edit: %v\n", err)
 		return 1
 	}
@@ -299,7 +334,10 @@ func (c *CLI) envSetRoot(path string, values [][2]string) int {
 	}
 	text := string(raw)
 	for _, kv := range values {
-		text = SetRootKeyContent(text, kv[0], kv[1])
+		if text, err = SetRootKeyContent(text, kv[0], kv[1]); err != nil {
+			fmt.Fprintf(c.Stderr, "lens env set: %v\n", err)
+			return 1
+		}
 	}
 	if err := c.writeRootConfig(path, []byte(text), gid); err != nil {
 		fmt.Fprintf(c.Stderr, "lens env set: %v\n", err)
@@ -345,18 +383,54 @@ func setKeyContent(raw, key, value string) string {
 	return setLineContent(raw, key, escapedLine(key, value))
 }
 
+// UnportableError is a value lens env set refuses on the new layout.
+type UnportableError struct{ Key string }
+
+func (e *UnportableError) Error() string {
+	return e.Key + "'s value has " + envline.Unportable + ": systemd (lens serve), the shell (the access database " +
+		"step) and Lens's .env reader (lens access, lens token) would each read it differently; nothing was written. " +
+		"Spell the value out without them"
+}
+
 // SetRootKeyContent is `lens env set`'s rewrite of a .env's text on the new
 // layout, where systemd (the unit's EnvironmentFile=), the shell (the
-// access database step) and Lens's dotenv all read the file: the value is
-// written in a form they read alike (envline.Format: KEY='value', or
-// KEY="value" for one with a single quote) whenever one exists, as
-// lens migrate-layout writes it, and as SetKey writes it otherwise.
-func SetRootKeyContent(raw, key, value string) string {
+// access database step) and Lens's dotenv all read the file. The value is
+// written as envline.Format writes it (KEY='value', or KEY="value" for one
+// with a single quote), the form lens migrate-layout writes and holds a
+// file to; a value with no such form is refused (UnportableError) rather
+// than written in a form the readers disagree on. The statements are found
+// as dotenv finds them (an export prefix, a quoted key, a bare key, a value
+// over several lines), so every binding of key is replaced by the one line
+// and none survives beside it; the rest is kept byte for byte, apart from a
+// leading byte-order mark, which dotenv skips and the other readers do not.
+func SetRootKeyContent(raw, key, value string) (string, error) {
 	line, ok := envline.Format(key, value)
 	if !ok {
-		line = escapedLine(key, value)
+		return "", &UnportableError{Key: key}
 	}
-	return setLineContent(raw, key, line)
+	var out strings.Builder
+	replaced := false
+	for _, b := range dotenv.ParseBindings(raw) {
+		text := b.Original.String
+		if b.Key == nil || *b.Key != key {
+			out.WriteString(text)
+			continue
+		}
+		if !replaced {
+			// The blank lines and indentation dotenv counts as part of
+			// the statement stay.
+			out.WriteString(text[:len(text)-len(strings.TrimLeft(text, " \t\r\n\v\f"))])
+			out.WriteString(line)
+			replaced = true
+		}
+	}
+	if !replaced {
+		if s := out.String(); s != "" && !strings.HasSuffix(s, "\n") {
+			out.WriteString("\n")
+		}
+		out.WriteString(line)
+	}
+	return out.String(), nil
 }
 
 // escapedLine is KEY='value' with python-dotenv's escapes.

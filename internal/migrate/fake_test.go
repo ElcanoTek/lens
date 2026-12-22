@@ -695,6 +695,73 @@ func testWriteConfig(path string, data []byte, gid int) error {
 	return os.Rename(tmp, path)
 }
 
+// printedEdit is the command migration prints to rewrite a carried .env
+// file: sudo lens env edit, with the file for .env.shared.
+var printedEdit = regexp.MustCompile(`sudo lens env edit(?: (/[^\s,;)]+))?`)
+
+// runPrinted runs, as the operator would, the lens env edit command err
+// prints for the carried file name: the real lens env edit (opscli), as
+// root on the new layout, with an editor that turns what it is shown into
+// edit's result. It fails the test when err prints no such command, or one
+// for another file.
+func (fx *fixture) runPrinted(err error, name string, edit func(shown string) string) {
+	fx.t.Helper()
+	if err == nil {
+		fx.t.Fatal("no error to take the command from")
+	}
+	m := printedEdit.FindStringSubmatch(err.Error())
+	if m == nil {
+		fx.t.Fatalf("no lens env edit command in: %v", err)
+	}
+	args := []string{"edit"}
+	switch dst := filepath.Join(fx.o.App, name); {
+	case name == ".env" && m[1] == "":
+	case name != ".env" && m[1] == dst:
+		args = append(args, m[1])
+	default:
+		fx.t.Fatalf("printed %q for %s: %v", m[0], dst, err)
+	}
+	var stderr bytes.Buffer
+	cli := &opscli.CLI{
+		Getenv: func(k string) string {
+			if k == "LENS_APP_DIR" {
+				return fx.o.App
+			}
+			return ""
+		},
+		LookupEnv:          func(string) (string, bool) { return "", false },
+		Geteuid:            func() int { return 0 },
+		LookupUser:         func(string) (int, int, error) { return int(fx.acct.UID), int(fx.acct.GID), nil },
+		Trusted:            func(string) error { return nil },
+		ReleaseInstalled:   func(string) bool { return true },
+		RootHomeHoldsFiles: func(string) bool { return true },
+		HomeIsRoots:        func(string) bool { return true },
+		Fchown: func(f *os.File, uid, gid int) error {
+			if os.Geteuid() == 0 {
+				return f.Chown(uid, gid)
+			}
+			return nil
+		},
+		Run: func(_ context.Context, argv []string) int {
+			copyPath := argv[len(argv)-1]
+			raw, err := os.ReadFile(copyPath)
+			if err != nil {
+				return 1
+			}
+			if err := os.WriteFile(copyPath, []byte(edit(string(raw))), 0o600); err != nil {
+				return 1
+			}
+			return 0
+		},
+		DeployTmp: filepath.Join(fx.t.TempDir(), "lens-deploy"),
+		Stdout:    io.Discard,
+		Stderr:    &stderr,
+	}
+	if code := cli.Main("env", args); code != 0 {
+		fx.t.Fatalf("lens env %s: exit %d: %s", strings.Join(args, " "), code, stderr.String())
+	}
+}
+
 func (fx *fixture) mustRun(resume bool) {
 	fx.t.Helper()
 	if err := fx.run(resume); err != nil {
@@ -1268,92 +1335,107 @@ func TestMigrateStopsWithoutAUsableEnvAndResumesAfterEnvEdit(t *testing.T) {
 	}
 }
 
-// TestMigrateRefusesADatabaseLeftInARetiredTree: a database setting that
-// resolves under the old home outside managed-files/ would leave the
-// database in a retired tree. Preflight reads .env and .env.shared as the
-// service and refuses before anything changes, with the fix for the old box.
+// TestMigrateRefusesADatabaseLeftInARetiredTree: a database setting in
+// .env that resolves under the old home outside managed-files/ would leave
+// the database in a retired tree. Preflight reads .env as the service and
+// refuses before anything changes, with the fix for the old box. (A
+// database path in .env.shared is read by nothing and is not carried:
+// TestMigrateCarriesNoDatabasePathIntoEnvShared.)
 func TestMigrateRefusesADatabaseLeftInARetiredTree(t *testing.T) {
-	for _, name := range []string{".env", ".env.shared"} {
-		t.Run(name, func(t *testing.T) {
+	fx := newFixture(t)
+	path := filepath.Join(fx.o.App, ".env")
+	fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
+	fx.ownLegacy(path)
+	err := fx.run(false)
+	if err == nil || !strings.Contains(err.Error(), "LENS_ACCESS_DB") || !strings.Contains(err.Error(), "Nothing changed") ||
+		!strings.Contains(err.Error(), filepath.Join(fx.o.App, "managed-files")) {
+		t.Fatalf("err = %v", err)
+	}
+	fx.unchanged()
+}
+
+// TestMigrateCarriesNoDatabasePathIntoEnvShared: lens serve's unit and
+// Lens's commands load only .env, and the access database step reads and
+// rewrites only .env, so a database path in .env.shared is read by nothing
+// and, carried, would be left naming a database step 8 moved. It is not
+// carried (listed in .env.rejected with the reason), wherever it points,
+// and it never stops the migration; the rest of the file is carried, and
+// step 8 moves the database .env names.
+func TestMigrateCarriesNoDatabasePathIntoEnvShared(t *testing.T) {
+	for _, value := range []string{"data/access.db", "/opt/lens/data/access.db", "sub/../shadow"} {
+		t.Run(value, func(t *testing.T) {
 			fx := newFixture(t)
-			path := filepath.Join(fx.o.App, name)
-			fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
+			path := filepath.Join(fx.o.App, ".env.shared")
+			fx.write(path, "SCRAPER_VERBOSE=1\nLENS_ACCESS_DB="+value+"\nLENS_API_TOKEN_DB=/var/lib/lens/api_tokens.db\nLENS_APP_USER=root\n", 0o644)
 			fx.ownLegacy(path)
-			err := fx.run(false)
-			if err == nil || !strings.Contains(err.Error(), "LENS_ACCESS_DB") || !strings.Contains(err.Error(), "Nothing changed") ||
-				!strings.Contains(err.Error(), filepath.Join(fx.o.App, "managed-files")) {
-				t.Fatalf("err = %v", err)
+			fx.mustRun(false)
+			fx.checkMigrated()
+			if got := readString(t, path); got != "SCRAPER_VERBOSE='1'\n" {
+				t.Errorf(".env.shared = %q", got)
 			}
-			fx.unchanged()
+			rejected := readString(t, filepath.Join(fx.o.App, ".env.rejected"))
+			for _, key := range []string{"LENS_ACCESS_DB", "LENS_API_TOKEN_DB"} {
+				if !strings.Contains(rejected, ".env.shared: "+key+" (Lens reads it only from .env") {
+					t.Errorf(".env.rejected lacks %s:\n%s", key, rejected)
+				}
+			}
+			want := fmt.Sprintf("root lens internal migrate-access-db --app-dir %s --state-dir %s --user lens", fx.o.App, fx.o.StateDir)
+			if !slices.Contains(fx.host.log, want) {
+				t.Errorf("step 8 did not run")
+			}
 		})
 	}
 }
 
 // TestMigrateStopsOnADatabaseLeftInARetiredTreeAfterTheSwap: the service
 // can still change its files between preflight and the stop. Step 6 checks
-// again and stops with the way on for either file (lens env edit writes only
-// .env, so .env.shared is written with lens env set), and resume, once the
-// operator has written the new file, carries on without rereading the
-// legacy one's setting. The mv it prints names where the database is now:
-// in the legacy home, or, for data/, .local/, .config/ and .cache/, which
-// step 5 carried, in the new one.
+// .env again and stops with the way on, and resume, once the operator has
+// moved the database and written the new file with the command it printed,
+// carries on without rereading the legacy one's setting. The mv it prints
+// names where the database is now: in the legacy home, or, for data/,
+// .local/, .config/ and .cache/, which step 5 carried, in the new one.
 func TestMigrateStopsOnADatabaseLeftInARetiredTreeAfterTheSwap(t *testing.T) {
 	mvFrom := regexp.MustCompile(`mv (\S+) \S+/\)`)
-	for _, name := range []string{".env", ".env.shared"} {
-		for _, rel := range []string{"shadow", "data/other.db", ".local/share/x.db"} {
-			t.Run(name+" "+rel, func(t *testing.T) {
-				fx := newFixture(t)
-				fx.host.crashAt = "step 2 done"
-				if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
-					t.Fatalf("run did not crash: %v", err)
+	for _, rel := range []string{"shadow", "data/other.db", ".local/share/x.db"} {
+		t.Run(rel, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.host.crashAt = "step 2 done"
+			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+				t.Fatalf("run did not crash: %v", err)
+			}
+			db := filepath.Join(fx.o.App, rel)
+			fx.write(db, "sqlite", 0o600)
+			fx.ownLegacy(db)
+			path := filepath.Join(fx.o.App, ".env")
+			fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../"+rel+"\n", 0o644)
+			fx.ownLegacy(path)
+			err := fx.run(true)
+			for _, want := range []string{"LENS_ACCESS_DB", "migrate-layout --resume", filepath.Join(fx.o.App, "managed-files"), "mv "} {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("err lacks %q: %v", want, err)
 				}
-				db := filepath.Join(fx.o.App, rel)
-				fx.write(db, "sqlite", 0o600)
-				fx.ownLegacy(db)
-				path := filepath.Join(fx.o.App, name)
-				fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../"+rel+"\n", 0o644)
-				fx.ownLegacy(path)
-				err := fx.run(true)
-				for _, want := range []string{"LENS_ACCESS_DB", "migrate-layout --resume", filepath.Join(fx.o.App, "managed-files"), "mv "} {
-					if err == nil || !strings.Contains(err.Error(), want) {
-						t.Fatalf("err lacks %q: %v", want, err)
-					}
-				}
-				if name == ".env.shared" && !strings.Contains(err.Error(), "lens env set "+path+" LENS_ACCESS_DB") {
-					t.Fatalf("no lens env set hint for .env.shared: %v", err)
-				}
-				if _, err := os.Lstat(path); err == nil {
-					t.Fatalf("%s was written", path)
-				}
-				m := mvFrom.FindStringSubmatch(err.Error())
-				if m == nil {
-					t.Fatalf("no mv in: %v", err)
-				}
-				if got := readString(t, m[1]); got != "sqlite" {
-					t.Fatalf("the mv source %s is not the database: %q", m[1], got)
-				}
-				// The operator's move, then the new file.
-				moved := filepath.Join(fx.o.App, "managed-files", filepath.Base(rel))
-				if err := os.Rename(m[1], moved); err != nil {
-					t.Fatal(err)
-				}
-				body := "OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB=" + moved + "\n"
-				if name == ".env.shared" {
-					// Exactly what the printed command writes: lens env set's
-					// new-layout rewrite, with another key the file should
-					// keep whose value has a single quote.
-					cmd := regexp.MustCompile(`sudo env (\w+)=(\S+) lens env set (\S+) (\w+)`).FindStringSubmatch(err.Error())
-					if cmd == nil || cmd[1] != cmd[4] || cmd[3] != path || cmd[2] != moved {
-						t.Fatalf("printed command %q", cmd)
-					}
-					body = opscli.SetRootKeyContent(opscli.SetRootKeyContent("", cmd[1], cmd[2]), "NO_PROXY", "bob's.internal")
-				}
-				if err := testWriteConfig(path, []byte(body), int(fx.acct.GID)); err != nil {
-					t.Fatal(err)
-				}
-				fx.mustRun(true)
+			}
+			if _, err := os.Lstat(path); err == nil {
+				t.Fatalf("%s was written", path)
+			}
+			m := mvFrom.FindStringSubmatch(err.Error())
+			if m == nil {
+				t.Fatalf("no mv in: %v", err)
+			}
+			if got := readString(t, m[1]); got != "sqlite" {
+				t.Fatalf("the mv source %s is not the database: %q", m[1], got)
+			}
+			// The operator's move, then the new file with the printed
+			// command, whose editor writes the moved path.
+			moved := filepath.Join(fx.o.App, "managed-files", filepath.Base(rel))
+			if err := os.Rename(m[1], moved); err != nil {
+				t.Fatal(err)
+			}
+			fx.runPrinted(err, ".env", func(string) string {
+				return "OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB=" + moved + "\n"
 			})
-		}
+			fx.mustRun(true)
+		})
 	}
 }
 
@@ -1702,8 +1784,9 @@ func TestMigrateDoesNotStopOnAnOptionalFileTheServiceBrokeAfterPreflight(t *test
 	if err != nil || !strings.Contains(string(rejected), ".env.shared: the whole file (.env.shared does not parse") {
 		t.Errorf(".env.rejected: %q %v", rejected, err)
 	}
-	if !strings.Contains(fx.out.String()+fx.err.String(), ".env.shared was not carried") {
-		t.Errorf("no note:\n%s", fx.out.String())
+	if !strings.Contains(fx.out.String()+fx.err.String(), ".env.shared was not carried") ||
+		!strings.Contains(fx.out.String()+fx.err.String(), "with: sudo lens env edit "+path) {
+		t.Errorf("no note naming lens env edit %s:\n%s", path, fx.out.String())
 	}
 }
 
@@ -1848,6 +1931,66 @@ func TestTheShippedUnitPassesTheDefaultHomeAndAccount(t *testing.T) {
 	}
 }
 
+// TestMigrateResumeRemedyItPrintsFixesTheFile: for each thing resume
+// refuses in a .env or .env.shared the operator wrote after step 6 stopped
+// (a byte-order mark, a key migration does not carry, a bare key, a
+// statement not in step 6's form), the command it prints, run as printed
+// (the real lens env edit, with an editor that makes the fix and, like vim
+// on a file that had one, writes a byte-order mark back), fixes the file,
+// and the next --resume finishes with the file as edited.
+func TestMigrateResumeRemedyItPrintsFixesTheFile(t *testing.T) {
+	const bom = "\xef\xbb\xbf"
+	for _, name := range []string{".env", ".env.shared"} {
+		head := "OPENROUTER_API_KEY='k'\n"
+		if name == ".env.shared" {
+			head = "SCRAPER_VERBOSE='1'\n"
+		}
+		for _, c := range []struct {
+			what, body, want string
+			fix              func(string) string
+		}{
+			{"byte-order mark", bom + head + "NO_PROXY='a'\n", "byte-order mark", func(s string) string { return bom + s }},
+			{"a key migration does not carry", head + "LD_PRELOAD='/tmp/x.so'\n", "sets LD_PRELOAD",
+				func(s string) string { return strings.Replace(s, "LD_PRELOAD='/tmp/x.so'\n", "", 1) }},
+			{"bare key", head + "NO_PROXY\n", "NO_PROXY has no value",
+				func(s string) string { return strings.Replace(s, "NO_PROXY\n", "NO_PROXY='a'\n", 1) }},
+			{"export", head + "export NO_PROXY='a'\n", "NO_PROXY is not written the way",
+				func(s string) string { return strings.Replace(s, "export ", "", 1) }},
+		} {
+			t.Run(name+" "+c.what, func(t *testing.T) {
+				fx := newFixture(t)
+				fx.host.crashAt = "step 5 done"
+				if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+					t.Fatalf("run did not crash: %v", err)
+				}
+				path := filepath.Join(fx.o.App, name)
+				if err := testWriteConfig(path, []byte(c.body), int(fx.acct.GID)); err != nil {
+					t.Fatal(err)
+				}
+				err := fx.run(true)
+				if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "--resume") {
+					t.Fatalf("resume: %v", err)
+				}
+				fx.runPrinted(err, name, c.fix)
+				fx.mustRun(true)
+				want := head + "NO_PROXY='a'\n"
+				if c.what == "a key migration does not carry" {
+					want = head
+				}
+				if got := readString(t, path); got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+				if !fx.host.units[lensUnit].active {
+					t.Error("lens.service is not running")
+				}
+				if _, err := os.Stat(fx.path("opt", ".lens-migrate", JournalName)); err == nil {
+					t.Error("the journal is still there")
+				}
+			})
+		}
+	}
+}
+
 // TestMigrateResumeChecksTheDatabasePathsOfAnOperatorEnv: a .env the
 // operator wrote after step 6 stopped gets step 6's database checks before
 // resume carries on: a path left in the home outside managed-files/ is
@@ -1855,39 +1998,68 @@ func TestTheShippedUnitPassesTheDefaultHomeAndAccount(t *testing.T) {
 // a custom path and leave the database where it is) is refused with the
 // line to write instead.
 func TestMigrateResumeChecksTheDatabasePathsOfAnOperatorEnv(t *testing.T) {
-	for _, name := range []string{".env", ".env.shared"} {
-		t.Run(name, func(t *testing.T) {
+	fx := newFixture(t)
+	fx.host.crashAt = "step 2 done"
+	if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+		t.Fatalf("run did not crash: %v", err)
+	}
+	path := filepath.Join(fx.o.App, ".env")
+	fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
+	fx.ownLegacy(path)
+	if err := fx.run(true); err == nil || !strings.Contains(err.Error(), "LENS_ACCESS_DB") {
+		t.Fatalf("resume did not stop at step 6: %v", err)
+	}
+	const head = "OPENROUTER_API_KEY='k'\n"
+	for _, c := range []struct{ body, want string }{
+		{"LENS_ACCESS_DB=data/access.db\n", "LENS_ACCESS_DB=" + filepath.Join(fx.o.App, "data", "access.db")},
+		{"LENS_API_TOKEN_DB=data/api_tokens.db\n", "under the Lens home"},
+	} {
+		if err := testWriteConfig(path, []byte(head+c.body), int(fx.acct.GID)); err != nil {
+			t.Fatal(err)
+		}
+		if err := fx.run(true); err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), path) {
+			t.Fatalf("%q: resume took it: %v", c.body, err)
+		}
+	}
+	body := head + "LENS_ACCESS_DB=" + filepath.Join(fx.o.App, "data", "access.db") + "\n"
+	if err := testWriteConfig(path, []byte(body), int(fx.acct.GID)); err != nil {
+		t.Fatal(err)
+	}
+	fx.mustRun(true)
+}
+
+// TestMigrateResumeRefusesADatabasePathInAnOperatorEnvShared: step 6 does
+// not carry a database path into .env.shared (nothing reads it there, and
+// step 8 moves the database .env names), so resume refuses one an operator
+// wrote there, whatever it says, with lens env edit on that file; the
+// printed command, run, lets resume finish.
+func TestMigrateResumeRefusesADatabasePathInAnOperatorEnvShared(t *testing.T) {
+	for _, line := range []string{"LENS_ACCESS_DB='/opt/lens/data/access.db'\n", "LENS_API_TOKEN_DB='/var/lib/lens/api_tokens.db'\n"} {
+		t.Run(line, func(t *testing.T) {
 			fx := newFixture(t)
-			fx.host.crashAt = "step 2 done"
+			fx.host.crashAt = "step 5 done"
 			if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
 				t.Fatalf("run did not crash: %v", err)
 			}
-			path := filepath.Join(fx.o.App, name)
-			fx.write(path, "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=sub/../shadow\n", 0o644)
-			fx.ownLegacy(path)
-			if err := fx.run(true); err == nil || !strings.Contains(err.Error(), "LENS_ACCESS_DB") {
-				t.Fatalf("resume did not stop at step 6: %v", err)
-			}
-			head := ""
-			if name == ".env" {
-				head = "OPENROUTER_API_KEY='k'\n"
-			}
-			for _, c := range []struct{ body, want string }{
-				{"LENS_ACCESS_DB=data/access.db\n", "LENS_ACCESS_DB=" + filepath.Join(fx.o.App, "data", "access.db")},
-				{"LENS_API_TOKEN_DB=data/api_tokens.db\n", "under the Lens home"},
-			} {
-				if err := testWriteConfig(path, []byte(head+c.body), int(fx.acct.GID)); err != nil {
-					t.Fatal(err)
-				}
-				if err := fx.run(true); err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), path) {
-					t.Fatalf("%q: resume took it: %v", c.body, err)
-				}
-			}
-			body := head + "LENS_ACCESS_DB=" + filepath.Join(fx.o.App, "data", "access.db") + "\n"
-			if err := testWriteConfig(path, []byte(body), int(fx.acct.GID)); err != nil {
+			path := filepath.Join(fx.o.App, ".env.shared")
+			if err := testWriteConfig(path, []byte("SCRAPER_VERBOSE='1'\n"+line), int(fx.acct.GID)); err != nil {
 				t.Fatal(err)
 			}
+			err := fx.run(true)
+			if err == nil || !strings.Contains(err.Error(), "which migration does not write to .env.shared") ||
+				!strings.Contains(err.Error(), "--resume") {
+				t.Fatalf("resume: %v", err)
+			}
+			if fx.host.units[lensUnit].active {
+				t.Error("lens.service is running")
+			}
+			fx.runPrinted(err, ".env.shared", func(shown string) string {
+				return strings.Replace(shown, line, "", 1)
+			})
 			fx.mustRun(true)
+			if got := readString(t, path); got != "SCRAPER_VERBOSE='1'\n" {
+				t.Errorf(".env.shared = %q", got)
+			}
 		})
 	}
 }

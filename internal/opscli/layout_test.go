@@ -200,6 +200,111 @@ func TestEnvEditOnTheNewLayoutEditsACopy(t *testing.T) {
 	}
 }
 
+// `lens env edit FILE` edits the Lens home's .env.shared the way it edits
+// .env (lens migrate-layout prints it when a resume stops on that file),
+// and drops a leading byte-order mark both from the copy the editor opens
+// and from what it saves: vim keeps a mark it read, and only Lens's dotenv
+// skips one, so a file that kept it would stop the resume again.
+func TestEnvEditFileEditsTheEnvSharedAndDropsAByteOrderMark(t *testing.T) {
+	h := newHarness(t, 0, nil)
+	app := newLayoutEnv(t, h, "")
+	shared := filepath.Join(app, ".env.shared")
+	if err := os.WriteFile(shared, []byte("\xef\xbb\xbfNO_PROXY='a'\nLENS_APP_USER='x'\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var seen string
+	h.Run = func(_ context.Context, argv []string) int {
+		raw, _ := os.ReadFile(argv[len(argv)-1])
+		seen = string(raw)
+		// The operator deletes the line; the editor puts a mark back.
+		_ = os.WriteFile(argv[len(argv)-1], []byte("\xef\xbb\xbfNO_PROXY='a'\n"), 0o600)
+		return 0
+	}
+	if code := h.Main("env", []string{"edit", shared}); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.stderr.String())
+	}
+	if seen != "NO_PROXY='a'\nLENS_APP_USER='x'\n" {
+		t.Fatalf("the editor got %q", seen)
+	}
+	if raw, _ := os.ReadFile(shared); string(raw) != "NO_PROXY='a'\n" {
+		t.Fatalf(".env.shared = %q", raw)
+	}
+	if fi, _ := os.Stat(shared); fi.Mode().Perm() != 0o640 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
+	}
+	if raw, err := os.ReadFile(filepath.Join(app, ".env")); err == nil {
+		t.Fatalf(".env written: %q", raw)
+	}
+
+	// Saving .env unchanged in an editor drops its mark too.
+	if err := os.WriteFile(filepath.Join(app, ".env"), []byte("\xef\xbb\xbfA='1'\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	h.Run = func(context.Context, []string) int { return 0 }
+	if code := h.Main("env", []string{"edit"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.stderr.String())
+	}
+	if raw, _ := os.ReadFile(filepath.Join(app, ".env")); string(raw) != "A='1'\n" {
+		t.Fatalf(".env = %q", raw)
+	}
+}
+
+// `lens env edit FILE` acts on the home's .env and .env.shared only, and
+// only on the new layout; as an operator it re-runs under sudo with FILE.
+func TestEnvEditFileRefusesOtherFilesAndTheOldLayout(t *testing.T) {
+	h := newHarness(t, 0, nil)
+	app := newLayoutEnv(t, h, "")
+	h.Run = func(_ context.Context, argv []string) int {
+		t.Errorf("the editor ran on %v", argv)
+		return 0
+	}
+	for _, f := range []string{filepath.Join(app, "config.json"), filepath.Join(t.TempDir(), ".env.shared"), "/etc/shadow"} {
+		if code := h.Main("env", []string{"edit", f}); code != 1 {
+			t.Errorf("edit %s: exit %d", f, code)
+		}
+	}
+	if code := h.Main("env", []string{"edit", "a", "b"}); code != 2 {
+		t.Errorf("two files: exit %d", code)
+	}
+	old := newHarness(t, 0, nil)
+	old.Run = h.Run
+	if code := old.Main("env", []string{"edit", "/opt/lens/.env.shared"}); code != 1 ||
+		!strings.Contains(old.stderr.String(), "only on the new layout") {
+		t.Errorf("old layout: exit %d, %q", code, old.stderr.String())
+	}
+
+	op := newHarness(t, 1000, nil)
+	op.trusted["/opt/lens"] = true
+	if code := op.Main("env", []string{"edit", "/opt/lens/.env.shared"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if got := strings.Join(op.lastExec(t).argv, " "); got != sudoPrefix+" /opt/lens/bin/lens env edit /opt/lens/.env.shared" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+// On the new layout `lens env set` refuses a value systemd and Lens's dotenv
+// would read differently (a ${...} dotenv expands, a backslash it
+// decodes), writing nothing, instead of falling back to dotenv's escapes.
+func TestEnvSetOnTheNewLayoutRefusesAValueTheReadersDisagreeOn(t *testing.T) {
+	h := newHarness(t, 0, nil)
+	app := newLayoutEnv(t, h, "OPENROUTER_API_KEY='sk'\n")
+	envFile := filepath.Join(app, ".env")
+	for _, v := range []string{`/var/lib/lens/${USER}.db`, `a\b`, `it's "q"`} {
+		h.stderr.Reset()
+		h.LookupEnv = func(k string) (string, bool) {
+			return map[string]string{"OPENROUTER_API_KEY": "sk2", "LENS_ACCESS_DB": v}[k], true
+		}
+		if code := h.Main("env", []string{"set", envFile, "OPENROUTER_API_KEY", "LENS_ACCESS_DB"}); code != 1 ||
+			!strings.Contains(h.stderr.String(), "LENS_ACCESS_DB's value has") {
+			t.Errorf("%q: exit %d, %q", v, code, h.stderr.String())
+		}
+		if raw, _ := os.ReadFile(envFile); string(raw) != "OPENROUTER_API_KEY='sk'\n" {
+			t.Errorf("%q: .env = %q", v, raw)
+		}
+	}
+}
+
 // With no .env, `lens env edit` on the new layout starts from a template.
 func TestEnvEditOnTheNewLayoutStartsFromATemplate(t *testing.T) {
 	h := newHarness(t, 0, nil)

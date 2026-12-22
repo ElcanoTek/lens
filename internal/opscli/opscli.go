@@ -395,7 +395,8 @@ Deploy and maintain
   lens host check|update|tools|upgrade [--yes] [--dry-run]
                                 packages, optional Node/npm/Go, stable Fedora
   lens env [show]               print /opt/lens/.env (secrets redacted)
-  lens env edit                 edit /opt/lens/.env in $EDITOR, then: lens restart
+  lens env edit [FILE]          edit /opt/lens/.env in $EDITOR, then: lens restart
+                                (FILE: /opt/lens/.env.shared, on boxes with release folders)
   lens config edit              edit /opt/lens/config.json in $EDITOR (boxes with release
                                 folders), then: lens restart
   lens tls status|reload|restart   Caddy controls (if installed)

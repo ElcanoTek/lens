@@ -487,24 +487,61 @@ func TestAppDirIsCleaned(t *testing.T) {
 }
 
 // TestSetRootKeyContentWritesWhatEveryReaderAgreesOn: on the new layout lens
-// env set writes a value with a single quote as KEY="value", not with
-// python-dotenv's \' escape, which systemd and the shell read differently
-// (and lens migrate-layout --resume refuses). A value with no such form
-// keeps the escaped form; every value reads back through Lens's dotenv.
+// env set writes a value in a form systemd, the shell and Lens's dotenv all
+// read as the same bytes (a value with a single quote as KEY="value", not
+// with python-dotenv's \' escape, which systemd and the shell read
+// differently and lens migrate-layout --resume refuses), and refuses a value
+// with no such form rather than writing one the readers disagree on.
 func TestSetRootKeyContentWritesWhatEveryReaderAgreesOn(t *testing.T) {
 	for _, tc := range []struct{ value, line string }{
 		{"plain", "K='plain'\n"},
 		{"bob's.internal", "K=\"bob's.internal\"\n"},
-		{`a\b`, `K='a\\b'` + "\n"},
-		{`it's "q"`, `K='it\'s "q"'` + "\n"},
+		{"$HOME $(id)", "K='$HOME $(id)'\n"},
 	} {
-		got := SetRootKeyContent("# keep\n", "K", tc.value)
-		if got != "# keep\n"+tc.line {
-			t.Errorf("%q written as %q, want %q", tc.value, got, "# keep\n"+tc.line)
+		got, err := SetRootKeyContent("# keep\n", "K", tc.value)
+		if err != nil || got != "# keep\n"+tc.line {
+			t.Errorf("%q written as %q (%v), want %q", tc.value, got, err, "# keep\n"+tc.line)
 		}
-		pairs, err := dotenv.Values(strings.NewReader(got), false)
-		if err != nil || len(pairs) != 1 || pairs[0].Value == nil || *pairs[0].Value != tc.value {
-			t.Errorf("%q reads back as %+v (%v)", tc.value, pairs, err)
+		// As lens serve's systemd does not, Lens's dotenv expands ${...}
+		// when it loads the file (lens access, lens token): both readings
+		// must give the value back.
+		for _, interpolate := range []bool{false, true} {
+			pairs, err := dotenv.Values(strings.NewReader(got), interpolate)
+			if err != nil || len(pairs) != 1 || pairs[0].Value == nil || *pairs[0].Value != tc.value {
+				t.Errorf("%q reads back (interpolate %v) as %+v (%v)", tc.value, interpolate, pairs, err)
+			}
+		}
+	}
+	for _, v := range []string{`/var/lib/lens/${USER}.db`, `a\b`, `it's "q"`, "it's `id`", "a\nb"} {
+		got, err := SetRootKeyContent("K='old'\n", "K", v)
+		var ue *UnportableError
+		if !errors.As(err, &ue) || ue.Key != "K" || got != "" {
+			t.Errorf("%q: got %q, %v; want it refused", v, got, err)
+		}
+	}
+}
+
+// TestSetRootKeyContentReplacesEveryBindingDotenvSees: the statements a key
+// is bound by are found as Lens's dotenv finds them, so none survives beside
+// the new line (dotenv would take the last one), and a leading byte-order
+// mark, which dotenv skips and systemd and the shell read into the first
+// key, goes: lens migrate-layout prints lens env set and lens env edit as
+// the way to fix both.
+func TestSetRootKeyContentReplacesEveryBindingDotenvSees(t *testing.T) {
+	for _, tc := range []struct{ name, raw, want string }{
+		{"byte-order mark", "\xef\xbb\xbfK=1\nA='a'\n", "K='2'\nA='a'\n"},
+		{"byte-order mark, other key", "\xef\xbb\xbfA='a'\n", "A='a'\nK='2'\n"},
+		{"export with a tab", "export\tK=1\nA='a'\n", "K='2'\nA='a'\n"},
+		{"quoted key", "'K'=1\n", "K='2'\n"},
+		{"bare key", "A='a'\nK\n", "A='a'\nK='2'\n"},
+		{"value over lines", "K=\"one\ntwo\"\nA='a'\n", "K='2'\nA='a'\n"},
+		{"duplicates", "K=1\n# note\nK=3\n", "K='2'\n# note\n"},
+		{"blank lines and indentation kept", "A='a'\n\n  K=1\n", "A='a'\n\n  K='2'\n"},
+		{"no final newline", "A='a'", "A='a'\nK='2'\n"},
+	} {
+		got, err := SetRootKeyContent(tc.raw, "K", "2")
+		if err != nil || got != tc.want {
+			t.Errorf("%s: %q became %q (%v), want %q", tc.name, tc.raw, got, err, tc.want)
 		}
 	}
 }

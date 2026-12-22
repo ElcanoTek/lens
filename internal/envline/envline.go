@@ -13,6 +13,11 @@ import (
 	"unicode"
 )
 
+// Unportable says what a value Format refuses has, for an error message:
+// "KEY's value has " + Unportable.
+const Unportable = "a backslash, a ${...} (which Lens's .env reader expands and systemd does not), a line break, " +
+	"or a single quote together with a double quote, $ or backtick"
+
 // Format returns KEY='value', or KEY="value" for a value with a single
 // quote, followed by a newline: forms all three readers take as the same
 // bytes, expanding nothing. ok is false for a value that has no such form:

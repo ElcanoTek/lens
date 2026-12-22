@@ -574,7 +574,16 @@ On such a box:
 - `lens config edit` edits a copy of `config.json` in root's
   `/run/lens-deploy` (starting from the defaults when there is none) and writes
   back only a JSON object, `root:lens 0640`, by rename. `lens env edit` does the
-  same for `.env`. Either takes effect after `lens restart`.
+  same for `.env` (`lens env edit /opt/lens/.env.shared` for that file), and
+  drops a leading byte-order mark from what it opens and what it saves. Either
+  takes effect after `lens restart`.
+- `lens env set` writes each value `KEY='value'`, or `KEY="value"` when it has
+  a single quote, replacing every statement that sets the key (an `export`
+  line, a bare `KEY` line, a duplicate) and dropping a leading byte-order
+  mark. A value with a backslash, a `${...}`, a line break, or a single quote
+  together with a double quote, `$` or backtick has no form that systemd,
+  the shell and Lens's dotenv all read alike, so it is refused and nothing is
+  written (bootstrap stops on it); spell it out without them.
 - Bootstrap makes its clone first: it reuses `/opt/lens-src` only when the
   current release's binary finds it root-only all the way down and git sees
   no change in it (an edited or untracked file would be staged into the
@@ -689,7 +698,7 @@ Every other box keeps the behaviour described above.
 | `lens host upgrade [--yes]` | Download latest stable Fedora release upgrade; print offline reboot command |
 | `lens rebuild [--from-source]` | Re-stage and restart the *current* checkout without fetching (verifies the signed release when `HEAD` is on a retained release tag; pass `--from-source` for pruned tags or explicit source builds). |
 | `lens env [show]` | Print `/opt/lens/.env` with anything matching `TOKEN\|KEY\|SECRET\|PASSWORD\|PUBKEY` redacted |
-| `lens env edit` | Open `/opt/lens/.env` in `$EDITOR` (default `vi`); follow with `lens restart` |
+| `lens env edit [FILE]` | Open `/opt/lens/.env` (or, with release folders, `FILE`: `/opt/lens/.env.shared`) in `$EDITOR` (default `vi`); follow with `lens restart` |
 | `lens submit FILE [options]` | Queue a dashboard run from a file on the host (see below) |
 | `lens access grant\|revoke <email>`, `lens access list` | Central-auth allowlist on this instance |
 | `lens token create\|list\|revoke` | API tokens (see below) |
@@ -988,7 +997,10 @@ What it does, in order (each step is recorded in a root-only journal,
    the pinned old home, now that the service is dead and its mounts
    detached), filtered to the keys and fields Lens uses
    (`LD_PRELOAD`, `LENS_HOME`, `LENS_BOOTSTRAP_*`, paths and images pointing
-   elsewhere are dropped) and written `root:lens 0640`. A `config.json` value
+   elsewhere are dropped) and written `root:lens 0640`. `LENS_ACCESS_DB` and
+   `LENS_API_TOKEN_DB` are carried from `.env` only: Lens reads them from
+   nowhere else and step 8 moves the database `.env` names, so in
+   `.env.shared` they are dropped and listed in `.env.rejected`. A `config.json` value
    is kept whenever Lens's own loader accepts it (`4.0` where a whole number
    is expected, `null` for the default), and the old
    `firecrawl_follow_redirects` is carried as `retry_follow_redirects`. Each value is
@@ -1005,13 +1017,14 @@ What it does, in order (each step is recorded in a root-only journal,
    since preflight stops it with the way on: move the database as `lens` into
    `/opt/lens/managed-files/` (from `/opt/lens/data/`, `.local/`, `.config/`
    or `.cache/` when it was in one of the folders step 5 carried, else from
-   the legacy home; the message names the path), write the file with the setting pointing there
-   (`sudo lens env edit` for `.env`, `sudo env KEY=<path> lens env set
-   /opt/lens/.env.shared KEY` for `.env.shared`), then resume. A file you
+   the legacy home; the message names the path), write `.env` with the setting pointing there
+   (`sudo lens env edit`), then resume. A file you
    write there is never rewritten, but resume holds it to what step 6 writes:
    it must be root's, in group `lens`, `0640` with one link (as `lens env
-   edit`, `lens env set` and `lens config edit` write it); a `.env` must
-   parse, set only the keys step 6 carries, and write each value as step 6
+   edit`, `lens env set` and `lens config edit` write it); a `.env` or
+   `.env.shared` must start without a byte-order mark, parse, set only the
+   keys step 6 carries (no database setting in `.env.shared`), and write
+   each value as step 6
    does (`KEY='value'`, `KEY="value"` for a value with a single quote, or
    `KEY=value` for a value of letters, digits and `_.,:/@%+=-` only: no
    spaces around `=`, no `export`, nothing after the value, which systemd,
@@ -1019,7 +1032,9 @@ What it does, in order (each step is recorded in a root-only journal,
    not point into the home outside `managed-files/` and must be spelled as
    step 6 writes it
    (the legacy default as `/opt/lens/data/access.db`, not `data/access.db`,
-   which step 8 would take for a custom path). A setting that spells the home
+   which step 8 would take for a custom path). Each refusal prints the
+   command that fixes it: `sudo lens env edit` for `.env`, `sudo lens env
+   edit /opt/lens/.env.shared` for `.env.shared`. A setting that spells the home
    through `/opt`'s resolved symlink (`/srv/opt/lens/...`) is read as the home. A
    `.env.shared` the service broke after preflight (it no longer parses, or
    holds a value step 6 cannot write) is not carried: it is listed in

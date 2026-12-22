@@ -1468,6 +1468,18 @@ func (m *Migrator) service(optional bool, args ...string) error {
 	return err
 }
 
+// envEditCommand is the command that rewrites a carried .env file in the
+// new home, root's: lens env edit, which writes it root:lens 0640 by rename
+// and drops a byte-order mark. Every problem resume finds in one (a key it
+// does not carry, a bare key, a statement not in its form, the mark) is
+// fixed in that editor, so the remedy is the same for each.
+func envEditCommand(name, dst string) string {
+	if name == ".env" {
+		return "sudo lens env edit"
+	}
+	return "sudo lens env edit " + dst
+}
+
 // checkWrittenEnv checks a .env or .env.shared already written in the new
 // home (by an earlier run, or by the operator after step 6 stopped): it
 // parses, and its database settings are what step 6 would have written. A
@@ -1476,10 +1488,7 @@ func (m *Migrator) service(optional bool, args ...string) error {
 // read by step 8 as a custom path, so the database is never moved to
 // /var/lib/lens.
 func (m *Migrator) checkWrittenEnv(name, dst string) error {
-	how := "sudo lens env edit"
-	if name != ".env" {
-		how = "sudo env KEY=value lens env set " + dst + " KEY"
-	}
+	how := envEditCommand(name, dst)
 	if err := m.checkWrittenOwner(dst, how); err != nil {
 		return err
 	}
@@ -1513,6 +1522,10 @@ func (m *Migrator) checkWrittenEnv(name, dst string) error {
 				"then run migrate-layout --resume (set it after the migration if Lens needs it)", at, key, how)
 		case b.Value == nil:
 			return fmt.Errorf("%s: %s has no value (no =); fix it with: %s, then run migrate-layout --resume", at, key, how)
+		case name == ".env.shared" && dbKey(*b.Key):
+			return fmt.Errorf("%s sets %s, which migration does not write to .env.shared (%s); remove it with: %s, "+
+				"then run migrate-layout --resume (set it in %s if Lens needs it)", at, key, sharedDBReason, how,
+				filepath.Join(filepath.Dir(dst), ".env"))
 		}
 		if _, ok := envLine(*b.Key, *b.Value); !ok {
 			return fmt.Errorf("%s: %w; change the value with: %s, then run migrate-layout --resume", at, &unwritableError{Key: key}, how)
@@ -1615,7 +1628,7 @@ func (m *Migrator) configure() error {
 			// longer be fixed where it is read from), it is not carried.
 			rejected = append(rejected, name+": the whole file ("+safeName(ferr.Error())+")")
 			m.j.note(name + " was not carried (" + safeName(ferr.Error()) + "); if Lens needs its settings, write " + dst +
-				" with: sudo env KEY=value lens env set " + dst + " KEY")
+				" with: " + envEditCommand(name, dst))
 			ferr, found = nil, false
 		}
 		if written {
@@ -1650,11 +1663,7 @@ func (m *Migrator) configure() error {
 				from = filepath.Join(m.o.App, rel)
 			}
 			into := filepath.Join(m.o.App, "managed-files")
-			how := "sudo lens env edit"
-			if name != ".env" {
-				how = "sudo env " + de.Key + "=" + filepath.Join(into, filepath.Base(from)) + " lens env set " + dst + " " + de.Key +
-					" (and any other key it should keep)"
-			}
+			how := envEditCommand(name, dst)
 			return fmt.Errorf("%w. Move it as %s (sudo -u %s mv %s %s/), write %s with %s pointing there (%s), "+
 				"and run migrate-layout --resume", de, m.o.User, m.o.User, from, into, dst, de.Key, how)
 		}
