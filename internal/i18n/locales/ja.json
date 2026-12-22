@@ -270,5 +270,9 @@
   "Pausing…": "一時停止中…",
   "Queued #{0}": "待機中 #{0}",
   "paused": "一時停止中",
-  "pausing": "一時停止処理中"
+  "pausing": "一時停止処理中",
+  "Your session has expired": "セッションの有効期限が切れました",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Lens の利用を続けるには再度サインインしてください。再度サインインするまでライブ更新は一時停止されます。",
+  "Live updates are paused. Sign in again to continue.": "ライブ更新は一時停止中です。続けるには再度サインインしてください。",
+  "Stay on page": "このページにとどまる"
 }

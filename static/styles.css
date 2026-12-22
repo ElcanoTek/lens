@@ -682,6 +682,23 @@ select option {
   gap: var(--space-4);
 }
 
+.session-expired-banner__body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.session-expired-banner__text {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.session-expired-banner__body .btn {
+  flex: 0 0 auto;
+}
+
 .monitor-title-row {
   display: flex;
   align-items: center;

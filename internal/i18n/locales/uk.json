@@ -270,5 +270,9 @@
   "Pausing…": "Призупинення…",
   "Queued #{0}": "У черзі №{0}",
   "paused": "призупинено",
-  "pausing": "призупиняється"
+  "pausing": "призупиняється",
+  "Your session has expired": "Термін дії вашого сеансу минув",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Увійдіть знову, щоб продовжити роботу з Lens. Оновлення в реальному часі призупинено, доки ви не увійдете знову.",
+  "Live updates are paused. Sign in again to continue.": "Оновлення в реальному часі призупинено. Увійдіть знову, щоб продовжити.",
+  "Stay on page": "Залишитися на сторінці"
 }

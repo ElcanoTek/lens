@@ -270,5 +270,9 @@
   "Pausing…": "일시 중지 중…",
   "Queued #{0}": "대기열 #{0}",
   "paused": "일시 중지됨",
-  "pausing": "일시 중지 중"
+  "pausing": "일시 중지 중",
+  "Your session has expired": "세션이 만료되었습니다",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Lens를 계속 사용하려면 다시 로그인하세요. 다시 로그인할 때까지 실시간 업데이트가 일시 중지됩니다.",
+  "Live updates are paused. Sign in again to continue.": "실시간 업데이트가 일시 중지되었습니다. 계속하려면 다시 로그인하세요.",
+  "Stay on page": "페이지에 머무르기"
 }

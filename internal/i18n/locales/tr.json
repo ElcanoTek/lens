@@ -270,5 +270,9 @@
   "Pausing…": "Duraklatılıyor…",
   "Queued #{0}": "Kuyrukta #{0}",
   "paused": "duraklatıldı",
-  "pausing": "duraklatılıyor"
+  "pausing": "duraklatılıyor",
+  "Your session has expired": "Oturumunuzun süresi doldu",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Lens'i kullanmaya devam etmek için tekrar giriş yapın. Tekrar giriş yapana kadar canlı güncellemeler duraklatılır.",
+  "Live updates are paused. Sign in again to continue.": "Canlı güncellemeler duraklatıldı. Devam etmek için tekrar giriş yapın.",
+  "Stay on page": "Sayfada kal"
 }

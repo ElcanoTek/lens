@@ -270,5 +270,9 @@
   "Pausing…": "正在暂停…",
   "Queued #{0}": "排队第 #{0} 位",
   "paused": "已暂停",
-  "pausing": "正在暂停"
+  "pausing": "正在暂停",
+  "Your session has expired": "您的会话已过期",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "请重新登录以继续使用 Lens。重新登录前，实时更新已暂停。",
+  "Live updates are paused. Sign in again to continue.": "实时更新已暂停。请重新登录以继续。",
+  "Stay on page": "留在当前页面"
 }

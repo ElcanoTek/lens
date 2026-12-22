@@ -270,5 +270,9 @@
   "Pausing…": "Pausando…",
   "Queued #{0}": "En cola #{0}",
   "paused": "pausado",
-  "pausing": "pausando"
+  "pausing": "pausando",
+  "Your session has expired": "Tu sesión ha caducado",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Vuelve a iniciar sesión para seguir usando Lens. Las actualizaciones en vivo están pausadas hasta que vuelvas a iniciar sesión.",
+  "Live updates are paused. Sign in again to continue.": "Las actualizaciones en vivo están pausadas. Vuelve a iniciar sesión para continuar.",
+  "Stay on page": "Permanecer en la página"
 }
