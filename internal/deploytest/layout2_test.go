@@ -45,7 +45,16 @@ case "$1" in
         exec "@REAL@" "$@" ;;
       check-trusted-tree) [ -z "${TRUST_LOG:-}" ] || echo "$*" >> "$TRUST_LOG"; exec "@REAL@" "$@" ;;
       migrate-access-db) shift 2; echo "migrate $*" >> "$MIGRATE_LOG" ;;
-      podman|firecrawl) v="$2"; shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "$v $* (.local: $l)" >> "$MIGRATE_LOG" ;;
+      podman|firecrawl) v="$2"; shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "$v $* (.local: $l)" >> "$MIGRATE_LOG"
+        # LENS_TEST_FIRECRAWL answers firecrawl as the real verb does when
+        # it removed something, could not list, or could not remove all.
+        if [ "$v" = firecrawl ]; then
+          case "${LENS_TEST_FIRECRAWL:-}" in
+            removed) echo "removed the retired Firecrawl stack's 1 container, 1 volume" ;;
+            list-fails) echo "lens internal firecrawl-service: podman volume ls -q: exit status 125" >&2; exit 1 ;;
+            remove-fails) echo "lens internal firecrawl-service: could not remove all of the retired Firecrawl stack's 1 image (an image another container uses is kept): podman rmi docker.io/library/redis:alpine: exit status 1" >&2; exit 1 ;;
+          esac
+        fi ;;
       *) exec "@REAL@" "$@" ;;
     esac ;;
   env) exec "@REAL@" "$@" ;;
@@ -687,6 +696,41 @@ func TestUpdateMakesTheServiceFoldersBeforePodman(t *testing.T) {
 		if !strings.HasSuffix(c, "(.local: yes)") {
 			t.Errorf("podman ran before the service's folders existed: %s", c)
 		}
+	}
+}
+
+// The Firecrawl cleanup on update only ever warns: a cleanup that removed
+// something is reported, and one that could not list the service's podman
+// storage or could not remove all of it (an image another container still
+// uses) warns, never reports success, and does not fail the update, which
+// switches to the new release and starts it as usual.
+func TestUpdateWarnsOnAFirecrawlCleanupItCouldNotFinish(t *testing.T) {
+	const removed = "removed the retired Firecrawl stack's 1 container, 1 volume"
+	const warned = "could not remove all of the retired Firecrawl stack as "
+	for _, tc := range []struct{ result, wantOut, wantErr string }{
+		{"removed", removed, ""},
+		{"list-fails", "", "podman volume ls -q: exit status 125"},
+		{"remove-fails", "", "could not remove all of the retired Firecrawl stack's 1 image"},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			b := newL2Box(t)
+			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+			sha2 := b.commit(t, "release 2")
+			r := b.update(t, "LENS_UPDATE_SKIP_DEEP=0", "LENS_TEST_FIRECRAWL="+tc.result)
+			mustOK(t, "update with a "+tc.result+" Firecrawl cleanup", r)
+			out := r.stdout + r.stderr
+			if !strings.Contains(readFile(t, b.migrateLog), "firecrawl --app-dir "+b.app+" --user "+b.user+" ") {
+				t.Fatalf("the update did not run the Firecrawl cleanup:\n%s", out)
+			}
+			if tc.wantOut != "" {
+				if !strings.Contains(out, tc.wantOut) || strings.Contains(out, warned) {
+					t.Errorf("the cleanup's result was not reported as done:\n%s", out)
+				}
+			} else if !strings.Contains(out, tc.wantErr) || !strings.Contains(out, warned+b.user) || strings.Contains(out, removed) {
+				t.Errorf("a cleanup that did not finish was not warned about, or was reported as done:\n%s", out)
+			}
+			b.assertOn(t, b.link(t, "current"), sha2)
+		})
 	}
 }
 
