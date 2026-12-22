@@ -461,7 +461,7 @@ ok "health check /health → 200 on releases/$release_id"
 lens_l2_prune "$LENS_BIN" "$APP_DIR" || warn "could not prune every older release"
 # Retired trees older than 14 days, by descriptor (lens internal
 # purge-retired; docs/DEPLOYMENT.md, "Retired trees").
-"$LENS_BIN" internal purge-retired --app-dir "$APP_DIR" --state-dir "$STATE_DIR" \
+"$LENS_BIN" internal purge-retired --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --src-dir "$INSTALL_SRC_DIR" \
   || warn "could not purge every retired tree (see above); the next update tries again"
 
 # ── step 7: Caddy / TLS ─────────────────────────────────────────────────

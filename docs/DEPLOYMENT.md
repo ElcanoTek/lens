@@ -844,7 +844,9 @@ Nothing a deploy replaces is deleted on the spot. It is renamed into a
 root-only (0700) folder on its own filesystem, under a UTC stamp:
 
 - `/opt/.lens-retired/<stamp>/`: `lens migrate-layout`'s old home, old clone
-  and journal; bootstrap's replaced clone;
+  and journal; bootstrap's replaced clone (a clone set with `LENS_SRC_DIR`
+  outside `/opt` is retired beside it, in its own parent's `.lens-retired`,
+  which the purge covers too);
 - `/opt/lens/.lens-retired/<stamp>-XXXXXX/`: a release folder that no longer
   verified, and the old `/opt/lens/data` once the access database lives in
   `/var/lib/lens`;
@@ -856,11 +858,15 @@ root-only (0700) folder on its own filesystem, under a UTC stamp:
 step of the next release switch, while the service is stopped, once
 `/opt/lens/.env` leaves `LENS_ACCESS_DB` and `LENS_API_TOKEN_DB` unset or
 names a path in `/var/lib/lens` for each; `lens migrate-layout` does the same
-in its step 8. Anything else keeps the folder, and the step says why: a path
+in its step 8, and only when the service itself, asked through the runner,
+finds that neither database (nor its default) resolves into `data/` through
+a link in the paths it owns (root never follows those links). Anything else
+keeps the folder, and the step says why: a path
 outside `/var/lib/lens` (root does not resolve where it leads, so a path
 through a symlink to the home counts as possibly in it), a line in a form
-systemd, the shell and Lens might read differently (as `lens env set`
-writes it is fine), or a `.env` that does not parse.
+systemd, the shell and Lens might read differently (a lone carriage return
+or a trailing backslash among them; a line as `lens env set` writes it is
+fine), or a `.env` that does not parse.
 
 After every healthy update, `lens internal purge-retired` deletes each
 stamped tree in those folders that is more than 14 days old. It works by
@@ -1278,9 +1284,13 @@ streams to root's side over a pipe. Root's own files (`.env`, `.env.shared`,
 briefly stop Lens so SQLite cannot change while `tar` reads it. The whole
 state directory is archived, not just the `.db` files: a stopped service can
 leave recent changes (sign-ins, allowlist edits, revocations) only in
-`access.db-wal`, which SQLite replays on the next open.
+`access.db-wal`, which SQLite replays on the next open. The archives hold
+secrets (`.env`'s keys, the session and token databases), so make them in a
+folder only you can enter, with a umask that keeps every file private
+(`sudo` keeps the stricter umask for root's `tar` too):
 
 ```bash
+umask 077 && mkdir -p -m 0700 ~/lens-backup && cd ~/lens-backup
 # On SELinux-enforcing Fedora add -p SELinuxContext=system_u:system_r:unconfined_service_t:s0
 # if tar is refused (see "Doctor and host maintenance" on systemd-run).
 asl() { sudo systemd-run --quiet --pipe --wait --collect -p User=lens -p Group=lens "$@"; }

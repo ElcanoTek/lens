@@ -309,6 +309,73 @@ func TestRetiredDirs(t *testing.T) {
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("RetiredDirs = %v, want %v", got, want)
 	}
+	// A clone outside /opt (LENS_SRC_DIR) has its old copies retired beside
+	// it, so its parent's .lens-retired is purged too; /opt/lens-src adds
+	// nothing new.
+	got = RetiredDirs("/opt/lens", "/var/lib/lens", "/srv/lens-src/", "/opt/lens-src", "")
+	want = []string{"/opt/.lens-retired", "/opt/lens/.lens-retired", "/var/lib/.lens-retired", "/srv/.lens-retired"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("RetiredDirs with clones = %v, want %v", got, want)
+	}
+}
+
+// The service's half resolves each database path as the service's
+// processes would: a link in the state directory (which the service owns)
+// into data, a default path that is such a link, a relative path through
+// the home, or a link to nothing all count as in use; paths that resolve
+// elsewhere, or a home without data, do not.
+func TestDataInUseResolvesLinksAsTheService(t *testing.T) {
+	setup := func(t *testing.T, env string) (app, state string, defaults map[string]string) {
+		app, state = t.TempDir(), t.TempDir()
+		if err := os.Mkdir(filepath.Join(app, "data"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(app, ".env"), strings.ReplaceAll(env, "STATE", state))
+		return app, state, map[string]string{"LENS_ACCESS_DB": filepath.Join(state, "access.db"), "LENS_API_TOKEN_DB": filepath.Join(state, "api_tokens.db")}
+	}
+	inUse := map[string]func(t *testing.T, app, state string){
+		"a token folder linked into data": func(t *testing.T, app, state string) {
+			if err := os.Symlink(filepath.Join(app, "data"), filepath.Join(state, "tokens")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the default access database linked into data": func(t *testing.T, app, state string) {
+			writeTestFile(t, filepath.Join(app, "data", "access.db"), "live")
+			if err := os.Symlink(filepath.Join(app, "data", "access.db"), filepath.Join(state, "access.db")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a link to nothing": func(t *testing.T, app, state string) {
+			if err := os.Symlink(filepath.Join(app, "data", "gone.db"), filepath.Join(state, "access.db")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, plant := range inUse {
+		app, state, defaults := setup(t, "LENS_API_TOKEN_DB='STATE/tokens/api_tokens.db'\n")
+		plant(t, app, state)
+		why, err := DataInUse(app, defaults)
+		if err != nil || why == "" {
+			t.Errorf("%s: DataInUse = %q, %v; want in use", name, why, err)
+		}
+	}
+	app, _, defaults := setup(t, "LENS_ACCESS_DB='data/../data/x.db'\n")
+	if why, _ := DataInUse(app, defaults); why == "" {
+		t.Error("a relative path into data is not in use")
+	}
+	app, state, defaults := setup(t, "LENS_API_TOKEN_DB='STATE/tokens/api_tokens.db'\n")
+	if err := os.Mkdir(filepath.Join(state, "tokens"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if why, err := DataInUse(app, defaults); why != "" || err != nil {
+		t.Errorf("databases in the state directory: %q, %v", why, err)
+	}
+	if err := os.Remove(filepath.Join(app, "data")); err != nil {
+		t.Fatal(err)
+	}
+	if why, err := DataInUse(app, defaults); why != "" || err != nil {
+		t.Errorf("no data folder: %q, %v", why, err)
+	}
 }
 
 // RetireData moves the legacy data folder into the home's root-only
@@ -374,6 +441,9 @@ func TestRetireDataKeepsDataStillInUse(t *testing.T) {
 		"LENS_ACCESS_DB=/var/lib/lens/access.db\n",
 		"export LENS_ACCESS_DB='/var/lib/lens/access.db'\n",
 		"LENS_ACCESS_DB='/var/lib/lens/access.db' # moved\n",
+		"# note\rLENS_API_TOKEN_DB=data/api_tokens.db\rexport LENS_API_TOKEN_DB='/var/lib/lens/api_tokens.db'\n",
+		"LENS_API_TOKEN_\\\nDB=data/api_tokens.db\n",
+		"# a comment \\\nLENS_ACCESS_DB=data/access.db\n",
 	} {
 		app := t.TempDir()
 		writeTestFile(t, filepath.Join(app, "data", "access.db"), "live")

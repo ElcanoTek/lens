@@ -11,10 +11,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/ElcanoTek/lens/internal/apitoken"
 	"github.com/ElcanoTek/lens/internal/auth"
 	"github.com/ElcanoTek/lens/internal/migrate"
 	"github.com/ElcanoTek/lens/internal/opscli"
@@ -139,8 +141,68 @@ func (d migrateDeps) migrate(args []string) int {
 		}
 		fmt.Fprintf(d.stdout, "updated LENS_ACCESS_DB in %s\n", envFile)
 	}
+	if why, ok := d.confirmDataUnused(bin, *user, app); !ok {
+		fmt.Fprintf(d.stdout, "kept %s: %s\n", filepath.Join(app, "data"), why)
+		return 0
+	}
 	if err := d.retireData(app, state, d.stdout); err != nil {
 		return fail("%v", err)
+	}
+	return 0
+}
+
+// dataInUseExit is `lens internal data-in-use`'s exit status for "a
+// database is in the data folder".
+const dataInUseExit = 3
+
+// confirmDataUnused asks the service, through the runner, whether a
+// database it would open resolves into <app>/data (dataInUseMain): the
+// paths pass through what the service owns, so only the service resolves
+// them (R6, R7). ok only on a clean "no"; anything else, a failure to ask
+// included, keeps data, which costs nothing but disk.
+func (d migrateDeps) confirmDataUnused(bin, user, app string) (why string, ok bool) {
+	var out strings.Builder
+	code, err := d.run(context.Background(), user, app, runner.Spec{
+		Binary: bin, Args: []string{"internal", "data-in-use", "--app-dir", app},
+		Stdout: &out, Stderr: d.stderr, Timeout: time.Minute, MaxOutput: 4096,
+	})
+	switch {
+	case err != nil:
+		return "could not ask the service where its databases are: " + err.Error(), false
+	case code == dataInUseExit:
+		return "the service says " + strings.TrimSpace(out.String()), false
+	case code != 0:
+		return fmt.Sprintf("could not ask the service where its databases are (exit %d)", code), false
+	}
+	return "", true
+}
+
+// dataInUseMain is `lens internal data-in-use --app-dir DIR`, run only as
+// the service: exit 0 when no database Lens would open (LENS_ACCESS_DB,
+// LENS_API_TOKEN_DB, or their defaults) resolves into DIR/data, 3 with the
+// reason on stdout when one does, 1 on an error (migrate.DataInUse).
+func dataInUseMain(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("lens internal data-in-use", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	appDir := fs.String("app-dir", "", "the Lens home")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *appDir == "" {
+		fmt.Fprintln(stderr, "usage: lens internal data-in-use --app-dir DIR")
+		return 2
+	}
+	if os.Geteuid() == 0 {
+		fmt.Fprintln(stderr, "lens internal data-in-use runs as the service account, not root")
+		return 2
+	}
+	why, err := migrate.DataInUse(filepath.Clean(*appDir), map[string]string{
+		"LENS_ACCESS_DB": auth.DefaultAccessDBPath, "LENS_API_TOKEN_DB": apitoken.DefaultDBPath,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "lens internal data-in-use: %v\n", err)
+		return 1
+	}
+	if why != "" {
+		fmt.Fprintln(stdout, why)
+		return dataInUseExit
 	}
 	return 0
 }

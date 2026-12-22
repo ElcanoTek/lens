@@ -313,6 +313,8 @@ func internalMain(args []string) int {
 			return submit.NewRunner().ServiceMain(rest, os.Stdin)
 		case "migrate-access-db":
 			return migrateAccessDBAsService(rest)
+		case "data-in-use":
+			return dataInUseMain(rest, os.Stdout, os.Stderr)
 		case "purge-retired":
 			return migrate.PurgeMain(rest, os.Stdout, os.Stderr)
 		case "doctor-service":

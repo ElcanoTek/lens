@@ -54,9 +54,15 @@ func stampAge(name string) (time.Time, bool) {
 
 // RetiredDirs are the .lens-retired folders an install uses: beside the
 // Lens home, inside it, and beside the state directory.
-func RetiredDirs(app, state string) []string {
+func RetiredDirs(app, state string, srcs ...string) []string {
 	var out []string
-	for _, d := range []string{filepath.Dir(app), app, filepath.Dir(state)} {
+	dirs := []string{filepath.Dir(app), app, filepath.Dir(state)}
+	for _, s := range srcs {
+		if s != "" {
+			dirs = append(dirs, filepath.Dir(filepath.Clean(s)))
+		}
+	}
+	for _, d := range dirs {
 		p := filepath.Join(d, retiredBase)
 		if !slices.Contains(out, p) {
 			out = append(out, p)
@@ -376,6 +382,15 @@ func dataStillNamed(envFile, state string) (string, error) {
 	}
 	for i, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSuffix(line, "\r")
+		// Readers split lines at more than \n (dotenv and systemd at a lone
+		// \r too) and systemd joins a line ending in a backslash to the
+		// next: either could hide a database line from the checks below.
+		if envline.HasControl(strings.ReplaceAll(line, "\t", "")) {
+			return fmt.Sprintf(".env line %d has a line break or control character other than a newline", i+1), nil
+		}
+		if strings.HasSuffix(line, "\\") {
+			return fmt.Sprintf(".env line %d ends with a backslash, which systemd joins to the next line", i+1), nil
+		}
 		if strings.HasPrefix(line, "#") {
 			continue // a comment to every reader
 		}
@@ -413,7 +428,9 @@ func retiredFolder(dir string, rootUID uint32, now time.Time) (string, error) {
 	return out, nil
 }
 
-// PurgeMain is `lens internal purge-retired --app-dir DIR --state-dir DIR`,
+// PurgeMain is `lens internal purge-retired --app-dir DIR --state-dir DIR
+// [--src-dir DIR]` (the root clone, whose parent holds the trees bootstrap
+// and migration retire an old clone into),
 // which update.sh and bootstrap run as root from the release they just made
 // current, once that release is healthy: Purge over RetiredDirs. Whose
 // entries are inside does not matter: every retired tree is in root's 0700
@@ -424,8 +441,9 @@ func PurgeMain(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	appDir := fs.String("app-dir", "", "the Lens home (root-trusted)")
 	stateDir := fs.String("state-dir", "", "the service's state directory (/var/lib/lens)")
+	srcDir := fs.String("src-dir", "", "the root clone (/opt/lens-src)")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *appDir == "" || *stateDir == "" {
-		fmt.Fprintln(stderr, "usage: lens internal purge-retired --app-dir DIR --state-dir DIR")
+		fmt.Fprintln(stderr, "usage: lens internal purge-retired --app-dir DIR --state-dir DIR [--src-dir DIR]")
 		return 2
 	}
 	fail := func(err error) int {
@@ -440,11 +458,91 @@ func PurgeMain(args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	err := Purge(PurgeOptions{
-		Dirs: RetiredDirs(app, state), Keep: RetiredKeep, Now: time.Now().UTC(),
+		Dirs: RetiredDirs(app, state, *srcDir), Keep: RetiredKeep, Now: time.Now().UTC(),
 		Trusted: trust.Check, Stdout: stdout, Stderr: stderr,
 	})
 	if err != nil {
 		return fail(err)
 	}
 	return 0
+}
+
+// DataInUse is the service's half of retiring data (run as the service
+// through the runner, `lens internal data-in-use`): it reads the home's
+// .env as the service's dotenv does, takes each database's path (defaults
+// gives the path when the key is unset; a relative one is resolved against
+// the home, the service's working directory), resolves the links on it as
+// the service's processes would, and says why one is at or below the
+// home's data folder, resolved the same way ("" when none is, or there is
+// no data folder). Root never resolves these paths itself (R7): the service
+// owns what they pass through, and root acts only on the answer, by keeping
+// data when in doubt. A path that cannot be resolved counts as in use.
+func DataInUse(app string, defaults map[string]string) (string, error) {
+	data, err := filepath.EvalSymlinks(filepath.Join(app, dataDir))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", err
+	}
+	raw, err := readNoFollow(filepath.Join(app, ".env"), maxConfig)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	pairs, err := parseEnv(raw)
+	if err != nil {
+		return ".env " + err.Error(), nil
+	}
+	keys := make([]string, 0, len(defaults))
+	for k := range defaults {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		value, set := defaults[key], false
+		for _, p := range pairs {
+			if p.Key == key {
+				set = true
+				if p.Value == nil {
+					return key + " is named without a value", nil
+				}
+				value = *p.Value
+			}
+		}
+		if !filepath.IsAbs(value) {
+			value = filepath.Join(app, value)
+		}
+		resolved, err := resolveExisting(filepath.Clean(value))
+		if err != nil {
+			return fmt.Sprintf("%s (%s) cannot be resolved: %v", key, safeName(value), err), nil
+		}
+		if atOrBelow(resolved, data) {
+			how := "set to"
+			if !set {
+				how = "defaults to"
+			}
+			return fmt.Sprintf("%s %s %s, which resolves to %s, in %s", key, how, safeName(value), safeName(resolved), data), nil
+		}
+	}
+	return "", nil
+}
+
+// resolveExisting is p with every link on its longest existing prefix
+// resolved, and the rest appended: where a database that does not exist yet
+// would be made.
+func resolveExisting(p string) (string, error) {
+	rest := ""
+	for d := p; ; d = filepath.Dir(d) {
+		r, err := filepath.EvalSymlinks(d)
+		if err == nil {
+			return filepath.Join(r, rest), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || d == filepath.Dir(d) {
+			return "", err
+		}
+		if _, lerr := os.Lstat(d); lerr == nil {
+			return "", fmt.Errorf("%s is a link to nothing", d) // where it points is unknown here
+		}
+		rest = filepath.Join(filepath.Base(d), rest)
+	}
 }
