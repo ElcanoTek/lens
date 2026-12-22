@@ -7,12 +7,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ElcanoTek/lens/internal/migrate"
 	"github.com/ElcanoTek/lens/internal/runner"
 )
 
@@ -55,6 +58,9 @@ func newMigrateHarness(t *testing.T, env string) *migrateHarness {
 			}
 			h.envWrites = append(h.envWrites, v...)
 			return nil
+		},
+		retireData: func(app string, stdout io.Writer) error {
+			return migrate.RetireData(app, uint32(os.Geteuid()), time.Now().UTC(), stdout)
 		},
 	}
 	h.stdout, h.stderr = &h.out, &h.err
@@ -108,6 +114,46 @@ func TestInternalMigrateRunsAsTheServiceAndRewritesEnvItself(t *testing.T) {
 		if fi, _ := os.Stat(h2.state); fi.Mode().Perm() != 0o700 {
 			t.Fatal("root changed an existing state directory's mode")
 		}
+	}
+}
+
+// Once the access database lives in the state directory (the service step
+// succeeded and .env names no database in data/), the legacy data folder is
+// retired into the home's root-only .lens-retired, where a later update
+// purges it; while the step fails, or .env still names it, data stays.
+func TestInternalMigrateRetiresTheLegacyDataFolder(t *testing.T) {
+	h := newMigrateHarness(t, "")
+	target := filepath.Join(h.state, "access.db")
+	if err := os.WriteFile(filepath.Join(h.app, ".env"), []byte(`LENS_ACCESS_DB="`+target+"\"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(h.app, "data"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.app, "data", "access.db"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	failing := *h
+	failing.run = func(context.Context, string, string, runner.Spec) (int, error) { return 1, nil }
+	if code := failing.migrateDeps.migrate([]string{"--app-dir", h.app, "--state-dir", h.state, "--user", "lens"}); code == 0 {
+		t.Fatal("a failed service step exited 0")
+	}
+	if _, err := os.Lstat(filepath.Join(h.app, "data", "access.db")); err != nil {
+		t.Fatalf("data was retired although the service step failed: %v", err)
+	}
+
+	if code := h.migrate(); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if _, err := os.Lstat(filepath.Join(h.app, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("data is still in the home: %v", err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(h.app, ".lens-retired", "*", "data", "access.db")); len(m) != 1 {
+		t.Fatalf("retired data: %v; stdout %s", m, h.out.String())
+	}
+	if !strings.Contains(h.out.String(), "retired "+filepath.Join(h.app, "data")) {
+		t.Errorf("stdout does not say data was retired: %s", h.out.String())
 	}
 }
 

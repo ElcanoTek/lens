@@ -55,16 +55,12 @@ var (
 type Runner struct {
 	Geteuid    func() int
 	LookupUser func(name string) (uid, gid int, err error)
-	Chown      func(path string, uid, gid int) error
 	Executable func() (string, error)
 	// Exec replaces the process with argv (sudo re-run); it returns only on
 	// failure.
-	Exec func(argv, env []string) error
-	// AsServiceUser re-executes `lens <args...>` as the service user; see
-	// opscli.AsServiceUser.
-	AsServiceUser func(args []string) (done bool, code int)
-	AppDir        string
-	ServiceUser   string
+	Exec        func(argv, env []string) error
+	AppDir      string
+	ServiceUser string
 	// The new layout (internal/submit/newlayout.go).
 	NewLayout func() bool
 	Getenv    func(string) string
@@ -86,8 +82,8 @@ type Runner struct {
 // NewRunner returns a Runner wired to the real machine.
 func NewRunner() *Runner {
 	return &Runner{
-		Geteuid: os.Geteuid, LookupUser: lookupUser, Chown: os.Chown, Executable: os.Executable,
-		Exec: execReplace, AsServiceUser: opscli.AsServiceUser,
+		Geteuid: os.Geteuid, LookupUser: lookupUser, Executable: os.Executable,
+		Exec:   execReplace,
 		AppDir: opscli.AppDir(), ServiceUser: opscli.ServiceUser(),
 		NewLayout: opscli.NewLayout, Getenv: os.Getenv, LookupUID: lookupUID, StartOpener: startOpener,
 		Getwd: os.Getwd, Trusted: trust.Check,
@@ -190,7 +186,10 @@ func (r *Runner) operator(args []string) int {
 		return 2
 	}
 	file := args[0]
-	if r.NewLayout != nil && r.NewLayout() && !r.callerIsService() {
+	// A caller who is neither root nor the service re-runs under sudo
+	// whatever the home looks like to it (a 0750 root:lens home is closed to
+	// an operator outside the group): root decides the layout.
+	if !r.callerIsService() && (r.Geteuid() != 0 || (r.NewLayout != nil && r.NewLayout())) {
 		// Root never looks at FILE on the new layout: the opener reads it
 		// as the caller (R11). The service account itself needs no root:
 		// it reads FILE and writes its own spool entry below, as before.
@@ -206,6 +205,15 @@ func (r *Runner) operator(args []string) int {
 			return 2
 		}
 		return r.operatorNewLayout(file, opts)
+	}
+	// Off the release-folder layout only the service account itself
+	// submits, writing its own spool entry: root never writes into the
+	// service's spool nor hands off with runuser (F-127 redesign, R6 and
+	// R11), and such a home has no runner to hand off through.
+	if !r.callerIsService() {
+		fmt.Fprintf(r.Stderr, "lens submit: %s is not on the release-folder layout, so lens submit runs only as the service account %s itself; nothing was queued\n",
+			r.AppDir, r.ServiceUser)
+		return 1
 	}
 	if !isRegular(file) {
 		fmt.Fprintf(r.Stderr, "lens submit: no such file: %s\n", file)
@@ -227,16 +235,6 @@ func (r *Runner) operator(args []string) int {
 	if opts.categories != "" && !isRegular(opts.categories) {
 		fmt.Fprintf(r.Stderr, "lens submit: no such categories file: %s\n", opts.categories)
 		return 1
-	}
-
-	uid, gid, err := r.LookupUser(r.ServiceUser)
-	if err != nil {
-		fmt.Fprintf(r.Stderr, "lens: service account %q missing — run bootstrap.sh\n", r.ServiceUser)
-		return 1
-	}
-	euid := r.Geteuid()
-	if euid != 0 && euid != uid {
-		return r.sudo(file, opts)
 	}
 
 	spool := filepath.Join(r.AppDir, "managed-files", "spool")
@@ -266,29 +264,10 @@ func (r *Runner) operator(args []string) int {
 	if err := install(file, filepath.Join(entry, name)); err != nil {
 		return fail(err)
 	}
-	if euid == 0 {
-		if err := chownTree(r.Chown, entry, uid, gid); err != nil {
-			return fail(err)
-		}
-	}
 	if url, ok := envFileValue(filepath.Join(r.AppDir, ".env"), "LENS_PUBLIC_URL"); ok {
-		// Forwarded to the service-user re-run (opscli passes it through).
 		_ = os.Setenv("LENS_PUBLIC_URL", url)
 	}
-	clientArgs := append([]string{"--entry", entry, "--input", name}, opts.forward()...)
-	if euid == uid {
-		return r.client(clientArgs)
-	}
-	// Validation and the hand-off run as the service user, never as root.
-	done, code := r.AsServiceUser(append([]string{"submit"}, clientArgs...))
-	if !done {
-		return r.client(clientArgs)
-	}
-	// In production AsServiceUser only returns after a failed exec.
-	if code != 0 {
-		_ = os.RemoveAll(entry)
-	}
-	return code
+	return r.client(append([]string{"--entry", entry, "--input", name}, opts.forward()...))
 }
 
 // callerIsService reports whether lens submit runs as the service account
@@ -348,15 +327,6 @@ func install(src, dst string) error {
 		return err
 	}
 	return os.Chmod(dst, 0o640) //nolint:gosec // install -m 0640: the service user reads it; umask must not narrow it
-}
-
-func chownTree(chown func(string, int, int) error, root string, uid, gid int) error {
-	return filepath.WalkDir(root, func(path string, _ os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		return chown(path, uid, gid)
-	})
 }
 
 // envFileValue reads KEY=value from a .env the way the bash CLI's awk did:

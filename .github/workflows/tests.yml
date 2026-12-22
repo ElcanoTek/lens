@@ -185,6 +185,10 @@ jobs:
       # scripts/lib/*.sh (the list lives in the Makefile).
       - name: Check deployment scripts
         run: make shellcheck
+      # No root shape the F-127 redesign forbids (chown -R, .env writes,
+      # rsync into the home, StateDirectory=, S paths, mktemp parents).
+      - name: Root gate
+        run: make root-gate
 
   deploy-build:
     # The deploy path builds with whatever Go the box's dnf provides and lets
@@ -205,11 +209,13 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache: false
-      - name: Build and relocate a deployment release
+      - name: Build and seal a release folder, as update.sh stages one
         shell: bash
         run: |
+          set -euo pipefail
           source scripts/lib/deploy.sh
           APP_DIR="$(mktemp -d "$RUNNER_TEMP/lens-go.XXXXXX")"
+          mkdir "$APP_DIR/releases"
           # Unprivileged stand-in for /var/cache/lens-build.
           export LENS_BUILD_CACHE="$APP_DIR/cache"
           # Whatever GOTOOLCHAIN the runner image or setup-go left in the
@@ -217,15 +223,27 @@ jobs:
           # let lens_build / the Makefile choose (auto), as on a Fedora box.
           unset GOTOOLCHAIN
           sha="$(git rev-parse HEAD)"
-          mkdir "$APP_DIR/staging"
-          # A staging tree, like update.sh's: release files only, no .git.
-          rsync -a "${LENS_STATE_EXCLUDES[@]}" ./ "$APP_DIR/staging/"
-          lens_build "$APP_DIR/staging" "$sha" "$(git describe --tags --always)"
-          # Bootstrap re-runs rebuild over an existing tree; that must succeed too.
-          lens_build "$APP_DIR/staging" "$sha" "$(git describe --tags --always)"
-          mv "$APP_DIR/staging" "$APP_DIR/live"
-          "$APP_DIR/live/bin/lens" --version
-          "$APP_DIR/live/bin/lens" --version | grep -F "$sha"
-          # The binary carries its assets; nothing else of the tree is needed.
-          cp "$APP_DIR/live/bin/lens" "$RUNNER_TEMP/lens-alone"
-          (cd / && "$RUNNER_TEMP/lens-alone" --version)
+          # update.sh's source build: release files only (no .git) in a
+          # work tree under releases/, built there.
+          WORK="$(mktemp -d "$APP_DIR/releases/.build-XXXXXX")"
+          rsync -a "${LENS_STATE_EXCLUDES[@]}" ./ "$WORK/tree/"
+          lens_build "$WORK/tree" "$sha" "$(git describe --tags --always)"
+          # A bootstrap re-run rebuilds over an existing tree; that must succeed too.
+          lens_build "$WORK/tree" "$sha" "$(git describe --tags --always)"
+          "$WORK/tree/bin/lens" --version | grep -F "$sha"
+          # lens_l2_stage's folder: bin/lens, scripts/, deploy/, REVISION,
+          # sealed by the binary just built (modes normalised, MANIFEST last).
+          # Verifying it needs a root-trusted path, which deploytest's root
+          # cases cover; here the seal and the relocated binary are checked.
+          rel="$APP_DIR/releases/.incoming-ci"
+          mkdir -p "$rel/bin"
+          cp --preserve=mode "$WORK/tree/bin/lens" "$rel/bin/lens"
+          cp -R --preserve=mode scripts "$rel/scripts"
+          cp -R --preserve=mode deploy "$rel/deploy"
+          printf '%s\n' "$sha" > "$rel/REVISION"
+          "$WORK/tree/bin/lens" internal release-seal "$rel"
+          grep -q ' bin/lens$' "$rel/MANIFEST"
+          rm -rf "$WORK"
+          mv -T "$rel" "$APP_DIR/releases/src-${sha:0:12}-ci"
+          # The binary carries its assets; it runs from anywhere.
+          (cd / && "$APP_DIR/releases/src-${sha:0:12}-ci/bin/lens" --version) | grep -F "$sha"

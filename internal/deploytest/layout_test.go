@@ -15,58 +15,40 @@ import (
 	"github.com/ElcanoTek/lens/internal/trust"
 )
 
-// The new layout's unit is lens.service without the *Directory= directives:
-// systemd's StateDirectory= chowns /var/lib/lens recursively as root on every
-// start, following whatever the service planted there. Every other line is
-// lens.service's own.
-func TestLayout2UnitIsLensServiceWithoutStateDirectory(t *testing.T) {
-	old, unit := read(t, "deploy/lens.service"), read(t, "deploy/lens-layout2.service")
-	directive := func(line string) string {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			return ""
-		}
-		return line
-	}
-	var want, got []string
-	for _, line := range strings.Split(old, "\n") {
-		if d := directive(line); d != "" && !strings.HasPrefix(d, "StateDirectory") {
-			want = append(want, d)
-		}
-	}
-	for _, line := range strings.Split(unit, "\n") {
-		d := directive(line)
+// The unit has none of the *Directory= directives: systemd's
+// StateDirectory= chowns /var/lib/lens recursively as root on every start,
+// following whatever the service planted there (R2). scripts/root-gate.sh
+// keeps them out of every file; this pins the one unit Lens ships.
+func TestLayout2UnitHasNoStateDirectory(t *testing.T) {
+	for _, line := range strings.Split(read(t, "deploy/lens-layout2.service"), "\n") {
+		d := strings.TrimSpace(line)
 		for _, bad := range []string{"StateDirectory", "CacheDirectory", "LogsDirectory", "ConfigurationDirectory", "RuntimeDirectory"} {
 			if strings.HasPrefix(d, bad) {
 				t.Errorf("lens-layout2.service has %s", d)
 			}
 		}
-		if d != "" {
-			got = append(got, d)
-		}
 	}
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Errorf("lens-layout2.service drifted from lens.service:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	if exists(filepath.Join(repo(t), "deploy", "lens.service")) {
+		t.Error("deploy/lens.service is back: the old layout's unit, with StateDirectory=")
 	}
 }
 
-// Both root scripts decide the layout once, from bash before a binary exists;
-// on the new layout they take the release-folder path (scripts/lib/layout2.sh)
-// and leave before every old-layout step, which keeps main's code and only
-// asks the verified binary to confirm the old answer.
+// Both root scripts decide the layout once, from bash before a binary exists,
+// take only the release-folder path (scripts/lib/layout2.sh), and refuse a
+// home on any other layout before any step, printing the migration
+// procedure for an old-layout one. No old-layout step is left after the
+// refusal (F-127 redesign, PR 6).
 func TestRootScriptsGateTheNewLayout(t *testing.T) {
 	for script, wants := range map[string][]string{
 		"scripts/update.sh": {
 			`lens_layout2_home "$APP_DIR" || layout_rc=$?`,
+			"if [[ \"$NEW_LAYOUT\" != 1 ]]; then\n  lens_migrate_procedure >&2\n  die",
 			`export LENS_RELEASE_NEED_LAYOUT2=1`,
 			`"$CUR_BIN" internal check-trusted-tree "$SRC_DIR"`,
-			`if [[ "$NEW_LAYOUT" != 1 ]]; then ensure_auth_pubkey; fi`,
-			`if [[ "$NEW_LAYOUT" != 1 ]]; then ensure_rootless_podman; fi`,
 			`lens_l2_stage "$staged_bin" "$APP_DIR" "$release_id" "$SRC_DIR" "$after_sha" "$staged_bin"`,
 			`bash "$APP_DIR/releases/$release_id/scripts/update.sh" --repo "$SRC_DIR"`,
 			`ensure_auth_pubkey_root "$NEW_BIN"`,
 			`"$NEW_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER"`,
-			`if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then` + "\n  die",
 		},
 		"scripts/bootstrap.sh": {
 			`lens_layout2_home "$APP_DIR" || layout_rc=$?`,
@@ -75,8 +57,6 @@ func TestRootScriptsGateTheNewLayout(t *testing.T) {
 			`lens_l2_stage "$staged_bin" "$HOME_DIR" "$release_id" "$INSTALL_SRC_DIR" "$deploy_sha" "$staged_bin"`,
 			`"$LENS_BIN" internal migrate-access-db --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --user "$APP_USER"`,
 			`LENS_APP_USER="$APP_USER" "$LENS_BIN" env set "$ENV_FILE"`,
-			`install -m 0644 "$PRIV_DIR/tree/deploy/lens.service" /etc/systemd/system/lens.service`,
-			`if lens_new_layout "$PRIV_DIR/lens" "$APP_DIR"; then` + "\n  die",
 		},
 	} {
 		src := read(t, script)
@@ -85,16 +65,19 @@ func TestRootScriptsGateTheNewLayout(t *testing.T) {
 				t.Errorf("%s lost %q", script, want)
 			}
 		}
-	}
-	// The new layout leaves update.sh before the old path's first step.
-	src := read(t, "scripts/update.sh")
-	if exit, old := strings.Index(src, "  exit 0\nfi\n\nstep \"2/4  Building staging release\""), strings.Index(src, `STAGING="$(mktemp -d`); exit < 0 || old < exit {
-		t.Error("update.sh's new-layout path does not end before the old one starts")
-	}
-	// Bootstrap's .env chown is the old layout's only.
-	src = read(t, "scripts/bootstrap.sh")
-	if !strings.Contains(src, "if [[ \"$NEW_LAYOUT\" != 1 ]]; then\n  chown \"$APP_USER:$APP_USER\" \"$ENV_FILE\"") {
-		t.Error("bootstrap.sh chowns .env to the service on the new layout")
+		// Nothing of the old path survives: no unit in /etc/systemd/system,
+		// no service-owned staging, no chown of the home or .env.
+		for i, line := range strings.Split(src, "\n") {
+			code := strings.TrimSpace(line)
+			if strings.HasPrefix(code, "#") {
+				continue
+			}
+			for _, old := range []string{"/etc/systemd/system/lens.service", ".staging.", "lens_new_layout", "chown -R", `chown "$APP_USER`, "PRIV_DIR"} {
+				if strings.Contains(code, old) {
+					t.Errorf("%s:%d keeps the old path's %q: %s", script, i+1, old, code)
+				}
+			}
+		}
 	}
 }
 
@@ -183,24 +166,6 @@ func TestUpdateRefusesAServiceOwnedHomeHoldingReleaseFolders(t *testing.T) {
 		t.Fatal("the installed release changed")
 	}
 	b.assertPythonRelease(t)
-}
-
-// Bootstrap's old path asks the verified binary the same question before
-// its sync: a binary that reads the home as release folders stops it before
-// rsync --delete runs over the home.
-func TestBootstrapStopsWhenTheLayoutChecksDisagree(t *testing.T) {
-	block := between(t, read(t, "scripts/bootstrap.sh"), "# The verified binary confirms step 2's answer", "rsync -a --delete")
-	app, priv := t.TempDir(), t.TempDir()
-	installedRelease(t, app)
-	for trusted, want := range map[string]bool{"0": false, "1": true} {
-		write(t, filepath.Join(priv, "lens"), "#!/bin/sh\n[ \"$1 $2\" = \"internal check-trusted\" ] && [ "+trusted+" = 1 ]\n", 0o755)
-		r := runCmd(t, []string{bashPath(t), "-euc", `. "$1"; die() { echo "DIE $*" >&2; exit 3; }; APP_DIR="$2" PRIV_DIR="$3"
-` + block + `echo synced`, "test", lib(t), app, priv})
-		stopped := r.code == 3 && strings.Contains(r.stderr, "DIE the layout checks disagree about "+app)
-		if stopped != want || (!want && (r.code != 0 || !strings.Contains(r.stdout, "synced"))) {
-			t.Fatalf("binary trusts the home: %s: exit %d\n%s\n%s", trusted, r.code, r.stdout, r.stderr)
-		}
-	}
 }
 
 // installedRelease puts a release folder in app, current pointing at it, as
@@ -361,26 +326,6 @@ func TestLensLockIgnoresAnOlderUpdatersFlag(t *testing.T) {
 		extend("LIB="+lib(t), "LENS_DEPLOY_TMP="+deploy))
 	if r.code != 0 || strings.TrimSpace(r.stdout) != "ran" {
 		t.Fatalf("the re-exec'd script did not run: exit %d: %s %s", r.code, r.stdout, r.stderr)
-	}
-}
-
-// The verified binary's answer needs an installed release too, so it agrees
-// with bash about an empty home instead of stopping the deploy.
-func TestLensNewLayoutNeedsAnInstalledRelease(t *testing.T) {
-	dir := t.TempDir()
-	yes := filepath.Join(dir, "yes")
-	write(t, yes, "#!/bin/sh\nexit 0\n", 0o755)
-	app := filepath.Join(dir, "app")
-	check := func() int { return bash(t, `. "$1"; lens_new_layout "$2" "$3"`, []string{lib(t), yes, app}).code }
-	if err := os.Mkdir(app, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if check() == 0 {
-		t.Error("an empty home is the new layout to a binary that trusts it")
-	}
-	installedRelease(t, app)
-	if check() != 0 {
-		t.Error("an installed home the binary trusts is not the new layout")
 	}
 }
 

@@ -246,7 +246,11 @@ func serviceCommand(cmd string, args []string) int {
 //	    JSON for root (internal/doctor); refused as root.
 //	lens internal migrate-access-db --app-dir DIR --state-dir DIR
 //	    root's side of the access database migration on the new layout
-//	    (internalmigrate.go).
+//	    (internalmigrate.go); retires the legacy data folder once nothing
+//	    names a database in it.
+//	lens internal purge-retired --app-dir DIR --state-dir DIR [--user USER]
+//	    delete retired trees older than 14 days from the root-only
+//	    .lens-retired folders, by descriptor (migrate.Purge).
 //
 //	lens internal release-seal|release-verify [--] DIR
 //	    seal a release folder, or verify a sealed one (internal/release).
@@ -297,6 +301,8 @@ func internalMain(args []string) int {
 			return submit.NewRunner().ServiceMain(rest, os.Stdin)
 		case "migrate-access-db":
 			return migrateAccessDBAsService(rest)
+		case "purge-retired":
+			return migrate.PurgeMain(rest, opscli.ServiceUser(), os.Stdout, os.Stderr)
 		case "doctor-service":
 			if os.Geteuid() == 0 {
 				fmt.Fprintln(os.Stderr, "lens internal doctor-service runs as the service account, not root")

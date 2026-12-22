@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/ElcanoTek/lens/internal/auth"
+	"github.com/ElcanoTek/lens/internal/migrate"
 	"github.com/ElcanoTek/lens/internal/opscli"
 	"github.com/ElcanoTek/lens/internal/runner"
 	"github.com/ElcanoTek/lens/internal/trust"
@@ -31,7 +32,10 @@ type migrateDeps struct {
 	stage func() (string, func(), error)
 	run   func(ctx context.Context, user, home string, spec runner.Spec) (int, error)
 	// setEnv writes root's .env (opscli.SetRootEnv).
-	setEnv         func(path, user string, values [][2]string) error
+	setEnv func(path, user string, values [][2]string) error
+	// retireData retires <app>/data once .env names no database in it
+	// (migrate.RetireData).
+	retireData     func(app string, stdout io.Writer) error
 	stdout, stderr io.Writer
 }
 
@@ -41,7 +45,11 @@ func realMigrateDeps() migrateDeps {
 		run: func(ctx context.Context, user, home string, spec runner.Spec) (int, error) {
 			return runner.New(user, home).Run(ctx, spec)
 		},
-		setEnv: opscli.SetRootEnv, stdout: os.Stdout, stderr: os.Stderr,
+		setEnv: opscli.SetRootEnv,
+		retireData: func(app string, stdout io.Writer) error {
+			return migrate.RetireData(app, 0, time.Now().UTC(), stdout)
+		},
+		stdout: os.Stdout, stderr: os.Stderr,
 	}
 }
 
@@ -64,6 +72,11 @@ func migrateAccessDBAsService(args []string) int {
 //   - Root then reads .env itself (root's file on the new layout) and, when
 //     it names the legacy default, writes its own constant target there. The
 //     service's output is only passed on as text (R7).
+//   - Last, the legacy data folder (<home>/data, where the access database
+//     lived before /var/lib/lens) is retired into the home's root-only
+//     .lens-retired once .env names no database in it: the database the
+//     service uses is in the state directory by now. A later update purges
+//     it after 14 days (migrate.RetireData, migrate.Purge).
 func (d migrateDeps) migrate(args []string) int {
 	fs := flag.NewFlagSet("lens internal migrate-access-db", flag.ContinueOnError)
 	fs.SetOutput(d.stderr)
@@ -125,6 +138,9 @@ func (d migrateDeps) migrate(args []string) int {
 			return fail("%v", err)
 		}
 		fmt.Fprintf(d.stdout, "updated LENS_ACCESS_DB in %s\n", envFile)
+	}
+	if err := d.retireData(app, d.stdout); err != nil {
+		return fail("%v", err)
 	}
 	return 0
 }

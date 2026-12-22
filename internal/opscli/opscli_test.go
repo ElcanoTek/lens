@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -37,8 +36,6 @@ type harness struct {
 	services   []runner.Spec
 	execs      []execCall
 	runs       [][]string
-	chowns     []string
-	chmods     []string
 	stdout     bytes.Buffer
 	stderr     bytes.Buffer
 }
@@ -62,16 +59,8 @@ func newHarness(t *testing.T, euid int, env map[string]string) *harness {
 			return nil
 		},
 		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
-		Chown: func(path string, uid, gid int) error {
-			h.chowns = append(h.chowns, strings.Join([]string{path, strconv.Itoa(uid), strconv.Itoa(gid)}, " "))
-			return nil
-		},
-		Chmod: func(path string, mode os.FileMode) error {
-			h.chmods = append(h.chmods, path+" "+mode.String())
-			return nil
-		},
-		Doctor: func(args []string) int { h.runs = append(h.runs, append([]string{"doctor"}, args...)); return 0 },
-		Stdin:  strings.NewReader(""),
+		Doctor:   func(args []string) int { h.runs = append(h.runs, append([]string{"doctor"}, args...)); return 0 },
+		Stdin:    strings.NewReader(""),
 	}
 	h.trusted = map[string]bool{}
 	h.Trusted = func(p string) error {
@@ -138,9 +127,6 @@ func TestServiceCommandsUseSudoOnlyWhenNotRoot(t *testing.T) {
 		{"status", nil, "systemctl status lens.service"},
 		{"logs", nil, "journalctl -fu lens.service"},
 		{"logs", []string{"--since", "-10min"}, "journalctl -u lens.service --since -10min"},
-		{"update", []string{"--yes"}, "bash " + src + "/scripts/update.sh --yes"},
-		{"rebuild", nil, "env LENS_UPDATE_NO_PULL=1 LENS_UPDATE_YES=1 bash " + src + "/scripts/update.sh"},
-		{"host", []string{"update", "--yes"}, "bash " + src + "/scripts/host.sh update --yes"},
 		{"doctor", []string{"--json"}, "/opt/lens/bin/lens doctor --json"},
 	}
 	for _, tc := range cases {
@@ -168,15 +154,39 @@ func TestServiceCommandsUseSudoOnlyWhenNotRoot(t *testing.T) {
 	}
 }
 
-func TestUpdateNeedsACheckout(t *testing.T) {
-	for _, cmd := range []string{"update", "rebuild"} {
-		h := newHarness(t, 0, map[string]string{"LENS_SRC_DIR": t.TempDir()})
-		if code := h.Main(cmd, nil); code != 1 || len(h.execs) != 0 {
-			t.Fatalf("%s: code=%d execs=%v", cmd, code, h.execs)
+// Off the release-folder layout no root operator command runs a script or
+// touches the home: an old-layout home is the service's, so its scripts,
+// clone and .env are the service's to rewrite. Each command refuses before
+// anything runs, and prints the migration procedure for an old-layout home.
+func TestRootCommandsRefuseAHomeOffTheReleaseFolderLayout(t *testing.T) {
+	cases := [][]string{{"update", "--yes"}, {"rebuild"}, {"rollback"}, {"host", "update"}, {"env", "show"}, {"env", "edit"}}
+	for _, argv := range cases {
+		app := t.TempDir() // owned by the test user: an old-layout home
+		src := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(src, ".git"), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		if !strings.Contains(h.stderr.String(), "no source checkout at") {
-			t.Fatalf("stderr = %q", h.stderr.String())
+		if err := os.WriteFile(filepath.Join(app, ".env"), []byte("OPENROUTER_API_KEY=x\n"), 0o600); err != nil {
+			t.Fatal(err)
 		}
+		h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "LENS_SRC_DIR": src, "EDITOR": "false"})
+		code := h.Main(argv[0], argv[1:])
+		if code != 1 || len(h.execs) != 0 || len(h.runs) != 0 {
+			t.Fatalf("%v: code=%d execs=%v runs=%v", argv, code, h.execs, h.runs)
+		}
+		for _, want := range []string{"is not on the release-folder layout", "lens-linux-<arch> migrate-layout --tag"} {
+			if !strings.Contains(h.stderr.String(), want) {
+				t.Errorf("%v: stderr lacks %q:\n%s", argv, want, h.stderr.String())
+			}
+		}
+		if h.stdout.Len() != 0 {
+			t.Errorf("%v: printed %q", argv, h.stdout.String())
+		}
+	}
+	// No home at all: refused, without the procedure.
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": filepath.Join(t.TempDir(), "none")})
+	if code := h.Main("update", nil); code != 1 || strings.Contains(h.stderr.String(), "migrate-layout") {
+		t.Fatalf("code=%d stderr=%q", code, h.stderr.String())
 	}
 }
 
@@ -228,10 +238,11 @@ func TestEnvShowRedactsSecrets(t *testing.T) {
 
 func TestEnvShowAsRootAndViaSudo(t *testing.T) {
 	app := t.TempDir()
-	if err := os.WriteFile(filepath.Join(app, ".env"), []byte("OPENROUTER_API_KEY=x\nLENS_AUTH_MODE=elcano\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(app, ".env"), []byte("OPENROUTER_API_KEY=x\nLENS_AUTH_MODE=elcano\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app})
+	h.trusted[app] = true
 	if code := h.Main("env", nil); code != 0 {
 		t.Fatal(h.stderr.String())
 	}
@@ -239,80 +250,62 @@ func TestEnvShowAsRootAndViaSudo(t *testing.T) {
 		t.Fatalf("stdout = %q", h.stdout.String())
 	}
 	h = newHarness(t, 1000, map[string]string{"LENS_APP_DIR": app})
+	h.trusted[app] = true
 	h.Main("env", []string{"show"})
 	if got := strings.Join(h.lastExec(t).argv, " "); got != sudoPrefix+" /opt/lens/bin/lens env show" {
 		t.Fatalf("exec = %s", got)
 	}
-	h = newHarness(t, 0, map[string]string{"LENS_APP_DIR": t.TempDir()})
+	missing := t.TempDir()
+	h = newHarness(t, 0, map[string]string{"LENS_APP_DIR": missing})
+	h.trusted[missing] = true
 	if code := h.Main("env", nil); code != 1 || !strings.Contains(h.stderr.String(), "missing — run bootstrap.sh") {
 		t.Fatalf("code=%d stderr=%q", code, h.stderr.String())
 	}
 }
 
-// The editor may replace the inode (vim does), leaving a root-owned .env that
-// every job then fails to open; edit must hand it back to the service user.
-func TestEnvEditReturnsOwnershipToTheServiceUser(t *testing.T) {
-	app := t.TempDir()
-	env := filepath.Join(app, ".env")
-	if err := os.WriteFile(env, []byte("OPENROUTER_API_KEY=present\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	editor := filepath.Join(t.TempDir(), "ed")
-	if err := os.WriteFile(editor, []byte("#!/bin/sh\nprintf 'OPENROUTER_API_KEY=edited\\n' > \"$1\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
-	h.Run = New().runChild // the real child runner, so the stub editor actually edits
-	if code := h.Main("env", []string{"edit"}); code != 0 {
-		t.Fatalf("exit %d: %s", code, h.stderr.String())
-	}
-	if len(h.chowns) != 1 || h.chowns[0] != env+" 987 986" {
-		t.Fatalf("chowns = %v", h.chowns)
-	}
-	if len(h.chmods) != 1 || h.chmods[0] != env+" -rw-------" {
-		t.Fatalf("chmods = %v", h.chmods)
-	}
-	raw, _ := os.ReadFile(env)
-	if string(raw) != "OPENROUTER_API_KEY=edited\n" {
-		t.Fatalf(".env = %q", raw)
-	}
-
-	// Not root: the whole edit re-runs under sudo, with EDITOR preserved.
-	h = newHarness(t, 1000, map[string]string{"LENS_APP_DIR": app, "EDITOR": editor})
-	h.Main("env", []string{"edit"})
-	if got := strings.Join(h.lastExec(t).argv, " "); got != sudoPrefix+" /opt/lens/bin/lens env edit" {
-		t.Fatalf("exec = %s", got)
-	}
-}
-
+// Only the service account itself carries on in-process; root and anyone
+// else are refused rather than re-run with runuser or sudo -u and their
+// terminal (R6): on the release-folder layout they go through
+// ServiceCommand and the runner instead.
 func TestAsServiceUser(t *testing.T) {
-	env := map[string]string{"LENS_APP_DIR": "/srv/lens", "LENS_API_TOKEN_DB": "/var/lib/lens/t.db"}
-	// Already the service user: carry on in-process.
+	app := t.TempDir()
+	env := map[string]string{"LENS_APP_DIR": app, "LENS_API_TOKEN_DB": "/var/lib/lens/t.db"}
 	h := newHarness(t, 987, env)
 	if done, _ := h.AsServiceUser([]string{"token", "list"}); done || len(h.execs) != 0 {
 		t.Fatalf("done=%v execs=%v", done, h.execs)
 	}
-	// Root: runuser, from the Lens home.
-	h = newHarness(t, 0, env)
-	done, code := h.AsServiceUser([]string{"token", "create", "--label", "fleet-acme"})
-	if !done || code != 0 {
-		t.Fatalf("done=%v code=%d", done, code)
+	for _, euid := range []int{0, 1000} {
+		h = newHarness(t, euid, env)
+		done, code := h.AsServiceUser([]string{"token", "create", "--label", "fleet-acme"})
+		if !done || code != 1 || len(h.execs) != 0 {
+			t.Fatalf("euid %d: done=%v code=%d execs=%v", euid, done, code, h.execs)
+		}
+		if !strings.Contains(h.stderr.String(), "lens token: ") || !strings.Contains(h.stderr.String(), "migrate-layout") {
+			t.Fatalf("euid %d: stderr %q", euid, h.stderr.String())
+		}
 	}
-	call := h.lastExec(t)
-	want := "runuser -u lens -- env LENS_HOME=/srv/lens LENS_APP_DIR=/srv/lens LENS_API_TOKEN_DB=/var/lib/lens/t.db /opt/lens/bin/lens token create --label fleet-acme"
-	if got := strings.Join(call.argv, " "); got != want || call.dir != "/srv/lens" {
-		t.Fatalf("exec = %s (dir %s)", got, call.dir)
-	}
-	// Another account: sudo -u.
-	h = newHarness(t, 1000, env)
-	h.AsServiceUser([]string{"submit", "/tmp/x.csv"})
-	if got := strings.Join(h.lastExec(t).argv[:3], " "); got != "sudo -u lens" {
-		t.Fatalf("exec = %v", h.lastExec(t).argv)
-	}
-	// Missing account.
 	h = newHarness(t, 0, map[string]string{"LENS_APP_USER": "nobody-here"})
 	if done, code := h.AsServiceUser([]string{"token", "list"}); !done || code != 1 {
 		t.Fatalf("done=%v code=%d", done, code)
+	}
+}
+
+// Root writes .env only into a root-trusted folder (R9): lens env set as
+// root into any other folder is refused and writes nothing, while a caller
+// who is not root still edits a file of its own.
+func TestEnvSetAsRootRefusesAnUntrustedFolder(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	h := newHarness(t, 0, map[string]string{"OPENROUTER_API_KEY": "k"})
+	if code := h.Main("env", []string{"set", path, "OPENROUTER_API_KEY"}); code != 1 || !strings.Contains(h.stderr.String(), "not in a root-trusted folder") {
+		t.Fatalf("code=%d stderr=%q", code, h.stderr.String())
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".env was written: %v", err)
+	}
+	h = newHarness(t, 1000, map[string]string{"OPENROUTER_API_KEY": "k"})
+	if code := h.Main("env", []string{"set", path, "OPENROUTER_API_KEY"}); code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, h.stderr.String())
 	}
 }
 
@@ -323,7 +316,9 @@ func TestEnvSetMatchesPythonDotenvSetKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := map[string]string{"AUTH_CLIENT_ID": "lens", "MULTI": "one", "NEW_KEY": "it's"}
-	h := newHarness(t, 0, env)
+	// A caller editing a file of its own (root writes .env only into a
+	// root-trusted folder, through the new layout's writer).
+	h := newHarness(t, 1000, env)
 	if code := h.Main("env", []string{"set", path, "AUTH_CLIENT_ID", "MULTI", "NEW_KEY"}); code != 0 {
 		t.Fatal(h.stderr.String())
 	}
@@ -363,7 +358,7 @@ func TestBootstrapEnvRoundTripPreservesExistingKey(t *testing.T) {
 				}
 			}
 		}
-		h := newHarness(t, 0, env)
+		h := newHarness(t, 1000, env)
 		if code := h.Main("env", []string{"set", path, "OPENROUTER_API_KEY", "TYPESAFE_API_KEY"}); code != 0 {
 			t.Fatal(h.stderr.String())
 		}
@@ -480,9 +475,8 @@ func TestAppDirIsCleaned(t *testing.T) {
 		t.Fatalf("srcDir = %q", got)
 	}
 	h.AsServiceUser([]string{"token", "list"})
-	call := h.lastExec(t)
-	if call.dir != "/srv/lens" || !strings.Contains(strings.Join(call.argv, " "), " LENS_HOME=/srv/lens ") {
-		t.Fatalf("exec = %v (dir %s)", call.argv, call.dir)
+	if !strings.Contains(h.stderr.String(), " /srv/lens is not") {
+		t.Fatalf("stderr = %q", h.stderr.String())
 	}
 }
 

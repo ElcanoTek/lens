@@ -7,11 +7,10 @@
 // /usr/local/bin/lens links to.
 //
 //	lens start|stop|restart|status|logs   systemd / journald for lens.service
-//	lens update|rebuild|host               exec scripts/{update,host}.sh from the source checkout
-//	                                       (the current release's, on the new layout)
-//	lens rollback                          switch back to the previous release (new layout)
+//	lens update|rebuild|host               exec the current release's scripts/{update,host}.sh
+//	lens rollback                          switch back to the previous release
 //	lens env show|edit                     redacted view / safe edit of /opt/lens/.env
-//	lens config edit                       safe edit of /opt/lens/config.json (new layout)
+//	lens config edit                       safe edit of /opt/lens/config.json
 //	lens tls status|reload|restart         Caddy controls
 //	lens doctor                            read-only diagnostics (internal/doctor)
 //
@@ -57,13 +56,6 @@ var preserveEnv = []string{
 	"LENS_UPDATE_SKIP_CADDY",
 }
 
-// serviceUserEnv is forwarded explicitly (sudo and runuser both scrub the
-// environment) when a command re-runs as the service user.
-var serviceUserEnv = []string{
-	"LENS_APP_DIR", "LENS_SRC_DIR", "LENS_APP_USER", "LENS_ACCESS_DB",
-	"LENS_API_TOKEN_DB", "LENS_PUBLIC_URL",
-}
-
 // CLI holds every side effect of the operator commands. New fills each field
 // with the real implementation; tests replace them.
 type CLI struct {
@@ -79,8 +71,6 @@ type CLI struct {
 	// status (127 when it cannot start).
 	Run      func(ctx context.Context, argv []string) int
 	LookPath func(string) (string, error)
-	Chown    func(path string, uid, gid int) error
-	Chmod    func(path string, mode os.FileMode) error
 	Doctor   func(args []string) int
 	// Trusted is the root-trusted path check (trust.Check); a Lens home it
 	// passes that also has a release installed is on the new layout.
@@ -121,8 +111,6 @@ func New() *CLI {
 		Executable:         executable,
 		Exec:               execReplace,
 		LookPath:           exec.LookPath,
-		Chown:              os.Chown,
-		Chmod:              os.Chmod,
 		Doctor:             doctor.Main,
 		Trusted:            trust.Check,
 		ReleaseInstalled:   releaseInstalled,
@@ -212,40 +200,24 @@ func (c *CLI) Main(cmd string, args []string) int {
 			return c.execAsRoot(append([]string{"journalctl", "-u", Service}, args...)...)
 		}
 		return c.execAsRoot("journalctl", "-fu", Service)
-	case "update":
-		if c.newLayout() {
-			return c.releaseScript(cmd, "update.sh", nil, args)
-		}
-		if !c.haveCheckout() {
-			return 1
-		}
-		return c.execAsRoot(append([]string{"bash", filepath.Join(c.srcDir(), "scripts", "update.sh")}, args...)...)
-	case "rebuild":
-		// Rebuild and restart whatever is currently checked out, without
-		// fetching or fast-forwarding the branch. Useful after a manual
-		// rollback or when you know the checkout is already correct. On the
-		// new layout update.sh rebuilds the current release's commit instead.
-		rebuildEnv := []string{"LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1"}
-		if c.newLayout() {
-			return c.releaseScript(cmd, "update.sh", rebuildEnv, args)
-		}
-		if !c.haveCheckout() {
-			return 1
-		}
-		return c.execAsRoot(append(append([]string{"env"}, rebuildEnv...),
-			append([]string{"bash", filepath.Join(c.srcDir(), "scripts", "update.sh")}, args...)...)...)
-	case "rollback":
+	case "update", "rebuild", "rollback", "host":
+		// Each runs the current release's own script (R5). A home not on
+		// the release-folder layout has none root may run: on the old one
+		// the scripts are the service's to rewrite.
 		if !c.newLayout() {
-			fmt.Fprintf(c.Stderr, "lens rollback switches release folders, which %s does not have yet; "+
-				"restore an update's snapshot as docs/DEPLOYMENT.md describes\n", c.appDir())
-			return 1
+			return c.refuseOldLayout(cmd)
 		}
-		return c.releaseScript(cmd, "rollback.sh", nil, args)
-	case "host":
-		if c.newLayout() {
-			return c.releaseScript(cmd, "host.sh", nil, args)
+		switch cmd {
+		case "update":
+			return c.releaseScript(cmd, "update.sh", nil, args)
+		case "rebuild":
+			// Rebuild and restart the current release's commit, without
+			// fetching a newer one.
+			return c.releaseScript(cmd, "update.sh", []string{"LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1"}, args)
+		case "rollback":
+			return c.releaseScript(cmd, "rollback.sh", nil, args)
 		}
-		return c.execAsRoot(append([]string{"bash", filepath.Join(c.srcDir(), "scripts", "host.sh")}, args...)...)
+		return c.releaseScript(cmd, "host.sh", nil, args)
 	case "config":
 		return c.config(args)
 	case "doctor":
@@ -297,12 +269,47 @@ func (c *CLI) releaseScript(cmd, script string, env, args []string) int {
 	return c.exec(append(argv, args...), "")
 }
 
-func (c *CLI) haveCheckout() bool {
-	if fi, err := os.Stat(filepath.Join(c.srcDir(), ".git")); err == nil && fi.IsDir() {
-		return true
+// MigrateProcedure is the out-of-band migration of an old-layout box, as
+// update.sh, bootstrap.sh (lens_migrate_procedure, kept equal by
+// TestMigrateProcedureMatchesTheGoText) and the root commands here print it.
+const MigrateProcedure = `This box is on the old layout: /opt/lens belongs to the lens service account.
+Releases from now on install only on the new layout, so it is migrated once,
+out of band. Until then do not run lens update, lens rebuild, lens doctor or
+bootstrap.sh on it: each of them runs /opt/lens/bin/lens as root.
+As root, in a new folder only root can enter (mkdir -m 0700 /root/lens-migrate):
+  1. Download lens-linux-<arch>, lens-linux-<arch>.sigstore.json, SHA256SUMS,
+     SHA256SUMS.sigstore.json and release.json from the release you migrate
+     to, and the cosign release that release's scripts/cosign.lock names.
+  2. Check cosign's sha256 against cosign.lock.
+  3. Verify the downloads: cosign verify-blob --bundle FILE.sigstore.json FILE
+     for SHA256SUMS and lens-linux-<arch> (identity
+     https://github.com/ElcanoTek/lens/.github/workflows/release.yml@refs/heads/main,
+     issuer https://token.actions.githubusercontent.com), then
+     sha256sum -c --ignore-missing SHA256SUMS (lens-linux-<arch> and
+     release.json must both say OK), and check release.json says "layout": 2.
+  4. chmod 0755 lens-linux-<arch> && ./lens-linux-<arch> migrate-layout --tag <that tag>
+If it stops, fix what it says and run the same binary again as root:
+  ./lens-linux-<arch> migrate-layout --resume
+See docs/DEPLOYMENT.md, "Migrating a box to the new layout".`
+
+// refuseOldLayout refuses a root operator command on a home that is not on
+// the release-folder layout, the only one this release acts on as root
+// (F-127 redesign). A home the service owns is an old-layout install, which
+// moves once by lens migrate-layout: the procedure is printed for it.
+func (c *CLI) refuseOldLayout(cmd string) int {
+	fmt.Fprintf(c.Stderr, "lens %s: %s is not on the release-folder layout, the only one this release runs as root; nothing changed\n",
+		cmd, c.appDir())
+	if c.oldLayoutHome() {
+		fmt.Fprintln(c.Stderr, MigrateProcedure)
 	}
-	fmt.Fprintf(c.Stderr, "no source checkout at %s\n", c.srcDir())
-	return false
+	return 1
+}
+
+// oldLayoutHome reports whether the Lens home is a directory someone other
+// than root owns: an install from before the release folders.
+func (c *CLI) oldLayoutHome() bool {
+	fi, err := os.Lstat(c.appDir())
+	return err == nil && fi.IsDir() && !c.HomeIsRoots(c.appDir())
 }
 
 // sudoPrefix is empty for root and the sudo invocation otherwise.
@@ -338,6 +345,10 @@ func (c *CLI) exec(argv []string, dir string) int {
 }
 
 // AsServiceUser is the method form of the package-level AsServiceUser.
+// Only the service account itself carries on (done is false): on the
+// release-folder layout every other caller went through ServiceCommand and
+// the runner, and on any other home root never acts for the service (no
+// runuser or sudo -u with the caller's terminal, R6).
 func (c *CLI) AsServiceUser(args []string) (done bool, code int) {
 	name := c.serviceUser()
 	uid, _, err := c.LookupUser(name)
@@ -348,26 +359,16 @@ func (c *CLI) AsServiceUser(args []string) (done bool, code int) {
 	if c.Geteuid() == uid {
 		return false, 0
 	}
-	exe, err := c.Executable()
-	if err != nil {
-		fmt.Fprintf(c.Stderr, "lens: cannot locate this binary: %v\n", err)
-		return true, 1
+	cmd := "command"
+	if len(args) > 0 {
+		cmd = args[0]
 	}
-	app := c.appDir()
-	envArgs := []string{"env", "LENS_HOME=" + app}
-	for _, k := range serviceUserEnv {
-		if v, ok := c.LookupEnv(k); ok {
-			envArgs = append(envArgs, k+"="+v)
-		}
+	fmt.Fprintf(c.Stderr, "lens %s: %s is not on the release-folder layout, so this runs only as the service account %s itself; nothing changed\n",
+		cmd, c.appDir(), name)
+	if c.oldLayoutHome() {
+		fmt.Fprintln(c.Stderr, MigrateProcedure)
 	}
-	var argv []string
-	if c.Geteuid() == 0 {
-		argv = []string{"runuser", "-u", name, "--"}
-	} else {
-		argv = []string{"sudo", "-u", name}
-	}
-	argv = append(append(append(argv, envArgs...), exe), args...)
-	return true, c.exec(argv, app)
+	return true, 1
 }
 
 // Help prints the operator help text.
@@ -382,11 +383,9 @@ Service
 Deploy and maintain
   lens update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade] [--from-source]
                                 fetch + verify signed release (or build from source) + restart;
-                                rollback on failure (unattended: LENS_UPDATE_YES=1 lens update)
-  lens rebuild [--from-source]  re-stage + restart current checkout
-                                (skip fetch — useful after a manual rollback)
+                                switch back on failure (unattended: LENS_UPDATE_YES=1 lens update)
+  lens rebuild [--from-source]  re-stage + restart the current release's commit (no fetch)
   lens rollback                 switch back to the previous release folder and restart
-                                (boxes with release folders)
   lens migrate-layout --tag vYYYY.MM.DD.N | --resume
                                 move a box installed before release folders to them, once,
                                 from that release's verified binary (lens migrate-layout --help)

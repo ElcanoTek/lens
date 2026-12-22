@@ -112,15 +112,12 @@ func (c *CLI) missingEnv() int {
 }
 
 func (c *CLI) envShow() int {
-	var raw []byte
-	var err error
-	if c.newLayout() {
-		// Root's file on the new layout: read it without following a link
-		// or blocking on a FIFO all the same.
-		raw, err = readConfig(c.envFile(), false)
-	} else {
-		raw, err = os.ReadFile(c.envFile())
+	if !c.newLayout() {
+		return c.refuseOldLayout("env show")
 	}
+	// Root's file: read it without following a link or blocking on a FIFO
+	// all the same.
+	raw, err := readConfig(c.envFile(), false)
 	if err != nil {
 		return c.missingEnv()
 	}
@@ -160,40 +157,10 @@ func RedactEnv(w io.Writer, r io.Reader) error {
 }
 
 func (c *CLI) envEdit() int {
-	if c.newLayout() {
-		return c.envEditRoot()
+	if !c.newLayout() {
+		return c.refuseOldLayout("env edit")
 	}
-	// bootstrap.sh / update.sh point operators here to paste
-	// AUTH_SIGNING_PUBKEY or the OpenRouter key.
-	// The editor is a child, not an exec: a rewrite (vim, most GUI editors)
-	// replaces the inode and leaves .env owned by root. The dashboard still
-	// starts, because systemd reads EnvironmentFile as root, but every job
-	// opens the file as the service user and dies on a permission error. So
-	// ownership and mode are put back after the editor exits.
-	path := c.envFile()
-	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
-		return c.missingEnv()
-	}
-	editor := firstNonEmpty(c.Getenv("EDITOR"), "vi")
-	// EDITOR may carry flags ("code --wait"), as with the shell's unquoted
-	// expansion in the bash CLI.
-	argv := append(strings.Fields(editor), path)
-	status := c.Run(context.Background(), argv)
-	name := c.serviceUser()
-	uid, gid, err := c.LookupUser(name)
-	if err != nil {
-		fmt.Fprintf(c.Stderr, "lens env edit: service account %q missing: %v\n", name, err)
-		return 1
-	}
-	if err := c.Chown(path, uid, gid); err != nil {
-		fmt.Fprintf(c.Stderr, "lens env edit: chown %s:%s %s: %v\n", name, name, path, err)
-		return 1
-	}
-	if err := c.Chmod(path, 0o600); err != nil {
-		fmt.Fprintf(c.Stderr, "lens env edit: chmod 0600 %s: %v\n", path, err)
-		return 1
-	}
-	return status
+	return c.envEditRoot()
 }
 
 // envEditFile is `lens env edit FILE`: on the new layout, the Lens home's
@@ -203,8 +170,7 @@ func (c *CLI) envEdit() int {
 func (c *CLI) envEditFile(arg string) int {
 	path := absPath(arg)
 	if !c.newLayout() {
-		fmt.Fprintf(c.Stderr, "lens env edit %s: a file is edited this way only on the new layout; use lens env edit\n", arg)
-		return 1
+		return c.refuseOldLayout("env edit")
 	}
 	if path != c.envFile() && path != filepath.Join(c.appDir(), ".env.shared") {
 		fmt.Fprintf(c.Stderr, "lens env edit: %s is not %s or %s\n", path, c.envFile(), filepath.Join(c.appDir(), ".env.shared"))
@@ -308,6 +274,12 @@ func (c *CLI) envSet(path string, keys []string) int {
 	}
 	if c.Trusted(filepath.Dir(path)) == nil {
 		return c.envSetRoot(path, values)
+	}
+	// Root writes configuration only into a root-trusted folder (R9): a
+	// folder anyone else can write may hold their link or file at path.
+	if c.Geteuid() == 0 {
+		fmt.Fprintf(c.Stderr, "lens env set: %s is not in a root-trusted folder; root writes .env only on the release-folder layout\n", path)
+		return 1
 	}
 	for _, kv := range values {
 		if err := SetKey(path, kv[0], kv[1]); err != nil {
