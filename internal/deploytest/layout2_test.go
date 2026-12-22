@@ -25,7 +25,7 @@ import (
 // every directory is root-trusted, with the real lens binary answering the
 // trust, seal, verify, env and service-dir questions. Each release's bin/lens
 // is l2Lens: it reports the commit it was built from and hands every other
-// verb but migrate-access-db and podman (logged and skipped: they run as the
+// verb but migrate-access-db, podman and firecrawl (logged and skipped: they run as the
 // service through the runner, which has its own tests) to the real binary.
 // Two test hooks act only in the release built from the commit they name:
 // LENS_TEST_VERSION_FAILS makes --version print its line and exit 1, and
@@ -45,7 +45,7 @@ case "$1" in
         exec "@REAL@" "$@" ;;
       check-trusted-tree) [ -z "${TRUST_LOG:-}" ] || echo "$*" >> "$TRUST_LOG"; exec "@REAL@" "$@" ;;
       migrate-access-db) shift 2; echo "migrate $*" >> "$MIGRATE_LOG" ;;
-      podman) shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "podman $* (.local: $l)" >> "$MIGRATE_LOG" ;;
+      podman|firecrawl) v="$2"; shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "$v $* (.local: $l)" >> "$MIGRATE_LOG" ;;
       *) exec "@REAL@" "$@" ;;
     esac ;;
   env) exec "@REAL@" "$@" ;;
@@ -216,6 +216,9 @@ esac`)
 		stub(t, b.stubs, name, "exit 0")
 	}
 	stub(t, b.stubs, "podman", "exit 1")
+	// A minimal RHEL has no diffutils: cmp fails as a missing command does,
+	// and says it ran (cmp.log, assertNoCmp).
+	stub(t, b.stubs, "cmp", `echo "cmp $*" >> "`+filepath.Join(b.dir, "cmp.log")+`"; echo "cmp: command not found" >&2; exit 127`)
 	// restorecon fails as SELinux would refuse a relabel of the Caddyfile
 	// when STUB_RESTORECON_FAIL is set; every other relabel works.
 	stub(t, b.stubs, "restorecon", `case "$*" in
@@ -239,6 +242,15 @@ if [ -n "$STUB_CADDY_INVALID" ]; then
   exit 1
 fi`)
 	return b
+}
+
+// assertNoCmp: nothing ran cmp, which a minimal RHEL lacks (diffutils);
+// the scripts compare with sha256sum (lens_same_bytes).
+func (b *l2Box) assertNoCmp(t *testing.T, when string) {
+	t.Helper()
+	if p := filepath.Join(b.dir, "cmp.log"); exists(p) {
+		t.Errorf("%s ran cmp:\n%s", when, readFile(t, p))
+	}
 }
 
 func (b *l2Box) git(t *testing.T, dir string, args ...string) string {
@@ -540,6 +552,7 @@ func TestUpdatesAndRollbackSwitchReleaseFolders(t *testing.T) {
 	b.assertOn(t, r2, sha2)
 	b.assertInstanceData(t, "update 2")
 	b.assertMigrateCalls(t, "update 2")
+	b.assertNoCmp(t, "bootstrap and update 2")
 	if b.link(t, "previous") != r1 {
 		t.Fatalf("previous is %q, want %q", b.link(t, "previous"), r1)
 	}
@@ -655,13 +668,20 @@ func TestUpdateMakesTheServiceFoldersBeforePodman(t *testing.T) {
 	b.commit(t, "release 2")
 	mustOK(t, "update with podman", b.update(t, "LENS_UPDATE_SKIP_DEEP=0"))
 	var calls []string
+	firecrawl := false
 	for _, line := range strings.Split(readFile(t, b.migrateLog), "\n") {
-		if strings.HasPrefix(line, "podman ") {
+		if strings.HasPrefix(line, "podman ") || strings.HasPrefix(line, "firecrawl ") {
 			calls = append(calls, line)
 		}
+		// The retired Firecrawl stack's leftovers, which a migrated box
+		// carries in .local, are removed as the service on every update.
+		firecrawl = firecrawl || strings.HasPrefix(line, "firecrawl --app-dir "+b.app+" --user "+b.user+" ")
 	}
 	if len(calls) == 0 {
 		t.Fatal("the update ran no podman step")
+	}
+	if !firecrawl {
+		t.Errorf("the update did not remove the retired Firecrawl stack:\n%s", strings.Join(calls, "\n"))
 	}
 	for _, c := range calls {
 		if !strings.HasSuffix(c, "(.local: yes)") {

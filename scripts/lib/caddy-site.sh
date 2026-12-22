@@ -180,7 +180,10 @@ lens_caddy_ensure_global() {
     }
   ' "$file" > "$out" || rc=$?
   if [[ $rc != 0 && $rc != 3 ]]; then rm -f -- "$out"; return 1; fi
-  if cmp -s -- "$out" "$file"; then
+  # sha256sum (coreutils), not cmp: a minimal RHEL has no diffutils. A
+  # comparison that fails counts as a change (the same bytes are put back).
+  local sum_out sum_file
+  if sum_out="$(sha256sum < "$out")" && sum_file="$(sha256sum < "$file")" && [[ "$sum_out" == "$sum_file" ]]; then
     rm -f -- "$out"
   else
     # Keep the mode and the owner/group: a root:caddy 0640 file must stay

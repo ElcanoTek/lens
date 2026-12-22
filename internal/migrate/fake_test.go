@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ElcanoTek/lens/internal/opscli"
 	"github.com/ElcanoTek/lens/internal/release"
 	"github.com/ElcanoTek/lens/internal/runner"
 )
@@ -1336,9 +1337,16 @@ func TestMigrateStopsOnADatabaseLeftInARetiredTreeAfterTheSwap(t *testing.T) {
 				if err := os.Rename(m[1], moved); err != nil {
 					t.Fatal(err)
 				}
-				body := "LENS_ACCESS_DB=" + moved + "\n"
-				if name == ".env" {
-					body = "OPENROUTER_API_KEY='k'\n" + body
+				body := "OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB=" + moved + "\n"
+				if name == ".env.shared" {
+					// Exactly what the printed command writes: lens env set's
+					// new-layout rewrite, with another key the file should
+					// keep whose value has a single quote.
+					cmd := regexp.MustCompile(`sudo env (\w+)=(\S+) lens env set (\S+) (\w+)`).FindStringSubmatch(err.Error())
+					if cmd == nil || cmd[1] != cmd[4] || cmd[3] != path || cmd[2] != moved {
+						t.Fatalf("printed command %q", cmd)
+					}
+					body = opscli.SetRootKeyContent(opscli.SetRootKeyContent("", cmd[1], cmd[2]), "NO_PROXY", "bob's.internal")
 				}
 				if err := testWriteConfig(path, []byte(body), int(fx.acct.GID)); err != nil {
 					t.Fatal(err)
@@ -1640,6 +1648,10 @@ func TestMigratePreflightRefusesWhatStep6CouldNotCarry(t *testing.T) {
 		{"invalid UTF-8 in .env", ".env", "OPENROUTER_API_KEY=k\n# caf\xe9\n", "does not parse"},
 		{"unwritable value", ".env", "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB=\"/srv/it's\\\\x/access.db\"\n", "cannot write it"},
 		{"unwritable value in .env.shared", ".env.shared", "SCRAPER_VERBOSE=\"it's $x\"\n", "cannot write it"},
+		// Lens's .env reader expands ${USER} even in single quotes and
+		// systemd does not: lens access would edit another database than
+		// lens serve uses.
+		{"interpolation", ".env", "OPENROUTER_API_KEY=k\nLENS_ACCESS_DB='/var/lib/lens/${USER}.db'\n", "a ${...}"},
 		// dotenv skips a statement it cannot parse without an error (an
 		// unclosed quote swallows the lines after it), so this is refused
 		// by line, not carried with the settings missing.
@@ -1963,6 +1975,39 @@ func TestMigrateReportsAPodmanItCannotCheck(t *testing.T) {
 	}
 }
 
+// TestMigrateRemovesTheRetiredFirecrawlStackAsTheService: the retired
+// Firecrawl stack's containers, volumes, networks and images come along in
+// the service's .local; step 10 removes them through lens internal
+// firecrawl (which runs as the service), after podman's storage migration
+// and while lens.service is still masked. Without podman neither runs.
+func TestMigrateRemovesTheRetiredFirecrawlStackAsTheService(t *testing.T) {
+	fx := newFixture(t)
+	podman := fx.path("usr", "bin", "podman")
+	fx.write(podman, "", 0o755)
+	old := podmanPath
+	podmanPath = podman
+	t.Cleanup(func() { podmanPath = old })
+	fx.mustRun(false)
+	fx.checkMigrated()
+	app := fx.o.App
+	migrate := slices.Index(fx.host.log, fmt.Sprintf("root lens internal podman --app-dir %s --user lens -- system migrate", app))
+	remove := slices.Index(fx.host.log, fmt.Sprintf("root lens internal firecrawl --app-dir %s --user lens", app))
+	unmask := slices.Index(fx.host.log, "systemctl unmask -- "+lensUnit)
+	if migrate < 0 || remove < 0 || unmask < 0 || migrate >= remove || remove >= unmask {
+		t.Fatalf("podman migrate at %d, firecrawl at %d, lens.service unmasked at %d:\n%s",
+			migrate, remove, unmask, strings.Join(fx.host.log, "\n"))
+	}
+
+	fx2 := newFixture(t)
+	podmanPath = fx2.path("usr", "bin", "podman") // not installed
+	fx2.mustRun(false)
+	for _, l := range fx2.host.log {
+		if strings.Contains(l, "internal firecrawl") || strings.Contains(l, "internal podman") {
+			t.Errorf("ran %q without podman", l)
+		}
+	}
+}
+
 // TestMigrateStopsAtAStateDirectoryThatIsNotTheServices: a /var/lib/lens
 // that is a directory or link but not the service's own may hold Lens's
 // live access database (moved there before, its owner changed since).
@@ -2077,6 +2122,8 @@ func TestMigrateResumeHoldsAnOperatorFileToStep6sRules(t *testing.T) {
 		{"lens env set's escape", ".env", "OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB='/srv/client\\'s/access.db'\n", "LENS_ACCESS_DB is not written the way", nil},
 		{"mid-path hash", ".env", "OPENROUTER_API_KEY='k'\nLENS_ACCESS_DB=/srv/a#b/access.db\n", "LENS_ACCESS_DB is not written the way", nil},
 		{"backslash", ".env", "OPENROUTER_API_KEY=\"sk\\\\x\"\n", "has a backslash", nil},
+		{"interpolation", ".env", good + "AUTH_LOGIN_URL='https://auth.example/${USER}'\n", "a ${...}", nil},
+		{"byte-order mark", ".env", "\xef\xbb\xbfLENS_ACCESS_DB='/opt/lens/data/access.db'\nOPENROUTER_API_KEY='k'\n", "byte-order mark", nil},
 		{"export", ".env", "export OPENROUTER_API_KEY='k'\n", "OPENROUTER_API_KEY is not written the way", nil},
 		{"trailing comment", ".env", "OPENROUTER_API_KEY='k' # the key\n", "OPENROUTER_API_KEY is not written the way", nil},
 		{"carriage return", ".env", "OPENROUTER_API_KEY='k'\r\n", "OPENROUTER_API_KEY is not written the way", nil},

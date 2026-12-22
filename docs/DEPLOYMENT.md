@@ -614,7 +614,10 @@ On such a box:
   timeout): `lens token`, `lens access`, `lens submit` (from a non-root
   operator they re-run under sudo first), the access-database migration
   (`lens internal migrate-access-db`, which also makes `/var/lib/lens` when
-  missing) and podman (`lens internal podman`). Root makes the service's
+  missing), podman (`lens internal podman`) and the removal of what the
+  retired Firecrawl stack left in the service's podman storage
+  (`lens internal firecrawl`, on every update and during migration; `lens
+  doctor` lists any leftovers). Root makes the service's
   missing top-level folders empty (`lens internal service-dirs`) and never
   goes below them.
 - The unit (`deploy/lens-layout2.service`) has no `StateDirectory=`: systemd

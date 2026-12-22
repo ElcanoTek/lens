@@ -39,8 +39,10 @@
 //     access database migrated as the service.
 //  9. The legacy home is retired.
 //  10. Start: the release's unit is installed, the stop and clear undone as
-//     the journal recorded it, and Lens started and health-checked. Only
-//     then is the journal retired.
+//     the journal recorded it, podman's storage migrated and the retired
+//     Firecrawl stack's leftovers removed from it (both as the service),
+//     and Lens started and health-checked. Only then is the journal
+//     retired.
 //
 // Every rename is journaled: its intent (with the inodes involved) before,
 // its result after, both fsynced, so `--resume` can tell a rename that
@@ -1485,6 +1487,13 @@ func (m *Migrator) checkWrittenEnv(name, dst string) error {
 	if err != nil {
 		return err
 	}
+	// Lens's dotenv skips a leading byte-order mark; systemd and the access
+	// database step read it as part of the first key, which they would then
+	// not see (step 8 would move the database and leave the setting).
+	if bytes.HasPrefix(raw, []byte("\xef\xbb\xbf")) {
+		return fmt.Errorf("%s starts with a byte-order mark, which systemd and the access database step read as part of "+
+			"the first key; save it without one with: %s, then run migrate-layout --resume", dst, how)
+	}
 	pairs, err := parseEnv(raw)
 	if err != nil {
 		return fmt.Errorf("%s does not parse: %w; fix it with: %s", dst, err, how)
@@ -1934,8 +1943,19 @@ func (m *Migrator) start() error {
 			m.warn("could not start %s: %v", m.userUnit(), err)
 		}
 	}
-	if err := m.podmanMigrate(); err != nil {
+	switch ready, err := m.podmanReady(); {
+	case err != nil:
 		m.warn("podman system migrate as %s: %v", m.o.User, err)
+	case ready:
+		if err := m.podmanMigrate(); err != nil {
+			m.warn("podman system migrate as %s: %v", m.o.User, err)
+		}
+		// What the retired Firecrawl stack left in the service's podman
+		// storage came along with .local; remove it as the service.
+		if err := m.removeFirecrawl(); err != nil {
+			m.warn("removing the retired Firecrawl stack's containers, volumes, networks and images as %s: %v "+
+				"(lens update tries again)", m.o.User, err)
+		}
 	}
 	// Only now lens.service is unmasked, started and health-checked, and
 	// enabled once healthy. Ctrl-C, a dropped SSH session (SIGHUP) or
@@ -1971,30 +1991,46 @@ func (m *Migrator) start() error {
 	return nil
 }
 
-// podmanPath is where podmanMigrate looks for podman (the runner's own
+// podmanPath is where podmanReady looks for podman (the runner's own
 // path; a variable so a test can point it at a path that cannot be read).
 var podmanPath = runner.PodmanPath
 
-// podmanMigrate runs `podman system migrate` as the service through the
-// runner, only when podman is installed, the service's user manager runs
-// and it has subordinate uids and gids.
-func (m *Migrator) podmanMigrate() error {
+// podmanReady reports whether podman can run for the service: podman is
+// installed, the service has subordinate uids and gids, and its user
+// manager runs (so /run/user/<uid> exists). A podman root cannot check is
+// an error, never taken for absent.
+func (m *Migrator) podmanReady() (bool, error) {
 	subuid, subgid, err := m.h.SubIDs(m.acct.Name, m.acct.UID)
 	if err != nil || len(subuid) == 0 || len(subgid) == 0 {
-		return err
+		return false, err
 	}
 	switch _, err := os.Stat(podmanPath); {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil // no podman: nothing to migrate
+		return false, nil // no podman: nothing to do
 	case err != nil:
-		return fmt.Errorf("checking for podman at %s: %w", podmanPath, err)
+		return false, fmt.Errorf("checking for podman at %s: %w", podmanPath, err)
 	}
 	u, err := m.showUnit(m.userUnit())
 	if err != nil || u.Active != "active" {
-		return err
+		return false, err
 	}
+	return true, nil
+}
+
+// podmanMigrate runs `podman system migrate` as the service through the
+// runner (once podmanReady).
+func (m *Migrator) podmanMigrate() error {
 	return m.h.RunRoot(m.o.Stdout, m.o.Stderr, m.releaseBin(), "internal", "podman", "--app-dir", m.o.App,
 		"--user", m.o.User, "--", "system", "migrate")
+}
+
+// removeFirecrawl removes, as the service through the runner (lens
+// internal firecrawl), the containers, volumes, networks and images the
+// retired Firecrawl stack left in the service's podman storage (once
+// podmanReady). Root reads none of it.
+func (m *Migrator) removeFirecrawl() error {
+	return m.h.RunRoot(m.o.Stdout, m.o.Stderr, m.releaseBin(), "internal", "firecrawl", "--app-dir", m.o.App,
+		"--user", m.o.User)
 }
 
 // finish retires the journal, now that Lens is healthy on the new layout.

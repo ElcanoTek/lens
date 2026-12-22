@@ -40,7 +40,6 @@ func TestEnvFilterCarriesOnlyServiceSettings(t *testing.T) {
 		"LENS_DEEP_SCRAPE_IMAGE=evil/image",
 		`LENS_PUBLIC_URL="https://a` + "\n" + `LENS_HOME=/etc"`,
 		`TYPESAFE_API_KEY='it\'s'`,
-		"LENS_SESSION_SECRET=${HOME}",
 		"SCRAPER_VERBOSE",
 	}, "\n") + "\n"
 	f, err := envFilter{app: "/opt/lens"}.env(".env", []byte(raw))
@@ -49,7 +48,7 @@ func TestEnvFilterCarriesOnlyServiceSettings(t *testing.T) {
 	}
 	got := string(f.data)
 	want := "OPENROUTER_API_KEY='sk-test'\nAUTH_LOGIN_URL='https://auth.example.invalid/login'\n" +
-		"TYPESAFE_API_KEY=\"it's\"\nLENS_SESSION_SECRET='${HOME}'\n"
+		"TYPESAFE_API_KEY=\"it's\"\n"
 	if got != want {
 		t.Errorf("carried:\n%s\nwant:\n%s", got, want)
 	}
@@ -73,7 +72,7 @@ func TestEnvFilterCarriesOnlyServiceSettings(t *testing.T) {
 // no form all three agree on is refused, never written escaped.
 func TestEnvLineReadsTheSameInEveryGrammar(t *testing.T) {
 	dir := t.TempDir()
-	for _, v := range []string{`plain`, `with space`, `/srv/client's/access.db`, `it's "fine"?`, `$HOME ${X} $(id)`,
+	for _, v := range []string{`plain`, `with space`, `/srv/client's/access.db`, `it's "fine"?`, `$HOME $X $(id) {X}`,
 		`"dq"`, `#hash`, "`id`", `a=b`} {
 		line, ok := envLine("LENS_ACCESS_DB", v)
 		if !ok {
@@ -83,10 +82,13 @@ func TestEnvLineReadsTheSameInEveryGrammar(t *testing.T) {
 			t.Errorf("%q: not writable", v)
 			continue
 		}
-		// As Lens loads it (dotenv.Load: no interpolation).
-		pairs, err := dotenv.Values(strings.NewReader(line), false)
-		if err != nil || len(pairs) != 1 || pairs[0].Value == nil || *pairs[0].Value != v {
-			t.Errorf("%q: dotenv reads %q as %+v (%v)", v, line, pairs, err)
+		// As Lens reads it: without interpolation (migration's own reads)
+		// and with it (dotenv.Load, which lens access and lens token use).
+		for _, interpolate := range []bool{false, true} {
+			pairs, err := dotenv.Values(strings.NewReader(line), interpolate)
+			if err != nil || len(pairs) != 1 || pairs[0].Value == nil || *pairs[0].Value != v {
+				t.Errorf("%q: dotenv (interpolate %v) reads %q as %+v (%v)", v, interpolate, line, pairs, err)
+			}
 		}
 		path := filepath.Join(dir, ".env")
 		if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
@@ -97,7 +99,8 @@ func TestEnvLineReadsTheSameInEveryGrammar(t *testing.T) {
 			t.Errorf("%q: migrate-access-db reads %q as %q %v %v", v, line, got, found, err)
 		}
 	}
-	for _, v := range []string{`back\slash`, `trailing\`, `it's $HOME`, `it's "q"`, "it's `id`", `it's\`} {
+	for _, v := range []string{`back\slash`, `trailing\`, `it's $HOME`, `it's "q"`, "it's `id`", `it's\`,
+		`/var/lib/lens/${USER}.db`, `${HOME}`, `a${X:-y}b`} {
 		if line, ok := envLine("K", v); ok {
 			t.Errorf("%q written as %q", v, line)
 		}

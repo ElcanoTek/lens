@@ -485,3 +485,26 @@ func TestAppDirIsCleaned(t *testing.T) {
 		t.Fatalf("exec = %v (dir %s)", call.argv, call.dir)
 	}
 }
+
+// TestSetRootKeyContentWritesWhatEveryReaderAgreesOn: on the new layout lens
+// env set writes a value with a single quote as KEY="value", not with
+// python-dotenv's \' escape, which systemd and the shell read differently
+// (and lens migrate-layout --resume refuses). A value with no such form
+// keeps the escaped form; every value reads back through Lens's dotenv.
+func TestSetRootKeyContentWritesWhatEveryReaderAgreesOn(t *testing.T) {
+	for _, tc := range []struct{ value, line string }{
+		{"plain", "K='plain'\n"},
+		{"bob's.internal", "K=\"bob's.internal\"\n"},
+		{`a\b`, `K='a\\b'` + "\n"},
+		{`it's "q"`, `K='it\'s "q"'` + "\n"},
+	} {
+		got := SetRootKeyContent("# keep\n", "K", tc.value)
+		if got != "# keep\n"+tc.line {
+			t.Errorf("%q written as %q, want %q", tc.value, got, "# keep\n"+tc.line)
+		}
+		pairs, err := dotenv.Values(strings.NewReader(got), false)
+		if err != nil || len(pairs) != 1 || pairs[0].Value == nil || *pairs[0].Value != tc.value {
+			t.Errorf("%q reads back as %+v (%v)", tc.value, pairs, err)
+		}
+	}
+}

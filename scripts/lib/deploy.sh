@@ -551,6 +551,21 @@ lens_count_authorized_keys() {
   printf '%s' "$count"
 }
 
+# lens_same_bytes A B: whether A and B hold the same bytes ("-" as A reads
+# stdin). sha256sum (coreutils), not cmp: a minimal RHEL has no diffutils,
+# and a missing cmp would read every file as changed. A file that cannot be
+# read is never the same.
+lens_same_bytes() {
+  local a b
+  if [[ "$1" == - ]]; then
+    a="$(sha256sum)" || return 1
+  else
+    a="$({ sha256sum < "$1"; } 2>/dev/null)" || return 1
+  fi
+  b="$({ sha256sum < "$2"; } 2>/dev/null)" || return 1
+  [[ -n "$a" && "$a" == "$b" ]]
+}
+
 # Bootstrap only: install /etc/ssh/sshd_config.d/01-no-password-login.conf
 # (passwords off, root by key only), check it with `sshd -t`, reload sshd.
 # LENS_KEEP_SSH_PASSWORDS=1 skips it. Silent without sshd or sshd_config.d;
@@ -565,7 +580,7 @@ lens_ssh_key_only() {
   local dir="${SSH_KEY_ONLY_ROOT:-}/etc/ssh/sshd_config.d"
   local conf="$dir/01-no-password-login.conf" keys tmp prev="" eff
   command -v sshd >/dev/null 2>&1 && [[ -d "$dir" ]] || return 0
-  if [[ -f "$conf" ]] && printf '%s\n' "$SSH_KEY_ONLY_CONF" | cmp -s - "$conf"; then
+  if [[ -f "$conf" ]] && printf '%s\n' "$SSH_KEY_ONLY_CONF" | lens_same_bytes - "$conf"; then
     return 0
   fi
   keys="$(lens_count_authorized_keys)"

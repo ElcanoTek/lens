@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/ElcanoTek/lens/internal/dotenv"
+	"github.com/ElcanoTek/lens/internal/envline"
 )
 
 // secretLine is the bash CLI's awk filter: any line mentioning one of these
@@ -298,7 +299,7 @@ func (c *CLI) envSetRoot(path string, values [][2]string) int {
 	}
 	text := string(raw)
 	for _, kv := range values {
-		text = setKeyContent(text, kv[0], kv[1])
+		text = SetRootKeyContent(text, kv[0], kv[1])
 	}
 	if err := c.writeRootConfig(path, []byte(text), gid); err != nil {
 		fmt.Fprintf(c.Stderr, "lens env set: %v\n", err)
@@ -341,11 +342,35 @@ func SetKey(path, key, value string) error {
 
 // setKeyContent is SetKey's rewrite of a .env's text.
 func setKeyContent(raw, key, value string) string {
+	return setLineContent(raw, key, escapedLine(key, value))
+}
+
+// SetRootKeyContent is `lens env set`'s rewrite of a .env's text on the new
+// layout, where systemd (the unit's EnvironmentFile=), the shell (the
+// access database step) and Lens's dotenv all read the file: the value is
+// written in a form they read alike (envline.Format: KEY='value', or
+// KEY="value" for one with a single quote) whenever one exists, as
+// lens migrate-layout writes it, and as SetKey writes it otherwise.
+func SetRootKeyContent(raw, key, value string) string {
+	line, ok := envline.Format(key, value)
+	if !ok {
+		line = escapedLine(key, value)
+	}
+	return setLineContent(raw, key, line)
+}
+
+// escapedLine is KEY='value' with python-dotenv's escapes.
+func escapedLine(key, value string) string {
 	// The single-quoted dotenv value decodes \\ and \', so escape the
 	// backslashes first, then the quotes; otherwise "a\\b" or a trailing "\"
 	// (which would escape the closing quote) would not survive a re-read.
 	escaped := strings.ReplaceAll(strings.ReplaceAll(value, `\`, `\\`), "'", `\'`)
-	lineOut := key + "='" + escaped + "'\n"
+	return key + "='" + escaped + "'\n"
+}
+
+// setLineContent replaces every binding of key in raw with lineOut, or
+// appends it.
+func setLineContent(raw, key, lineOut string) string {
 	var out strings.Builder
 	replaced := false
 	lines := splitKeepNewline(raw)

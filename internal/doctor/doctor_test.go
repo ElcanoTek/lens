@@ -302,6 +302,47 @@ func TestPodmanProbeRunsInTheServiceHalfFromItsHome(t *testing.T) {
 	}
 }
 
+// Once firecrawl.service is gone or masked (migration masks it), only the
+// service half's podman listing shows what the retired stack left behind:
+// leftovers are reported with what removes them, a clean storage is OK,
+// and a listing that fails is "could not check", never "none left".
+func TestFirecrawlLeftoversAreReportedByTheServiceHalf(t *testing.T) {
+	app := t.TempDir()
+	host := func(volumes string, volumesCode int) *fakeHost {
+		f := &fakeHost{euid: 0, acct: selfAccount(), look: map[string]bool{"podman": true}, runtime: "/run/user/990"}
+		f.run = func(opts RunOptions, argv []string) (int, string) {
+			if argv[0] != "podman" || opts.Dir != app {
+				return 127, ""
+			}
+			if strings.Join(argv[1:], " ") == "volume ls --format {{.Name}}" {
+				return volumesCode, volumes
+			}
+			if argv[1] == "images" {
+				return 0, "i1 ghcr.io/firecrawl/firecrawl:latest\ni2 docker.io/selenium/standalone-chrome:latest"
+			}
+			return 0, ""
+		}
+		return f
+	}
+	c := diagnose(host("elcano-firecrawl_nuq-postgres-data\nother", 0), app, t.TempDir())["firecrawl-leftovers"]
+	if c.Status != StatusWarn || !strings.Contains(c.Detail, "1 volume, 1 image") || !strings.Contains(c.Detail, "removes them") {
+		t.Fatalf("firecrawl-leftovers with leftovers = %+v", c)
+	}
+	f := host("other", 0)
+	f.run = func(opts RunOptions, argv []string) (int, string) {
+		if argv[0] == "podman" && opts.Dir == app {
+			return 0, ""
+		}
+		return 127, ""
+	}
+	if c := diagnose(f, app, t.TempDir())["firecrawl-leftovers"]; c.Status != StatusOK {
+		t.Fatalf("firecrawl-leftovers on a clean storage = %+v", c)
+	}
+	if c := diagnose(host("", 125), app, t.TempDir())["firecrawl-leftovers"]; c.Status != StatusWarn || !strings.Contains(c.Detail, "Could not check") {
+		t.Fatalf("firecrawl-leftovers when a listing fails = %+v", c)
+	}
+}
+
 func TestPodmanRootlessPrerequisites(t *testing.T) {
 	root := t.TempDir()
 	app := t.TempDir()

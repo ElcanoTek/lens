@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ElcanoTek/lens/internal/config"
+	"github.com/ElcanoTek/lens/internal/firecrawl"
 	"github.com/ElcanoTek/lens/internal/runner"
 )
 
@@ -37,7 +38,7 @@ import (
 var serviceChecks = map[string]bool{
 	"binary": true, "running-binary": true, "python-venv": true,
 	"env-permissions": true, "env-readable": true, "configuration": true, "config-readable": true,
-	"access-db": true, "token-db": true, "disk": true, "podman": true, "chrome-image": true,
+	"access-db": true, "token-db": true, "disk": true, "podman": true, "chrome-image": true, "firecrawl-leftovers": true,
 	"managed-files": true, "jobs": true,
 }
 
@@ -409,6 +410,36 @@ func (s *serviceDiagnosis) podman() {
 	s.add("chrome-image", podman(defaultCommandTimeout, "image", "exists", image) == 0,
 		image+" present",
 		image+" is not pre-pulled; the first deep scrape downloads it (~1 GB). lens update pre-pulls it", true)
+	s.firecrawlLeftovers()
+}
+
+// firecrawlLeftovers reports what the retired Firecrawl stack left in the
+// service's podman storage: once its unit is gone or masked (as migration
+// leaves it) nothing else shows that its containers, volumes and images
+// are still there. A listing that fails is reported as unchecked.
+func (s *serviceDiagnosis) firecrawlLeftovers() {
+	pod := func(ctx context.Context, args ...string) (string, error) {
+		code, out := s.h.Run(ctx, RunOptions{Timeout: defaultCommandTimeout, Dir: s.o.Home}, "podman", args...)
+		if code != 0 {
+			return "", fmt.Errorf("podman %s exited %d", args[0], code)
+		}
+		return out, nil
+	}
+	l, err := firecrawl.Find(s.ctx, pod)
+	switch {
+	case err != nil:
+		s.add("firecrawl-leftovers", false, "", "Could not check for the retired Firecrawl stack's containers and images ("+
+			err.Error()+")", true)
+	default:
+		// An old-layout box's update stops before any step; migration
+		// removes them there.
+		by := "lens update"
+		if !s.o.NewLayout {
+			by = "lens migrate-layout"
+		}
+		s.add("firecrawl-leftovers", l.Empty(), "no Firecrawl containers, volumes, networks or images left",
+			"The retired Firecrawl stack left "+l.String()+" in the service's Podman storage; "+by+" removes them", true)
+	}
 }
 
 // managedFiles checks the upload/output/spool tree the service writes. A

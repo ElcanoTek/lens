@@ -45,13 +45,16 @@ func releaseVerb(verb string, args []string, stderr io.Writer) int {
 	return 0
 }
 
-// homeDeps are the side effects of service-dirs and podman; tests replace
+// homeDeps are the side effects of service-dirs, podman and firecrawl; tests replace
 // them.
 type homeDeps struct {
-	geteuid        func() int
-	trusted        func(string) error
-	lookup         func(string) (runner.Account, error)
-	run            func(ctx context.Context, user, home string, spec runner.Spec) (int, error)
+	geteuid func() int
+	trusted func(string) error
+	lookup  func(string) (runner.Account, error)
+	run     func(ctx context.Context, user, home string, spec runner.Spec) (int, error)
+	// executable is this binary's resolved path, which the runner accepts
+	// only as a release's (or the home's) bin/lens.
+	executable     func() (string, error)
 	stdout, stderr io.Writer
 }
 
@@ -60,6 +63,13 @@ func realHomeDeps() homeDeps {
 		geteuid: os.Geteuid, trusted: trust.Check, lookup: runner.LookupAccount,
 		run: func(ctx context.Context, user, home string, spec runner.Spec) (int, error) {
 			return runner.New(user, home).Run(ctx, spec)
+		},
+		executable: func() (string, error) {
+			exe, err := os.Executable()
+			if err != nil {
+				return "", err
+			}
+			return filepath.EvalSymlinks(exe)
 		},
 		stdout: os.Stdout, stderr: os.Stderr,
 	}

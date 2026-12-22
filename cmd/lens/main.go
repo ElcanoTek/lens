@@ -254,6 +254,12 @@ func serviceCommand(cmd string, args []string) int {
 //	    make the service's empty top-level folders in a new-layout home.
 //	lens internal podman --app-dir DIR [--user USER] -- ARGS...
 //	    podman ARGS as the service, through the runner.
+//	lens internal firecrawl --app-dir DIR [--user USER]
+//	    remove what the retired Firecrawl stack left in the service's
+//	    Podman storage: runs firecrawl-service as the service, through the
+//	    runner (internalfirecrawl.go).
+//	lens internal firecrawl-service
+//	    its service half; refused as root.
 //	lens internal export-config [--] FILE
 //	lens internal copy-legacy-cli --from DIR --to DIR
 //	lens internal service-modes --home DIR
@@ -303,6 +309,10 @@ func internalMain(args []string) int {
 			return realHomeDeps().serviceDirsMain(rest)
 		case "podman":
 			return realHomeDeps().podmanMain(rest)
+		case "firecrawl":
+			return realHomeDeps().firecrawlMain(rest)
+		case "firecrawl-service":
+			return firecrawlServiceMain(rest, os.Stdout, os.Stderr)
 		case "export-config":
 			return exportConfigMain(rest, os.Stdout, os.Stderr)
 		case "copy-legacy-cli":

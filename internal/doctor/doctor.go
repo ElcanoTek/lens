@@ -127,6 +127,7 @@ func Diagnose(ctx context.Context, opts Options, h Host) []Check {
 	d.podmanPrerequisites()
 	d.fromService("chrome-image")
 	d.firecrawl()
+	d.fromService("firecrawl-leftovers")
 	d.sshd()
 	d.cockpit()
 	d.caddy()
@@ -455,7 +456,13 @@ func (d *diagnosis) podmanPrerequisites() {
 func (d *diagnosis) firecrawl() {
 	code, load := d.run("systemctl", "show", "--property=LoadState", "--value", "firecrawl.service")
 	if code == 0 && load == "loaded" {
-		d.add("firecrawl", false, "", "Firecrawl was removed from Lens; run `lens update` to retire the old stack", true)
+		// An old-layout box's update stops before any step; migration
+		// retires the stack there.
+		by := "lens update"
+		if !d.newLayout {
+			by = "lens migrate-layout (see lens update)"
+		}
+		d.add("firecrawl", false, "", "Firecrawl was removed from Lens; "+by+" retires the old stack", true)
 	}
 }
 

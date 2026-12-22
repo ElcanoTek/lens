@@ -244,7 +244,7 @@ lens_l2_install_system() {
   install -d -m 0755 -- "$(dirname -- "$unit")" || return
   install -m 0644 -- "$rel/deploy/lens-layout2.service" "$unit.new" && mv -f -- "$unit.new" "$unit" || return
   lens_install_cli "$rel/bin/lens" "$cli" root:root || return
-  if [[ -f "$rel/deploy/motd" ]] && ! cmp -s -- "$rel/deploy/motd" "$motd"; then
+  if [[ -f "$rel/deploy/motd" ]] && ! lens_same_bytes "$rel/deploy/motd" "$motd"; then
     install -m 0644 -- "$rel/deploy/motd" "$motd.new" && mv -f -- "$motd.new" "$motd" || return
   fi
   if command -v restorecon >/dev/null 2>&1; then
@@ -484,7 +484,7 @@ lens_l2_unit_shadowed() {
 # layout. Root edits only its own files (/etc/subuid, /etc/subgid, linger)
 # and starts the service's user manager so /run/user/<uid> exists; every
 # podman call runs as the service through the runner (lens internal
-# podman). Skipped with SKIP=1 (LENS_UPDATE_SKIP_DEEP / LENS_BOOTSTRAP_SKIP_DEEP).
+# podman, lens internal firecrawl). Skipped with SKIP=1 (LENS_UPDATE_SKIP_DEEP / LENS_BOOTSTRAP_SKIP_DEEP).
 lens_l2_podman() {
   local bin="$1" app="$2" user="$3" uid changed=0 image
   local -a pod
@@ -509,6 +509,11 @@ lens_l2_podman() {
   if [[ "$changed" == 1 ]]; then
     "${pod[@]}" system migrate >/dev/null 2>&1 || warn "podman system migrate failed as $user"
   fi
+  # What the retired Firecrawl stack left in the service's podman storage
+  # (a box migrated from the old layout carries it in .local), removed as
+  # the service; nothing once it is gone.
+  "$bin" internal firecrawl --app-dir "$app" --user "$user" ||
+    warn "could not remove all of the retired Firecrawl stack as $user (lens doctor lists what is left)"
   image="${LENS_DEEP_SCRAPE_IMAGE:-docker.io/selenium/standalone-chrome:latest}"
   if ! "${pod[@]}" image exists "$image" >/dev/null 2>&1; then
     say "  pre-pulling $image for deep scrapes (one-time, ~1 GB)…"

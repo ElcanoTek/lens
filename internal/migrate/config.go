@@ -11,10 +11,10 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/dotenv"
+	"github.com/ElcanoTek/lens/internal/envline"
 )
 
 // CarriedEnvKeys are the .env keys migration carries from the legacy home:
@@ -105,17 +105,8 @@ func inList(key string, list []string) bool {
 	return false
 }
 
-func hasControl(s string) bool {
-	for _, r := range s {
-		// C0, DEL and C1 (U+0085 among them), and the two Unicode line
-		// breaks: every character one of the .env readers ends a line at
-		// (migrate-access-db splits as Python's splitlines does).
-		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
-			return true
-		}
-	}
-	return false
-}
+// hasControl is envline.HasControl: a character a .env reader ends a line at.
+func hasControl(s string) bool { return envline.HasControl(s) }
 
 // parseEnv reads a .env as Lens does (dotenv, no interpolation) and fails
 // on a statement dotenv skipped: like python-dotenv it drops a line it
@@ -181,23 +172,12 @@ func (f envFilter) env(name string, raw []byte) (filtered, error) {
 	return out, nil
 }
 
-// envLine is KEY='value', or KEY="value" for a value with a single quote:
-// the forms systemd's EnvironmentFile, POSIX shell words (lens internal
-// migrate-access-db) and the service's dotenv all read as the same bytes,
-// expanding nothing. A value with a backslash, or with a single quote and a
-// double quote, $ or backtick, has no such form (escapes mean different
-// things to each reader): ok is false and it is not written.
-func envLine(key, value string) (line string, ok bool) {
-	switch {
-	case hasControl(value):
-		return "", false
-	case !strings.ContainsAny(value, `'\`):
-		return key + "='" + value + "'\n", true
-	case !strings.ContainsAny(value, "\"\\$`"):
-		return key + `="` + value + "\"\n", true
-	}
-	return "", false
-}
+// envLine is envline.Format: KEY='value' or KEY="value", the forms
+// systemd's EnvironmentFile, POSIX shell words (lens internal
+// migrate-access-db) and the service's dotenv all read as the same bytes;
+// ok is false for a value with no such form (a backslash, ${, a single
+// quote with a double quote, $ or backtick, a line break).
+func envLine(key, value string) (line string, ok bool) { return envline.Format(key, value) }
 
 // unwritableError is a carried setting whose value envLine cannot write so
 // that every reader agrees on it.
@@ -206,8 +186,9 @@ type unwritableError struct {
 }
 
 func (e *unwritableError) Error() string {
-	return fmt.Sprintf("%s's value has a backslash, or a single quote together with a double quote, $ or backtick: "+
-		"systemd, the shell and Lens's .env reader would each read it differently, so migration cannot write it", e.Key)
+	return fmt.Sprintf("%s's value has a backslash, a ${...} (which Lens's .env reader expands and systemd does not), "+
+		"or a single quote together with a double quote, $ or backtick: systemd, the shell and Lens's .env reader "+
+		"would each read it differently, so migration cannot write it; spell the value out without them", e.Key)
 }
 
 // safeName is a key as it may be printed: control characters dropped.
