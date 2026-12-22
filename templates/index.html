@@ -67,6 +67,16 @@
     </header>
 
     <div id="toast-root" class="toast-region" aria-live="polite"></div>
+    <div id="session-expired-banner" class="alert alert--warning has-icon session-expired-banner" role="alert" hidden>
+      <svg aria-hidden="true"><use href="{{ static_url "design-system/icons/core-icons.svg" }}#alert-triangle"></use></svg>
+      <div class="session-expired-banner__body">
+        <div class="session-expired-banner__text">
+          <p class="alert__title">{{tr "Your session has expired"}}</p>
+          <p class="alert__description">{{tr "Live updates are paused. Sign in again to continue."}}</p>
+        </div>
+        <a class="btn btn-primary btn-sm session-expired-signin" href="{{languageURL "/auth/login?next=%2F"}}">{{tr "Sign in again"}}</a>
+      </div>
+    </div>
     <div
       id="flash-data"
       data-message="{{ .Message }}"
@@ -420,6 +430,17 @@
         {{ end }}
       </section>
     </main>
+
+    <dialog class="modal modal--sm" id="session-expired-modal" aria-labelledby="session-expired-title" aria-describedby="session-expired-text">
+      <div class="modal__header">
+        <h3 class="modal__title" id="session-expired-title">{{tr "Your session has expired"}}</h3>
+        <p class="modal__description" id="session-expired-text">{{tr "Sign in again to continue using Lens. Live updates are paused until you sign back in."}}</p>
+      </div>
+      <div class="modal__footer">
+        <button type="button" class="btn btn-ghost" id="session-expired-dismiss">{{tr "Stay on page"}}</button>
+        <a class="btn btn-primary session-expired-signin" id="session-expired-signin" href="{{languageURL "/auth/login?next=%2F"}}">{{tr "Sign in again"}}</a>
+      </div>
+    </dialog>
 
     <dialog class="modal modal--sm" id="confirm-delete-modal" aria-labelledby="confirm-modal-title" aria-describedby="confirm-delete-text">
       <form method="dialog">

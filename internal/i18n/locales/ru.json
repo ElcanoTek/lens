@@ -270,5 +270,9 @@
   "Pausing…": "Приостановка…",
   "Queued #{0}": "В очереди №{0}",
   "paused": "приостановлен",
-  "pausing": "приостановка"
+  "pausing": "приостановка",
+  "Your session has expired": "Срок действия вашей сессии истёк",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Войдите снова, чтобы продолжить работу с Lens. Обновления в реальном времени приостановлены до повторного входа.",
+  "Live updates are paused. Sign in again to continue.": "Обновления в реальном времени приостановлены. Войдите снова, чтобы продолжить.",
+  "Stay on page": "Остаться на странице"
 }

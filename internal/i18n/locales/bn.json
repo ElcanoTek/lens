@@ -270,5 +270,9 @@
   "Pausing…": "বিরতি দেওয়া হচ্ছে…",
   "Queued #{0}": "সারিতে #{0}",
   "paused": "বিরতিতে",
-  "pausing": "বিরতি দেওয়া হচ্ছে"
+  "pausing": "বিরতি দেওয়া হচ্ছে",
+  "Your session has expired": "আপনার সেশনের মেয়াদ শেষ হয়েছে",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Lens ব্যবহার চালিয়ে যেতে আবার সাইন ইন করুন। আপনি পুনরায় সাইন ইন না করা পর্যন্ত লাইভ আপডেট বিরতিতে থাকবে।",
+  "Live updates are paused. Sign in again to continue.": "লাইভ আপডেট বিরতিতে আছে। চালিয়ে যেতে আবার সাইন ইন করুন।",
+  "Stay on page": "পৃষ্ঠায় থাকুন"
 }

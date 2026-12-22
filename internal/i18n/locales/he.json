@@ -270,5 +270,9 @@
   "Pausing…": "משהה…",
   "Queued #{0}": "בתור #{0}",
   "paused": "מושהה",
-  "pausing": "משהה"
+  "pausing": "משהה",
+  "Your session has expired": "תוקף ההפעלה שלך פג",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "התחבר שוב כדי להמשיך להשתמש ב-Lens. העדכונים החיים מושהים עד שתתחבר מחדש.",
+  "Live updates are paused. Sign in again to continue.": "העדכונים החיים מושהים. התחבר שוב כדי להמשיך.",
+  "Stay on page": "הישאר בדף"
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 ElcanoTek, Inc.
 document.addEventListener("DOMContentLoaded", () => {
-  const { text: T, html: H, number: N, locale } = window.LensI18n;
+  const { text: T, html: H, number: N, locale, language } = window.LensI18n;
   const nativeInput = document.getElementById("input-file-native");
   const fileDropzone = document.getElementById("fileDropzone");
   const dropzoneStatus = document.getElementById("dropzone-status");
@@ -25,6 +25,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const confirmModalAction = document.getElementById("confirm-modal-action");
   const confirmModalCancel = document.getElementById("confirm-modal-cancel");
   const toastRoot = document.getElementById("toast-root");
+  const sessionExpiredBanner = document.getElementById("session-expired-banner");
+  const sessionExpiredModal = document.getElementById("session-expired-modal");
+  const sessionExpiredSignin = document.getElementById("session-expired-signin");
+  const sessionExpiredDismiss = document.getElementById("session-expired-dismiss");
   const flashData = document.getElementById("flash-data");
   // Every POST form carries the session's CSRF token, first (the server
   // refuses a dashboard POST without it); rows rebuilt here get it too.
@@ -48,6 +52,63 @@ applySegmentWidths(document);
 
   let activeMonitorJobId = null;
   let queuePollInFlight = false;
+  let sessionExpired = false;
+  let pollTimer = null;
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function buildSessionLoginUrl() {
+    const rawTarget = `${window.location.pathname || "/"}${window.location.search || ""}`;
+    const next =
+      rawTarget.startsWith("/") && !rawTarget.startsWith("//") && rawTarget.length <= 2048
+        ? rawTarget
+        : "/";
+    const params = new URLSearchParams();
+    params.set("next", next);
+    if (language) {
+      params.set("lang", language);
+    }
+    return `/auth/login?${params.toString()}`;
+  }
+
+  function showSessionExpiredModal() {
+    if (!sessionExpiredModal) {
+      return;
+    }
+    if (!sessionExpiredModal.open && typeof sessionExpiredModal.showModal === "function") {
+      sessionExpiredModal.showModal();
+    }
+    if (sessionExpiredSignin && typeof sessionExpiredSignin.focus === "function") {
+      sessionExpiredSignin.focus();
+    }
+  }
+
+  function handleSessionExpired() {
+    if (sessionExpired) {
+      return;
+    }
+    sessionExpired = true;
+    stopPolling();
+
+    const loginUrl = buildSessionLoginUrl();
+    document.querySelectorAll(".session-expired-signin").forEach((link) => {
+      link.setAttribute("href", loginUrl);
+    });
+
+    if (sessionExpiredBanner) {
+      sessionExpiredBanner.hidden = false;
+    }
+    if (sessionExpiredModal) {
+      showSessionExpiredModal();
+    } else if (!sessionExpiredBanner) {
+      showToast(T("Your session has expired"), "warning");
+    }
+  }
 
   function escapeHtml(value) {
     return String(value)
@@ -752,6 +813,10 @@ applySegmentWidths(document);
   }
 
   function openMonitorModal(jobId, jobName) {
+    if (sessionExpired) {
+      showSessionExpiredModal();
+      return;
+    }
     if (!monitorModal || !jobId) {
       return;
     }
@@ -779,16 +844,23 @@ applySegmentWidths(document);
     if (!monitorModal.open) {
       monitorModal.showModal();
     }
-    pollActiveJob();
+    pollActiveJob().catch(() => {});
   }
 
   async function pollActiveJob() {
-    if (!monitorModal || !monitorModal.open || !activeMonitorJobId) {
+    if (sessionExpired || !monitorModal || !monitorModal.open || !activeMonitorJobId) {
       return;
     }
 
     const query = `?job_id=${encodeURIComponent(activeMonitorJobId)}`;
     const response = await fetch(`/api/jobs/live${query}`, { credentials: "same-origin" });
+    if (response.status === 401) {
+      handleSessionExpired();
+      return;
+    }
+    if (sessionExpired) {
+      return;
+    }
     if (!response.ok) {
       if (monitorJobTiming) {
         monitorJobTiming.textContent = T("Live view unavailable");
@@ -882,17 +954,24 @@ applySegmentWidths(document);
   }
 
   async function pollQueueJobs() {
+    if (sessionExpired || queuePollInFlight) {
+      return;
+    }
     const hasActiveRows = document.querySelector(
       '.panel-runs tbody tr[data-status="queued"], .panel-runs tbody tr[data-status="running"], .panel-runs tbody tr[data-status="pausing"], .panel-runs tbody tr[data-status="paused"], .panel-runs tbody tr[data-status="cancelling"]',
     );
-    if (!hasActiveRows || queuePollInFlight) {
+    if (!hasActiveRows) {
       return;
     }
 
     queuePollInFlight = true;
     try {
       const response = await fetch("/api/jobs/queue", { credentials: "same-origin" });
-      if (!response.ok) {
+      if (response.status === 401) {
+        handleSessionExpired();
+        return;
+      }
+      if (sessionExpired || !response.ok) {
         return;
       }
 
@@ -904,6 +983,20 @@ applySegmentWidths(document);
     } finally {
       queuePollInFlight = false;
     }
+  }
+
+  if (sessionExpiredDismiss && sessionExpiredModal) {
+    sessionExpiredDismiss.addEventListener("click", () => {
+      sessionExpiredModal.close();
+    });
+  }
+  if (sessionExpiredModal) {
+    sessionExpiredModal.addEventListener("close", () => {
+      const bannerAction = sessionExpiredBanner?.querySelector(".session-expired-signin");
+      if (bannerAction && sessionExpiredBanner && !sessionExpiredBanner.hidden && typeof bannerAction.focus === "function") {
+        bannerAction.focus();
+      }
+    });
   }
 
   if (monitorModalClose && monitorModal) {
@@ -921,8 +1014,12 @@ applySegmentWidths(document);
     });
   });
 
-  pollQueueJobs();
-  setInterval(() => {
+  pollQueueJobs().catch(() => {});
+  pollTimer = setInterval(() => {
+    if (sessionExpired) {
+      stopPolling();
+      return;
+    }
     pollActiveJob().catch(() => {});
     pollQueueJobs().catch(() => {});
   }, 2000);

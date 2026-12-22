@@ -270,5 +270,9 @@
   "Pausing…": "Wird pausiert…",
   "Queued #{0}": "Warteschlange Nr. {0}",
   "paused": "pausiert",
-  "pausing": "wird pausiert"
+  "pausing": "wird pausiert",
+  "Your session has expired": "Ihre Sitzung ist abgelaufen",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Melden Sie sich erneut an, um Lens weiter zu nutzen. Live-Updates sind pausiert, bis Sie sich wieder anmelden.",
+  "Live updates are paused. Sign in again to continue.": "Live-Updates sind pausiert. Melden Sie sich erneut an, um fortzufahren.",
+  "Stay on page": "Auf der Seite bleiben"
 }

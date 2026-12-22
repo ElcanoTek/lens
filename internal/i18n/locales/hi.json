@@ -270,5 +270,9 @@
   "Pausing…": "रोका जा रहा है…",
   "Queued #{0}": "कतार में #{0}",
   "paused": "रुका हुआ",
-  "pausing": "रोका जा रहा है"
+  "pausing": "रोका जा रहा है",
+  "Your session has expired": "आपका सत्र समाप्त हो गया है",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "Lens का उपयोग जारी रखने के लिए फिर से साइन इन करें। जब तक आप दोबारा साइन इन नहीं करते, लाइव अपडेट रोके गए हैं।",
+  "Live updates are paused. Sign in again to continue.": "लाइव अपडेट रोके गए हैं। जारी रखने के लिए फिर से साइन इन करें।",
+  "Stay on page": "पृष्ठ पर बने रहें"
 }

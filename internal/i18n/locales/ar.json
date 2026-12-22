@@ -270,5 +270,9 @@
   "Pausing…": "جارٍ الإيقاف المؤقت…",
   "Queued #{0}": "في قائمة الانتظار #{0}",
   "paused": "متوقف مؤقتاً",
-  "pausing": "جارٍ الإيقاف المؤقت"
+  "pausing": "جارٍ الإيقاف المؤقت",
+  "Your session has expired": "انتهت صلاحية جلستك",
+  "Sign in again to continue using Lens. Live updates are paused until you sign back in.": "سجّل الدخول مجدداً لمواصلة استخدام Lens. التحديثات المباشرة متوقفة مؤقتاً حتى تعيد تسجيل الدخول.",
+  "Live updates are paused. Sign in again to continue.": "التحديثات المباشرة متوقفة مؤقتاً. سجّل الدخول مجدداً للمتابعة.",
+  "Stay on page": "البقاء في الصفحة"
 }
