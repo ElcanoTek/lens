@@ -28,9 +28,11 @@ import (
 // trust, seal, verify, env and service-dir questions. Each release's bin/lens
 // is l2Lens: it reports the commit it was built from and hands every other
 // verb but migrate-access-db, podman and firecrawl (logged and skipped: they run as the
-// service through the runner, which has its own tests; with
-// LENS_TEST_REAL_PODMAN=1 podman and firecrawl go to the real binary too)
-// to the real binary.
+// service through the runner, which has its own tests) to the real binary.
+// With LENS_TEST_REAL_PODMAN=1, podman and firecrawl run the real binary
+// too, from a copy staged in /run/lens-runner: the runner starts a service
+// half only from a release's own binary, the installed CLI or a staged copy
+// (runner.StageDir), never from the test's scratch binary.
 // Two test hooks act only in the release built from the commit they name:
 // LENS_TEST_VERSION_FAILS makes --version print its line and exit 1, and
 // LENS_TEST_DISTRUST makes check-trusted refuse.
@@ -50,9 +52,11 @@ case "$1" in
       check-trusted-tree) [ -z "${TRUST_LOG:-}" ] || echo "$*" >> "$TRUST_LOG"; exec "@REAL@" "$@" ;;
       migrate-access-db) shift 2; echo "migrate $*" >> "$MIGRATE_LOG" ;;
       podman|firecrawl)
-        # LENS_TEST_REAL_PODMAN: the real verb, run as the service through
-        # the runner (TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner).
-        if [ "${LENS_TEST_REAL_PODMAN:-}" = 1 ]; then echo "$2 (real)" >> "$MIGRATE_LOG"; exec "@REAL@" "$@"; fi
+        if [ "${LENS_TEST_REAL_PODMAN:-}" = 1 ]; then
+          s=/run/lens-runner/lens-deploytest-$$
+          mkdir -p -m 0755 /run/lens-runner && cp "@REAL@" "$s" && chmod 0755 "$s" || exit 1
+          "$s" "$@"; rc=$?; rm -f "$s"; exit "$rc"
+        fi
         v="$2"; shift 2; [ -d "$APP_DIR/.local" ] && l=yes || l=no; echo "$v $* (.local: $l)" >> "$MIGRATE_LOG"
         # LENS_TEST_FIRECRAWL answers firecrawl as the real verb does when
         # it removed something, could not list, or could not remove all.
@@ -759,20 +763,24 @@ func TestUpdateMakesTheServiceFoldersBeforePodman(t *testing.T) {
 	}
 }
 
-// Podman through the runner end to end, with the real podman: bootstrap and
-// update run lens_l2_podman with deep scrapes on, and every podman call
-// (lens internal podman, lens internal firecrawl) runs as the service,
+// Podman through the runner end to end, with the real podman and the real
+// podman and firecrawl verbs (LENS_TEST_REAL_PODMAN): bootstrap and update run
+// lens_l2_podman with deep scrapes on, and every podman call (lens internal
+// podman, and lens internal firecrawl's service half) runs as the service,
 // HOME the Lens home, in the service's own rootless storage. Bootstrap finds
 // no deep-scrape image and cannot pull one (a local name no registry
-// serves), and says so without failing; once an image is in the service's
-// storage, the update finds it there and pulls nothing. Root's own podman
-// storage never sees the image, and nothing root owns appears in the
-// service's folders. Needs root and a rootless podman that works for the
+// serves), and says so without failing; its Firecrawl cleanup finds nothing
+// and says nothing. Once an image and a volume the retired Firecrawl stack
+// made are in the service's storage, the update finds the image and pulls
+// nothing, and removes the volume. Root's own podman storage never sees the
+// image, and nothing root owns appears in the service's folders. Needs root and a rootless podman that works for the
 // service account (LENS_TEST_REQUIRE_PODMAN=1 makes its absence a failure).
 func TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner(t *testing.T) {
 	b := newL2Box(t)
 	unavailable := b.realPodman(t)
 	const image = "localhost/lens-deploytest:runner"
+	const firecrawlVolume = "elcano-firecrawl_nuq-postgres-data"
+	const firecrawlWarning = "could not remove all of the retired Firecrawl stack"
 	kv := []string{"LENS_TEST_REAL_PODMAN=1", "LENS_DEEP_SCRAPE_IMAGE=" + image,
 		"LENS_BOOTSTRAP_SKIP_DEEP=0", "LENS_UPDATE_SKIP_DEEP=0"}
 
@@ -786,13 +794,16 @@ func TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner(t *testing.T) {
 	if !strings.Contains(r.stdout, "pre-pulling "+image) || !strings.Contains(r.stderr, "could not pre-pull "+image) {
 		t.Fatalf("bootstrap did not look for the image as the service and warn it could not pull it:\n%s\n%s", r.stdout, r.stderr)
 	}
-	for _, verb := range []string{"podman (real)", "firecrawl (real)"} {
-		if !strings.Contains(readFile(t, b.migrateLog), verb) {
-			t.Fatalf("bootstrap never ran lens internal %s:\n%s", verb, readFile(t, b.migrateLog))
-		}
+	if strings.Contains(r.stderr, firecrawlWarning) || strings.Contains(r.stdout, "removed the retired Firecrawl stack") {
+		t.Fatalf("bootstrap's Firecrawl cleanup, with nothing to remove, did not finish quietly:\n%s\n%s", r.stdout, r.stderr)
+	}
+	pod := func(args ...string) result {
+		return runCmd(t, append([]string{b.real, "internal", "podman", "--app-dir", b.app, "--user", b.user, "--"}, args...), env(b.env()...))
 	}
 
-	// An image in the service's storage, put there through the runner.
+	// An image and a Firecrawl leftover in the service's storage, put there
+	// through the runner.
+	mustOK(t, "podman volume create as the service", pod("volume", "create", firecrawlVolume))
 	rootfs := filepath.Join(b.dir, "image", "rootfs.tar")
 	if err := os.MkdirAll(filepath.Dir(rootfs), 0o755); err != nil {
 		t.Fatal(err)
@@ -804,14 +815,19 @@ func TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner(t *testing.T) {
 	if err := os.Chmod(rootfs, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	mustOK(t, "podman import as the service", runCmd(t, []string{b.real, "internal", "podman", "--app-dir", b.app, "--user", b.user, "--",
-		"import", rootfs, image}, env(b.env()...)))
+	mustOK(t, "podman import as the service", pod("import", rootfs, image))
 
 	sha2 := b.commit(t, "release 2")
 	r = b.update(t, kv...)
 	mustOK(t, "update with deep scrapes", r)
 	if strings.Contains(r.stdout, "pre-pulling") || strings.Contains(r.stderr, "pull") {
 		t.Fatalf("the update did not find the image in the service's storage:\n%s\n%s", r.stdout, r.stderr)
+	}
+	if !strings.Contains(r.stdout, "removed the retired Firecrawl stack's 1 volume") || strings.Contains(r.stderr, firecrawlWarning) {
+		t.Fatalf("the update did not remove the Firecrawl volume as the service:\n%s\n%s", r.stdout, r.stderr)
+	}
+	if v := pod("volume", "exists", firecrawlVolume); v.code == 0 {
+		t.Fatalf("%s is still in the service's storage after the update", firecrawlVolume)
 	}
 	b.assertOn(t, b.link(t, "current"), sha2)
 
