@@ -323,6 +323,54 @@ func TestSubmitLoadsThePublicURLFromTheConfiguration(t *testing.T) {
 	}
 }
 
+// The decision model the caller picks reaches the job: the real submit
+// path hands --decision-model through to the spool client (forward), which
+// writes it into request.json for the service.
+func TestSubmitForwardsTheDecisionModel(t *testing.T) {
+	for _, newLayout := range []bool{false, true} {
+		r, _, errOut := testRunner(t)
+		spool := filepath.Join(r.AppDir, "managed-files", "spool")
+		_ = os.MkdirAll(spool, 0o700)
+		t.Setenv("LENS_PUBLIC_URL", "")
+		r.Geteuid = func() int { return 990 }
+		r.NewLayout = func() bool { return newLayout }
+		var model *string
+		r.Sleep = func(time.Duration) {
+			entries, _ := os.ReadDir(spool)
+			entry := filepath.Join(spool, entries[0].Name())
+			if model == nil {
+				var req struct {
+					DecisionModel *string `json:"decision_model"`
+				}
+				raw, err := os.ReadFile(filepath.Join(entry, "request.json"))
+				if err != nil || json.Unmarshal(raw, &req) != nil {
+					t.Fatalf("new layout %v: request.json %s (%v)", newLayout, raw, err)
+				}
+				none := ""
+				model = &none
+				if req.DecisionModel != nil {
+					model = req.DecisionModel
+				}
+			}
+			_ = os.WriteFile(filepath.Join(entry, "result.json"), []byte(`{"job_id": "J4", "input_file": "sites.csv"}`), 0o600)
+		}
+		src := t.TempDir()
+		file := filepath.Join(src, "sites.csv")
+		_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
+		cats := filepath.Join(src, "cats.json")
+		_ = os.WriteFile(cats, []byte(spec), 0o600)
+		if code := r.Main([]string{file, "--categories", cats, "--decision-model", "~typesafe/jev-latest"}); code != 0 {
+			t.Fatalf("new layout %v: code %d stderr %q", newLayout, code, errOut)
+		}
+		if model == nil {
+			t.Fatalf("new layout %v: the client never wrote request.json", newLayout)
+		}
+		if *model != "~typesafe/jev-latest" {
+			t.Fatalf("new layout %v: request.json decision_model = %q, want ~typesafe/jev-latest", newLayout, *model)
+		}
+	}
+}
+
 func TestEnvFileValue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".env")
 	_ = os.WriteFile(path, []byte("# LENS_PUBLIC_URL=no\nLENS_PUBLIC_URL='https://a.example'\r\nOTHER=x\n"), 0o600)
