@@ -160,7 +160,7 @@ func (s *serviceDiagnosis) binary() {
 	if raw, err := readInHome(s.o.Home, ".deployed-revision", 4096); err == nil {
 		deployed = strings.TrimSpace(string(raw))
 	}
-	s.checks = append(s.checks, binaryCheck(s.ctx, s.h, s.home("bin", "lens"), deployed))
+	s.checks = append(s.checks, binaryCheck(s.ctx, s.h, s.home("bin", "lens"), deployed, s.o.NewLayout))
 }
 
 // describe names what is at a path that is not the regular file or
@@ -197,7 +197,7 @@ func (s *serviceDiagnosis) envPermissions() {
 	fi, err := s.h.Lstat(s.home(".env"))
 	switch {
 	case err != nil:
-		s.add("env-permissions", false, "", ".env is missing; run bootstrap or restore .env", false)
+		s.add("env-permissions", false, "", ".env is missing; restore it as the service account, or "+oldLayoutEnvFix, false)
 	case fi.Mode&fs.ModeType != 0:
 		s.add("env-permissions", false, "", ".env is "+describe(fi)+", not a regular file; doctor does not follow it. Replace it with the real file", false)
 	case fi.UID != s.uid:
@@ -239,7 +239,7 @@ func (s *serviceDiagnosis) configuration() *envReport {
 		return nil
 	}
 	good := len(env.Missing) == 0 && env.KeyOK && env.ModeOK && env.SessionOK
-	r := "lens env edit: check auth mode, signing key, session secret and required credentials"
+	r := whenMigrated(s.o.NewLayout, "sudo lens env edit") + ": check auth mode, signing key, session secret and required credentials"
 	if len(env.Missing) > 0 {
 		r += "; missing: " + strings.Join(env.Missing, ", ")
 	}
@@ -294,7 +294,7 @@ func (s *serviceDiagnosis) pythonLeftovers() {
 	}
 	s.add("python-venv", len(found) == 0, "no retired Python virtualenv",
 		"Retired Python virtualenv still present ("+strings.Join(found, ", ")+
-			" in the Lens home); the next successful lens update or lens rebuild removes it", true)
+			" in the Lens home); the next successful "+whenMigrated(s.o.NewLayout, "lens update or lens rebuild")+" removes it", true)
 }
 
 // authDatabases checks the SQLite files under /var/lib/lens that outlive
@@ -319,7 +319,7 @@ func (s *serviceDiagnosis) authDatabases(env *envReport) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && central:
 		s.add("access-db", false, "",
-			"Central-auth access database missing; lens update (migrate-access-db) creates it", false)
+			"Central-auth access database missing; "+whenMigrated(s.o.NewLayout, "lens update")+" (migrate-access-db) creates it", false)
 	case errors.Is(err, fs.ErrNotExist):
 		s.add("access-db", true, "not used (elcano mode)", "", false)
 	case err != nil:
@@ -405,12 +405,12 @@ func (s *serviceDiagnosis) disk() {
 // root under /tmp that breaks every later call, so it is not started.
 func (s *serviceDiagnosis) podman() {
 	if !s.h.LookPath("podman") {
-		s.add("podman", false, "", "Optional container scraping unavailable; install Podman with bootstrap", true)
+		s.add("podman", false, "", "Optional container scraping unavailable; install Podman with "+whenMigrated(s.o.NewLayout, "bootstrap"), true)
 		return
 	}
 	if s.o.RuntimeDir == "" {
 		s.add("podman", false, "", "The service has no runtime directory (/run/user/"+strconv.Itoa(s.uid)+
-			"), so Podman cannot run for it; lens update enables lingering for the service account", true)
+			"), so Podman cannot run for it; "+whenMigrated(s.o.NewLayout, "lens update")+" enables lingering for the service account", true)
 		return
 	}
 	podman := func(timeout time.Duration, args ...string) int {
@@ -419,7 +419,7 @@ func (s *serviceDiagnosis) podman() {
 	}
 	works := podman(20*time.Second, "info") == 0
 	s.add("podman", works, "service-user rootless Podman works",
-		"Check subuid/subgid, lingering and the service user's Podman; rerun bootstrap", true)
+		"Check subuid/subgid, lingering and the service user's Podman; rerun "+whenMigrated(s.o.NewLayout, "bootstrap"), true)
 	if !works {
 		return
 	}
@@ -433,7 +433,7 @@ func (s *serviceDiagnosis) podman() {
 	}
 	s.add("chrome-image", podman(defaultCommandTimeout, "image", "exists", image) == 0,
 		image+" present",
-		image+" is not pre-pulled; the first deep scrape downloads it (~1 GB). lens update pre-pulls it", true)
+		image+" is not pre-pulled; the first deep scrape downloads it (~1 GB). "+whenMigrated(s.o.NewLayout, "lens update")+" pre-pulls it", true)
 	s.firecrawlLeftovers()
 }
 

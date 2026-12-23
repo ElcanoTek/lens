@@ -558,3 +558,94 @@ func TestRetireDataWithoutEnvOrData(t *testing.T) {
 		t.Error("data stayed although nothing names it")
 	}
 }
+
+// withStatx makes statx drop the fields in mask and the attribute bits in
+// attrs from what it reports, as a kernel or filesystem that cannot
+// provide them would.
+func withStatx(t *testing.T, mask uint32, attrs uint64) {
+	t.Helper()
+	prev := statxCall
+	t.Cleanup(func() { statxCall = prev })
+	statxCall = func(dirfd int, path string, flags, want int, sx *unix.Statx_t) error {
+		if err := prev(dirfd, path, flags, want, sx); err != nil {
+			return err
+		}
+		sx.Mask &^= mask
+		sx.Attributes_mask &^= attrs
+		if mask&unix.STATX_MODE != 0 {
+			sx.Mode &= unix.S_IFMT // what a kernel that did not fill the mode leaves: no permission bits
+		}
+		return nil
+	}
+}
+
+// The purge decides on a retired tree's type, owner, mode and inode, and on
+// whether it is a mount point. A field statx did not return reads as zero
+// (root's uid, mode 0), which would pass for a root-only folder, so a tree
+// whose statx lacks any of them is left in place, never deleted.
+func TestPurgeLeavesWhatStatxCannotDescribe(t *testing.T) {
+	for name, c := range map[string]struct {
+		mask  uint32
+		attrs uint64
+	}{
+		"no mode":              {mask: unix.STATX_MODE},
+		"no owner":             {mask: unix.STATX_UID},
+		"no inode":             {mask: unix.STATX_INO},
+		"no type":              {mask: unix.STATX_TYPE},
+		"no mount-point field": {attrs: unix.STATX_ATTR_MOUNT_ROOT},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := filepath.Join(t.TempDir(), ".lens-retired")
+			mkdirMode(t, base, 0o700)
+			old := filepath.Join(base, "20261201T100000Z")
+			mkdirMode(t, old, 0o700)
+			writeTestFile(t, filepath.Join(old, "lens.legacy", ".env"), "OPENROUTER_API_KEY=x\n")
+			withStatx(t, c.mask, c.attrs)
+			o, out, errb := purgeOpts(base)
+			if err := Purge(o); err == nil {
+				t.Errorf("Purge reported nothing left (stdout %s)", out)
+			}
+			if !exists(filepath.Join(old, "lens.legacy", ".env")) {
+				t.Fatalf("the tree was purged although statx could not describe it (stdout %s, stderr %s)", out, errb)
+			}
+			if !strings.Contains(errb.String(), "left in place") {
+				t.Errorf("stderr does not say why: %s", errb)
+			}
+		})
+	}
+}
+
+// RetireData renames data/ only once statx says it is not a mount point; a
+// statx that cannot say keeps it, as every other doubt does.
+func TestRetireDataKeepsDataWhenStatxCannotSayItIsNotAMount(t *testing.T) {
+	app := t.TempDir()
+	writeTestFile(t, filepath.Join(app, "data", "access.db"), "old db")
+	writeTestFile(t, filepath.Join(app, ".env"), "LENS_ACCESS_DB='/var/lib/lens/access.db'\n")
+	withStatx(t, 0, unix.STATX_ATTR_MOUNT_ROOT)
+	var out bytes.Buffer
+	if err := RetireData(app, "/var/lib/lens", uint32(os.Geteuid()), purgeNow, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(filepath.Join(app, "data", "access.db")) || !strings.Contains(out.String(), "cannot say whether it is a mount point") {
+		t.Fatalf("data was retired without knowing it is not a mount point: %s", &out)
+	}
+}
+
+// A data link that does not resolve (its target missing, a volume not
+// mounted yet) is not "no data folder": a database path may go through it,
+// so the service says it is in use and data/ is kept. Nothing at all is
+// still no data folder.
+func TestDataInUseKeepsADataLinkThatDoesNotResolve(t *testing.T) {
+	app := t.TempDir()
+	defaults := map[string]string{"LENS_ACCESS_DB": "/var/lib/lens/access.db", "LENS_API_TOKEN_DB": "/var/lib/lens/api_tokens.db"}
+	if why, err := DataInUse(app, defaults); why != "" || err != nil {
+		t.Fatalf("no data at all: %q, %v", why, err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "not-mounted", "data"), filepath.Join(app, "data")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(app, ".env"), "LENS_ACCESS_DB='"+filepath.Join(app, "data", "access.db")+"'\n")
+	if why, err := DataInUse(app, defaults); why == "" || err != nil || !strings.Contains(why, "does not resolve") {
+		t.Fatalf("a dangling data link: %q, %v; want it kept", why, err)
+	}
+}

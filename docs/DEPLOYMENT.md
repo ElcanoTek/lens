@@ -477,10 +477,12 @@ contacting the site from this host.
 
 Bootstrap and every update install `/usr/local/bin/lens` as a root-owned copy
 of the release binary, so the operator CLI and the service are always the same
-build (`lens --version` prints it). It is never a link into `/opt/lens`: that
-tree belongs to the service user, and root runs the CLI.
-Commands that need root re-run themselves under `sudo`; `lens token`,
-`lens access` and the second half of `lens submit` re-run as the service user.
+build (`lens --version` prints it). It is never a link into `/opt/lens`:
+root runs the CLI, so nothing in the Lens home may change what it runs.
+Commands that need root re-run themselves under `sudo`. `lens token`,
+`lens access` and `lens submit` re-run as root as well, and root runs their
+service half as `lens` through the service runner, on the new layout only
+(below); on any other home they run only as the `lens` account itself.
 An operator needs sudo rights but not a root shell. `lens --help` lists every
 command.
 
@@ -744,9 +746,9 @@ long to wait for the service, default 30). It prints the job id once the
 service has queued it.
 
 The hand-off goes through `/opt/lens/managed-files/spool/` (mode 0700, owned by
-the service user): the CLI copies the file in as root, then validation and the
-request run as the service user. On the new layout (above) root never
-copies the file: the CLI reads it as the account that ran `sudo lens submit`
+the service user), and root never touches the file or the spool. Off the new
+layout only the `lens` account itself submits, writing its own spool entry.
+On the new layout (above) the CLI reads the file as the account that ran `sudo lens submit`
 (by any path to the binary, `sudo ./bin/lens submit` included; root from a root
 shell such as `sudo -i`; refused when it cannot tell which), the path as typed
 (`missing/../sites.csv` is refused, not read as `sites.csv`), refusing FUSE mounts, paths into
@@ -1185,13 +1187,17 @@ names it expects from it, with control characters removed. No remedy is a root
 paths; they are named relative to the Lens home (`managed-files/spool`).
 A root-owned 0600 `.env` still fails `env-readable`: the dashboard starts
 (systemd reads EnvironmentFile as root) but every job crashes because it
-loads `.env` as `lens`; `sudo lens env edit` puts the file back. On the old
-layout `env-permissions` fails for a `.env` another account owns (root, after
-an edit as root), even one every account can read, and asks for the same
-`sudo lens env edit`, since `lens` cannot change a file it does not own; for
-one `lens` owns it names the mode and asks for `chmod 600` as `lens`. A `.env`
-the service reads but cannot parse (bytes that are not UTF-8, say) passes
-`env-readable` and fails `configuration` with the parse error.
+loads `.env` as `lens`; on the new layout `sudo lens env edit` puts the file
+back. On the old layout `env-permissions` fails for a `.env` another account
+owns (root, after an edit as root), even one every account can read: `lens`
+cannot change a file it does not own and `lens env edit` refuses the old
+layout, so the remedy is the migration (`lens migrate-layout --help`), which
+carries `.env` into a root-owned file, mode 0640; for one `lens` owns it names
+the mode and asks for `chmod 600` as `lens`. A `.env` the service reads but
+cannot parse (bytes that are not UTF-8, say) passes `env-readable` and fails
+`configuration` with the parse error. On the old layout every remedy that
+names `lens update`, `rebuild`, `host`, `env edit` or bootstrap says to
+migrate first, since each of them refuses an old-layout home.
 It reports installed optional tool versions, not remote patch availability; use
 `lens host check` for DNF updates. DNF's “updates available” exit 100 is normalized
 to success, while repository failures remain errors.

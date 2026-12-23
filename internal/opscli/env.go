@@ -243,14 +243,24 @@ func (c *CLI) envEditRootFile(path string) int {
 }
 
 // envDump0 prints FILE's bindings as KEY\0VALUE\0. As root it reads only
-// a file in a root-trusted folder (R1), as env set writes only there; for
-// anyone the file is opened without following a link or blocking on a FIFO,
-// and must be a regular file of bounded size (readConfig).
+// a file in a root-trusted folder that is itself root-trusted (R1): root's,
+// writable by no one else, without an ACL, the rule doctor holds .env to.
+// A service-owned or group-writable .env in /opt/lens is the service's
+// bytes, which a bootstrap re-run would otherwise import as its own
+// settings. For anyone the file is opened without following a link or
+// blocking on a FIFO, and must be a regular file of bounded size
+// (readConfig).
 func (c *CLI) envDump0(path string) int {
 	if c.Geteuid() == 0 {
 		if err := c.Trusted(filepath.Dir(path)); err != nil {
 			fmt.Fprintf(c.Stderr, "lens env dump0: %s is not in a root-trusted folder, so root does not read it: %v\n", path, err)
 			return 1
+		}
+		if _, err := os.Lstat(path); err == nil {
+			if err := c.Trusted(path); err != nil {
+				fmt.Fprintf(c.Stderr, "lens env dump0: %s is not a file only root can change, so root does not read it: %v\n", path, err)
+				return 1
+			}
 		}
 	}
 	raw, err := readConfig(path, false)

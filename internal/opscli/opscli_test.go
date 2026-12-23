@@ -340,10 +340,17 @@ func TestEnvDump0AsRootReadsOnlyATrustedRegularFile(t *testing.T) {
 	if code := h.Main("env", []string{"dump0", path}); code != 1 || !strings.Contains(h.stderr.String(), "not in a root-trusted folder") || h.stdout.Len() != 0 {
 		t.Fatalf("untrusted folder: code=%d out=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
+	// A trusted folder is not enough: the file must be root's alone too (a
+	// service-owned or group-writable .env in /opt/lens is refused).
 	h = newHarness(t, 0, nil)
 	h.trusted[dir], h.bare[dir] = true, true
+	if code := h.Main("env", []string{"dump0", path}); code != 1 || !strings.Contains(h.stderr.String(), "not a file only root can change") || h.stdout.Len() != 0 {
+		t.Fatalf("untrusted file in a trusted folder: code=%d out=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	h = newHarness(t, 0, nil)
+	h.trusted[dir], h.bare[dir], h.trusted[path] = true, true, true
 	if code := h.Main("env", []string{"dump0", path}); code != 0 || h.stdout.String() != "A\x00v\x00" {
-		t.Fatalf("trusted folder: code=%d out=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+		t.Fatalf("trusted file: code=%d out=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
 	secret := filepath.Join(t.TempDir(), "secret")
 	if err := os.WriteFile(secret, []byte("ROOT_ONLY='x'\n"), 0o600); err != nil {
@@ -359,7 +366,7 @@ func TestEnvDump0AsRootReadsOnlyATrustedRegularFile(t *testing.T) {
 	}
 	for _, p := range []string{link, fifo} {
 		h = newHarness(t, 0, nil)
-		h.trusted[dir], h.bare[dir] = true, true
+		h.trusted[dir], h.bare[dir], h.trusted[p] = true, true, true // even if the check passed, it is not read
 		done := make(chan int, 1)
 		go func() { done <- h.Main("env", []string{"dump0", p}) }()
 		select {
@@ -412,7 +419,8 @@ func TestBootstrapEnvRoundTripPreservesExistingKey(t *testing.T) {
 		env := map[string]string{"TYPESAFE_API_KEY": "provided-secret", "OPENROUTER_API_KEY": "test"}
 		if existing {
 			h := newHarness(t, 0, nil)
-			h.trusted[filepath.Dir(path)], h.bare[filepath.Dir(path)] = true, true
+			// Root's own .env in a root folder: both pass the T check.
+			h.trusted[filepath.Dir(path)], h.bare[filepath.Dir(path)], h.trusted[path] = true, true, true
 			if code := h.Main("env", []string{"dump0", path}); code != 0 {
 				t.Fatal(h.stderr.String())
 			}

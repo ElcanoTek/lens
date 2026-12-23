@@ -195,9 +195,30 @@ type purger struct {
 	major, minor uint32
 }
 
+// statxCall is unix.Statx; tests replace it to return less than was asked.
+var statxCall = unix.Statx
+
+// purgeStatxMask is what the purge decides on: the type (directory or not),
+// mode and owner (root-only), and the inode (the folder opened is the one
+// looked at).
+const purgeStatxMask = unix.STATX_TYPE | unix.STATX_MODE | unix.STATX_UID | unix.STATX_INO
+
+// statx looks at name in dirfd without following a link or waiting on a
+// FUSE daemon, and fails unless the kernel filled in every field the purge
+// decides on and could say whether it is a mount point: a field it did not
+// return reads as zero (root's uid, mode 0), which must never pass for a
+// root-only folder.
 func (p purger) statx(dirfd int, name string, sx *unix.Statx_t) error {
-	return unix.Statx(dirfd, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC,
-		unix.STATX_TYPE|unix.STATX_UID|unix.STATX_INO, sx)
+	if err := statxCall(dirfd, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, purgeStatxMask, sx); err != nil {
+		return err
+	}
+	if sx.Mask&purgeStatxMask != purgeStatxMask {
+		return fmt.Errorf("statx returned only fields %#x of %#x; left in place", sx.Mask&purgeStatxMask, purgeStatxMask)
+	}
+	if sx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0 {
+		return errors.New("statx cannot say whether it is a mount point; left in place")
+	}
+	return nil
 }
 
 // remove deletes name in the directory parent holds, and everything below
@@ -302,11 +323,15 @@ func RetireData(app, state string, rootUID uint32, now time.Time, stdout io.Writ
 	}
 	defer func() { _ = unix.Close(afd) }()
 	var sx unix.Statx_t
-	switch err := unix.Statx(afd, dataDir, unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, unix.STATX_TYPE, &sx); {
+	switch err := statxCall(afd, dataDir, unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, unix.STATX_TYPE, &sx); {
 	case errors.Is(err, unix.ENOENT):
 		return nil // nothing to retire
 	case err != nil:
 		return err
+	case sx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT == 0:
+		// The kernel cannot say whether it is a mount point: keep it.
+		fmt.Fprintf(stdout, "kept %s: statx cannot say whether it is a mount point\n", filepath.Join(app, dataDir))
+		return nil
 	case sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0:
 		// Something is mounted there (by an operator, or a FUSE daemon the
 		// service left running): not a folder to rename away. Keep it, as
@@ -488,7 +513,13 @@ func DataInUse(app string, defaults map[string]string) (string, error) {
 	data, err := filepath.EvalSymlinks(filepath.Join(app, dataDir))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return "", nil
+		// Nothing there is nothing to keep; a link that is there but does
+		// not resolve (its target is on a volume not mounted yet, say) may
+		// still be on a database path, so it counts as in use.
+		if _, lerr := os.Lstat(filepath.Join(app, dataDir)); errors.Is(lerr, os.ErrNotExist) {
+			return "", nil
+		}
+		return filepath.Join(app, dataDir) + " is there but does not resolve (a link to something missing)", nil
 	case err != nil:
 		return "", err
 	}

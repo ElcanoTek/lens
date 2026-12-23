@@ -438,6 +438,9 @@ func TestEnvSetAndDump0AskAboutTheFileTheyAreGiven(t *testing.T) {
 		if got := read(t, envFile); got != "A='v'\n" {
 			t.Fatalf(".env = %q", got)
 		}
+		// The file env set wrote as root is root's, closed: it passes the
+		// T check dump0 asks of it (the fake trusts only what it is told).
+		h.trusted[envFile] = true
 		if code := h.Main("env", []string{"dump0", envFile}); code != 0 || h.stdout.String() != "A\x00v\x00" || len(h.execs) != 0 {
 			t.Fatalf("env dump0: exit %d out %q execs %v: %s", code, h.stdout.String(), h.execs, h.stderr.String())
 		}

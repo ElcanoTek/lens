@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -247,5 +248,72 @@ func TestEnvTheServiceReadsButCannotParseFailsOnlyConfiguration(t *testing.T) {
 				t.Fatalf("configuration = %+v: names sudo lens env edit %v, want %v", c, got, layout)
 			}
 		})
+	}
+}
+
+// On an old-layout box lens update, rebuild, host, env edit and bootstrap
+// refuse (they act only on the release-folder layout), so no remedy doctor
+// prints there may send the operator to one of them without saying to
+// migrate first. Both halves are driven into as many failures as a fake
+// host allows, and every remedy that names such a command is checked.
+func TestOldLayoutRemediesNameTheMigration(t *testing.T) {
+	refused := regexp.MustCompile(`lens (update|rebuild|host|env edit)|\bbootstrap\b`)
+	check := func(t *testing.T, checks []Check, footer string) int {
+		t.Helper()
+		named := 0
+		for _, c := range append(checks, Check{Name: "footer", Status: StatusWarn, Detail: footer}) {
+			if c.Status == StatusOK || !refused.MatchString(c.Detail) {
+				continue
+			}
+			named++
+			if !strings.Contains(c.Detail, "lens migrate-layout") {
+				t.Errorf("%s: %q names a command the old layout refuses without the migration", c.Name, c.Detail)
+			}
+		}
+		return named
+	}
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("k"), 32))
+	for name, setup := range map[string]func(t *testing.T, app, root string){
+		"empty home": func(*testing.T, string, string) {},
+		"broken home": func(t *testing.T, app, root string) {
+			writeFile(t, filepath.Join(app, ".env"), "LENS_AUTH_MODE=central\nOPENROUTER_API_KEY=a\nAUTH_SIGNING_PUBKEY="+key+"\n", 0o600)
+			writeFile(t, filepath.Join(app, "bin", "lens"), "not a binary", 0o600)
+			if err := os.MkdirAll(filepath.Join(app, ".venv"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(root, "etc", "caddy", "Caddyfile"), "{\n}\n", 0o644)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			app := filepath.Join(root, "opt", "lens")
+			if err := os.MkdirAll(app, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			setup(t, app, root)
+			// Untrusted home: the old layout. Nothing installed, no
+			// service account, podman present without its prerequisites.
+			f := &fakeHost{look: map[string]bool{"podman": true, "caddy": true, "go": true, "node": true}}
+			checks := Diagnose(context.Background(), Options{App: app, User: "lens"}, f.host(root))
+			if c := byName(checks)["layout"]; c.Status == StatusOK {
+				t.Fatalf("layout = %+v, want the old layout", c)
+			}
+			footer := "Host packages: " + whenMigrated(false, "lens host check | lens host update")
+			if n := check(t, checks, footer); n < 5 {
+				t.Fatalf("only %d remedies name a refused command; the fake host no longer drives enough failures: %+v", n, checks)
+			}
+		})
+	}
+	// The service half alone, as the service account runs it on the old
+	// layout: a missing runtime directory and a central home without its
+	// access database.
+	app := t.TempDir()
+	writeFile(t, filepath.Join(app, ".env"), "LENS_AUTH_MODE=central\nOPENROUTER_API_KEY=a\nAUTH_SIGNING_PUBKEY="+key+
+		"\nLENS_ACCESS_DB="+filepath.Join(app, "nope", "access.db")+"\n", 0o600)
+	h := (&fakeHost{look: map[string]bool{"podman": true}}).host(t.TempDir())
+	h.Geteuid = os.Geteuid
+	checks := serviceDiagnose(context.Background(), serviceOptions{Home: app}, h.withDefaults())
+	if n := check(t, checks, ""); n < 3 {
+		t.Fatalf("only %d service remedies name a refused command: %+v", n, checks)
 	}
 }

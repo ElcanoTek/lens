@@ -169,11 +169,22 @@ func (d *diagnosis) app(parts ...string) string {
 	return filepath.Join(append([]string{d.opts.App}, parts...)...)
 }
 
+// whenMigrated names cmd, a root command, as a remedy that works on this
+// box. lens update, rebuild, host, env edit and bootstrap act only on the
+// release-folder layout and refuse an old-layout home (printing the
+// migration procedure), so there the remedy says to migrate first.
+func whenMigrated(newLayout bool, cmd string) string {
+	if newLayout {
+		return cmd
+	}
+	return cmd + " (after migrating the box: lens migrate-layout --help; the old layout refuses it)"
+}
+
 func (d *diagnosis) tools() {
 	// Signed release updates verify prebuilt binaries with cosign and do not
 	// need Go or make on the host; go is checked only when installed.
 	for _, name := range []string{"git", "curl", "rsync", "dnf", "systemctl"} {
-		d.add(name, d.h.LookPath(name), "installed", "Run bootstrap to install "+name, false)
+		d.add(name, d.h.LookPath(name), "installed", "Run "+whenMigrated(d.newLayout, "bootstrap")+" to install "+name, false)
 	}
 	if !d.h.LookPath("go") {
 		d.add("go-toolchain", true, "not installed (signed release updates do not require Go)", "", false)
@@ -182,7 +193,7 @@ func (d *diagnosis) tools() {
 	// Run outside any module so GOTOOLCHAIN cannot trigger a download.
 	code, out := d.h.Run(d.ctx, RunOptions{Timeout: defaultCommandTimeout, Dir: "/"}, "go", "version")
 	d.add("go-toolchain", code == 0, out,
-		"Optional Go toolchain is broken; lens host tools reinstalls golang", true)
+		"Optional Go toolchain is broken; "+whenMigrated(d.newLayout, "lens host tools")+" reinstalls golang", true)
 }
 
 // layout says which side of the F-127 redesign the box is on. On the old
@@ -221,23 +232,24 @@ func (d *diagnosis) binary() {
 		return
 	}
 	deployed, _ := d.readRootFile(d.app(".deployed-revision"), 4096)
-	d.checks = append(d.checks, binaryCheck(d.ctx, d.h, bin, deployed))
+	d.checks = append(d.checks, binaryCheck(d.ctx, d.h, bin, deployed, true))
 }
 
 // binaryCheck runs bin --version and compares it with the deployed
 // revision. Both halves use it, each on a binary it may run.
-func binaryCheck(ctx context.Context, h Host, bin, deployed string) Check {
+func binaryCheck(ctx context.Context, h Host, bin, deployed string, newLayout bool) Check {
+	rebuild := "Run " + whenMigrated(newLayout, "lens rebuild")
 	fi, err := h.Stat(bin)
 	if err != nil || fi.IsDir || fi.Mode&0o111 == 0 {
-		return Check{"binary", StatusFail, "Run lens rebuild; bin/lens is missing or not executable"}
+		return Check{"binary", StatusFail, rebuild + "; bin/lens is missing or not executable"}
 	}
 	code, out := h.Run(ctx, RunOptions{Timeout: defaultCommandTimeout, Dir: filepath.Dir(filepath.Dir(bin))}, bin, "--version")
 	if code == 0 && deployed != "" && strings.Contains(out, deployed) {
 		return Check{"binary", StatusOK, firstLine(out)}
 	}
-	remedy := "Run lens rebuild; bin/lens does not run"
+	remedy := rebuild + "; bin/lens does not run"
 	if code == 0 {
-		remedy = fmt.Sprintf("Run lens rebuild; bin/lens reports %q but .deployed-revision is %q",
+		remedy = fmt.Sprintf("%s; bin/lens reports %q but .deployed-revision is %q", rebuild,
 			firstLine(out), short(deployed))
 	}
 	return Check{"binary", StatusFail, remedy}
@@ -265,7 +277,7 @@ func (d *diagnosis) assets() {
 		missing = append(missing, "iana_tlds.txt")
 	}
 	d.add("assets", len(missing) == 0, "embedded dashboard assets present",
-		"This lens binary lacks embedded assets ("+strings.Join(missing, ", ")+"); run lens rebuild", false)
+		"This lens binary lacks embedded assets ("+strings.Join(missing, ", ")+"); run "+whenMigrated(d.newLayout, "lens rebuild"), false)
 }
 
 // envReport is what doctor learns from .env: key names and booleans only.
@@ -361,7 +373,7 @@ func (d *diagnosis) rootConfigFile(check, name string, required bool) {
 
 func (d *diagnosis) serviceAccount() {
 	if _, err := d.h.LookupUser(d.opts.User); err != nil {
-		d.add("service-account", false, "", "Lens service account "+d.opts.User+" missing; rerun bootstrap", false)
+		d.add("service-account", false, "", "Lens service account "+d.opts.User+" missing; rerun "+whenMigrated(d.newLayout, "bootstrap"), false)
 	}
 }
 
@@ -428,7 +440,7 @@ func (d *diagnosis) osSupport() {
 	now := d.h.Now()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	days := int(date.Sub(today).Hours() / 24)
-	d.add("os-support", days >= 30, "support ends "+end, "OS support ends "+end+"; plan lens host upgrade", true)
+	d.add("os-support", days >= 30, "support ends "+end, "OS support ends "+end+"; plan "+whenMigrated(d.newLayout, "lens host upgrade"), true)
 }
 
 // podmanPrerequisites checks what update.sh heals for rootless Podman, in
@@ -450,7 +462,7 @@ func (d *diagnosis) podmanPrerequisites() {
 		missing = append(missing, "lingering")
 	}
 	d.add("podman-rootless", len(missing) == 0, "subuid/subgid ranges and lingering configured",
-		"Rootless Podman prerequisites missing ("+strings.Join(missing, ", ")+"); lens update adds them", true)
+		"Rootless Podman prerequisites missing ("+strings.Join(missing, ", ")+"); "+whenMigrated(d.newLayout, "lens update")+" adds them", true)
 }
 
 func (d *diagnosis) firecrawl() {
@@ -518,7 +530,7 @@ func (d *diagnosis) caddy() {
 func (d *diagnosis) caddyRemedy() string {
 	helper := d.app("current", "scripts", "lib", "caddy-site.sh")
 	if !d.newLayout || d.h.Trusted(helper) != nil {
-		return "run lens update, which applies bootstrap's global options and restarts Caddy"
+		return "run " + whenMigrated(d.newLayout, "lens update") + ", which applies bootstrap's global options and restarts Caddy"
 	}
 	return "run: bash -c '. " + helper +
 		" && { lens_caddy_ensure_global /etc/caddy/Caddyfile || [ $? = 3 ]; }' && caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile && lens tls restart"
@@ -607,7 +619,7 @@ func (d *diagnosis) optionalTools() {
 	for _, name := range []string{"node", "npm"} {
 		if d.h.LookPath(name) {
 			code, out := d.run(name, "--version")
-			d.add(name, code == 0, out, "Optional "+name+" is broken; lens host tools", true)
+			d.add(name, code == 0, out, "Optional "+name+" is broken; "+whenMigrated(d.newLayout, "lens host tools"), true)
 		}
 	}
 }
@@ -673,7 +685,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		for _, c := range checks {
 			fmt.Fprintf(stdout, "%-4s %s: %s\n", strings.ToUpper(c.Status), c.Name, c.Detail)
 		}
-		fmt.Fprintln(stdout, "\nHost packages: lens host check | lens host update. Doctor changes nothing.")
+		newLayout := true
+		for _, c := range checks {
+			if c.Name == "layout" {
+				newLayout = c.Status == StatusOK
+			}
+		}
+		fmt.Fprintln(stdout, "\nHost packages: "+whenMigrated(newLayout, "lens host check | lens host update")+". Doctor changes nothing.")
 	}
 	if failed {
 		return 1
