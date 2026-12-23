@@ -1223,7 +1223,13 @@ names it expects from it, with control characters removed. No remedy is a root
 paths; they are named relative to the Lens home (`managed-files/spool`).
 A root-owned 0600 `.env` still fails `env-readable`: the dashboard starts
 (systemd reads EnvironmentFile as root) but every job crashes because it
-loads `.env` as `lens`; `sudo lens env edit` puts the file back.
+loads `.env` as `lens`; `sudo lens env edit` puts the file back. On the old
+layout `env-permissions` fails for a `.env` another account owns (root, after
+an edit as root), even one every account can read, and asks for the same
+`sudo lens env edit`, since `lens` cannot change a file it does not own; for
+one `lens` owns it names the mode and asks for `chmod 600` as `lens`. A `.env`
+the service reads but cannot parse (bytes that are not UTF-8, say) passes
+`env-readable` and fails `configuration` with the parse error.
 It reports installed optional tool versions, not remote patch availability; use
 `lens host check` for DNF updates. DNF's “updates available” exit 100 is normalized
 to success, while repository failures remain errors.

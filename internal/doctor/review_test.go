@@ -4,7 +4,10 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -147,5 +150,95 @@ func TestRunningBinaryNeedsARootBinary(t *testing.T) {
 	}
 	if c := diagnose(f, app, root)["running-binary"]; c.Status != StatusFail || !strings.Contains(c.Detail, "not a binary only root can change") {
 		t.Fatalf("running-binary = %+v", c)
+	}
+}
+
+// envChecksFor runs the old layout's service half on a Lens home holding
+// .env with body and mode, as a service account whose uid is svcUID.
+func envChecksFor(t *testing.T, body string, mode os.FileMode, svcUID int) map[string]Check {
+	t.Helper()
+	app := t.TempDir()
+	writeFile(t, filepath.Join(app, ".env"), body, mode)
+	h := (&fakeHost{}).host(t.TempDir())
+	h.Geteuid = func() int { return svcUID }
+	return byName(serviceDiagnose(context.Background(), serviceOptions{Home: app}, h.withDefaults()))
+}
+
+// The old layout's env-permissions names the problem the file has, and its
+// remedy is one that works: a .env another account owns (root, after a
+// root edit) is fixed by putting ownership back, which the service account
+// cannot do itself, and a service-owned .env with a mode that is not 0600
+// or 0640 says what the mode is instead of always calling it readable by
+// other accounts.
+func TestEnvPermissionsRemedyFitsTheOwnerAndTheMode(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("k"), 32))
+	env := "OPENROUTER_API_KEY=a\nAUTH_SIGNING_PUBKEY=" + key + "\n"
+	self := os.Geteuid()
+
+	t.Run("another account's world-readable .env", func(t *testing.T) {
+		checks := envChecksFor(t, env, 0o644, self+1)
+		for _, name := range []string{"env-readable", "configuration"} {
+			if checks[name].Status != StatusOK {
+				t.Fatalf("%s = %+v, want ok (the file is world-readable)", name, checks[name])
+			}
+		}
+		c := checks["env-permissions"]
+		if c.Status != StatusFail || !strings.Contains(c.Detail, "not the service account's") ||
+			!strings.Contains(c.Detail, "sudo lens env edit") || strings.Contains(c.Detail, "as the service account, chmod") {
+			t.Fatalf("env-permissions = %+v, want ownership named and put back by sudo lens env edit", c)
+		}
+	})
+	t.Run("another account's private .env", func(t *testing.T) {
+		c := envChecksFor(t, env, 0o600, self+1)["env-permissions"]
+		if c.Status != StatusFail || !strings.Contains(c.Detail, "sudo lens env edit") || strings.Contains(c.Detail, "chmod") {
+			t.Fatalf("env-permissions = %+v", c)
+		}
+	})
+	for _, mode := range []os.FileMode{0o400, 0o000, 0o200} {
+		t.Run(fmt.Sprintf("the service's %04o .env", mode), func(t *testing.T) {
+			c := envChecksFor(t, env, mode, self)["env-permissions"]
+			if c.Status != StatusFail || strings.Contains(c.Detail, "readable by other accounts") ||
+				!strings.Contains(c.Detail, fmt.Sprintf("%04o", mode)) || !strings.Contains(c.Detail, "chmod 600 .env") {
+				t.Fatalf("env-permissions = %+v, want the mode named, not other accounts", c)
+			}
+		})
+	}
+	for _, mode := range []os.FileMode{0o644, 0o604, 0o660} {
+		t.Run(fmt.Sprintf("the service's %04o .env", mode), func(t *testing.T) {
+			c := envChecksFor(t, env, mode, self)["env-permissions"]
+			if c.Status != StatusFail || !strings.Contains(c.Detail, "other accounts") ||
+				!strings.Contains(c.Detail, fmt.Sprintf("%04o", mode)) || !strings.Contains(c.Detail, "chmod 600 .env") {
+				t.Fatalf("env-permissions = %+v", c)
+			}
+		})
+	}
+	for _, mode := range []os.FileMode{0o600, 0o640} {
+		t.Run(fmt.Sprintf("the service's %04o .env", mode), func(t *testing.T) {
+			if c := envChecksFor(t, env, mode, self)["env-permissions"]; c.Status != StatusOK {
+				t.Fatalf("env-permissions = %+v, want ok", c)
+			}
+		})
+	}
+}
+
+// A .env the service can read but whose contents dotenv refuses (bytes
+// that are not UTF-8, here in a comment) passes env-readable: only
+// configuration fails, with the parse error, not a file ownership remedy.
+func TestEnvTheServiceReadsButCannotParseFailsOnlyConfiguration(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("k"), 32))
+	env := "# caf\xe9\nOPENROUTER_API_KEY=a\nAUTH_SIGNING_PUBKEY=" + key + "\n"
+	for _, layout := range []bool{false, true} {
+		t.Run(fmt.Sprintf("new layout %v", layout), func(t *testing.T) {
+			app := t.TempDir()
+			writeFile(t, filepath.Join(app, ".env"), env, 0o600)
+			checks := serviceChecksFor(t, serviceOptions{Home: app, NewLayout: layout}, t.TempDir())
+			if c := checks["env-readable"]; c.Status != StatusOK {
+				t.Fatalf("env-readable = %+v, want ok (the service reads the file)", c)
+			}
+			c := checks["configuration"]
+			if c.Status != StatusFail || !strings.Contains(c.Detail, "not valid UTF-8") || strings.Contains(c.Detail, "ownership") {
+				t.Fatalf("configuration = %+v, want the parse error", c)
+			}
+		})
 	}
 }

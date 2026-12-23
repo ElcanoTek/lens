@@ -179,8 +179,12 @@ func describe(fi FileInfo) string {
 	return "a file"
 }
 
-// envPermissions is the old layout's mode check: there the service owns
-// .env. On the new layout root checks its own file (rootConfigFile).
+// envPermissions is the old layout's ownership and mode check: there the
+// service owns .env, mode 0600 (or 0640). On the new layout root checks its
+// own file (rootConfigFile). Each remedy is one that works for the file as
+// it is: the service account can chmod only a file it owns, so a .env
+// another account owns (root, after an edit as root) is put back by sudo
+// lens env edit, which restores the service's ownership and mode 0600.
 func (s *serviceDiagnosis) envPermissions() {
 	fi, err := s.h.Lstat(s.home(".env"))
 	switch {
@@ -188,10 +192,17 @@ func (s *serviceDiagnosis) envPermissions() {
 		s.add("env-permissions", false, "", ".env is missing; run bootstrap or restore .env", false)
 	case fi.Mode&fs.ModeType != 0:
 		s.add("env-permissions", false, "", ".env is "+describe(fi)+", not a regular file; doctor does not follow it. Replace it with the real file", false)
+	case fi.UID != s.uid:
+		s.add("env-permissions", false, "", fmt.Sprintf(".env belongs to uid %d, not the service account's (uid %d), "+
+			"so the service cannot fix it; sudo lens env edit puts the service's ownership and mode 0600 back", fi.UID, s.uid), false)
 	default:
 		perm := fi.Mode.Perm()
+		problem := "the service account cannot read and update it"
+		if perm&^0o640 != 0 {
+			problem = "other accounts can read or change it"
+		}
 		s.add("env-permissions", perm == 0o600 || perm == 0o640, "private",
-			".env is readable by other accounts; as the service account, chmod 600 .env in the Lens home", false)
+			fmt.Sprintf(".env has mode %04o, so %s; as the service account, chmod 600 .env in the Lens home", perm, problem), false)
 	}
 }
 
@@ -199,10 +210,6 @@ func (s *serviceDiagnosis) envPermissions() {
 // cannot read here, a job cannot either.
 func (s *serviceDiagnosis) configuration() *envReport {
 	raw, err := readInHome(s.o.Home, ".env", maxConfigBytes)
-	var env *envReport
-	if err == nil {
-		env, err = inspectEnvBytes(raw)
-	}
 	remedy := "sudo lens env edit puts ownership back. " +
 		"Jobs run as the service user and load .env themselves; a root-owned 0600 file crashes every run."
 	if s.o.NewLayout {
@@ -214,6 +221,14 @@ func (s *serviceDiagnosis) configuration() *envReport {
 		return nil
 	}
 	s.add("env-readable", true, "the service can read .env", "", false)
+	// The service read the file: what it holds is configuration's problem,
+	// never the file's ownership.
+	env, err := inspectEnvBytes(raw)
+	if err != nil {
+		s.add("configuration", false, "", "the service reads .env but cannot parse it ("+reason(err)+
+			"); every job fails to load it. Fix it with sudo lens env edit", false)
+		return nil
+	}
 	good := len(env.Missing) == 0 && env.KeyOK && env.ModeOK && env.SessionOK
 	r := "lens env edit: check auth mode, signing key, session secret and required credentials"
 	if len(env.Missing) > 0 {
