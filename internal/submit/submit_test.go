@@ -298,6 +298,31 @@ func TestOperatorAsTheServiceUserRunsInProcess(t *testing.T) {
 	}
 }
 
+// A submit run from a shell that never loaded the instance's settings still
+// points at the dashboard: the real submit path reads LENS_PUBLIC_URL from
+// the home's .env (the configuration, not the caller's environment) and the
+// queued line carries it.
+func TestSubmitLoadsThePublicURLFromTheConfiguration(t *testing.T) {
+	for _, newLayout := range []bool{false, true} {
+		r, out, _ := testRunner(t)
+		spool := filepath.Join(r.AppDir, "managed-files", "spool")
+		_ = os.MkdirAll(spool, 0o700)
+		_ = os.WriteFile(filepath.Join(r.AppDir, ".env"), []byte("OPENROUTER_API_KEY=x\nLENS_PUBLIC_URL=\"https://lens.example.com\"\n"), 0o600)
+		t.Setenv("LENS_PUBLIC_URL", "")
+		r.Geteuid = func() int { return 990 }
+		r.NewLayout = func() bool { return newLayout }
+		r.Sleep = func(time.Duration) {
+			entries, _ := os.ReadDir(spool)
+			_ = os.WriteFile(filepath.Join(spool, entries[0].Name(), "result.json"), []byte(`{"job_id": "J3", "input_file": "sites.csv"}`), 0o600)
+		}
+		file := filepath.Join(t.TempDir(), "sites.csv")
+		_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
+		if code := r.Main([]string{file}); code != 0 || out.String() != "Queued sites.csv as job J3 \u2014 https://lens.example.com/\n" {
+			t.Fatalf("new layout %v: code %d %q", newLayout, code, out)
+		}
+	}
+}
+
 func TestEnvFileValue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".env")
 	_ = os.WriteFile(path, []byte("# LENS_PUBLIC_URL=no\nLENS_PUBLIC_URL='https://a.example'\r\nOTHER=x\n"), 0o600)
