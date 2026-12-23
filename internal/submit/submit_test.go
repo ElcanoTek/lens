@@ -6,6 +6,7 @@ package submit
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -235,6 +236,8 @@ func TestOperatorReRunsUnderSudo(t *testing.T) {
 
 // The service account submits in process on either layout: it writes its own
 // spool entry, so it needs neither root nor sudo (it has no sudo rights).
+// The entry is 0700 and the files in it 0640 (the service reads them, no one
+// else), copies of the caller's input and categories.
 func TestOperatorAsTheServiceUserRunsInProcess(t *testing.T) {
 	for _, newLayout := range []bool{false, true} {
 		r, out, _ := testRunner(t)
@@ -247,13 +250,49 @@ func TestOperatorAsTheServiceUserRunsInProcess(t *testing.T) {
 			return nil
 		}
 		t.Setenv("LENS_PUBLIC_URL", "")
+		checked := false
 		r.Sleep = func(time.Duration) {
 			entries, _ := os.ReadDir(spool)
-			_ = os.WriteFile(filepath.Join(spool, entries[0].Name(), "result.json"), []byte(`{"job_id": "J2", "input_file": "sites.csv"}`), 0o600)
+			entry := filepath.Join(spool, entries[0].Name())
+			if !checked {
+				checked = true
+				if st, err := os.Lstat(entry); err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 || !strings.HasPrefix(entries[0].Name(), "submit-") {
+					t.Errorf("new layout %v: entry %s: %v %v", newLayout, entries[0].Name(), st, err)
+				}
+				input := filepath.Join(entry, "sites.csv")
+				if st, err := os.Lstat(input); err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o640 {
+					t.Errorf("new layout %v: sites.csv: %v %v", newLayout, st, err)
+				} else if got, _ := os.ReadFile(input); string(got) != "Domain\na.com\n" {
+					t.Errorf("new layout %v: sites.csv = %q", newLayout, got)
+				}
+				// The categories copy is folded into request.json (0600, the
+				// service's) and removed before the wait.
+				if _, err := os.Lstat(filepath.Join(entry, "categories.json")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("new layout %v: categories.json left in the entry", newLayout)
+				}
+				req := filepath.Join(entry, "request.json")
+				st, err := os.Lstat(req)
+				if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+					t.Errorf("new layout %v: request.json: %v %v", newLayout, st, err)
+				} else {
+					var got struct {
+						InputFile        string          `json:"input_file"`
+						CustomCategories json.RawMessage `json:"custom_categories"`
+					}
+					raw, _ := os.ReadFile(req)
+					if err := json.Unmarshal(raw, &got); err != nil || got.InputFile != "sites.csv" || len(got.CustomCategories) == 0 {
+						t.Errorf("new layout %v: request.json %s (%v)", newLayout, raw, err)
+					}
+				}
+			}
+			_ = os.WriteFile(filepath.Join(entry, "result.json"), []byte(`{"job_id": "J2", "input_file": "sites.csv"}`), 0o600)
 		}
-		file := filepath.Join(t.TempDir(), "sites.csv")
+		src := t.TempDir()
+		file := filepath.Join(src, "sites.csv")
 		_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
-		if code := r.Main([]string{file}); code != 0 || out.String() != "Queued sites.csv as job J2\n" {
+		cats := filepath.Join(src, "cats.json")
+		_ = os.WriteFile(cats, []byte(spec), 0o600)
+		if code := r.Main([]string{file, "--categories", cats}); code != 0 || out.String() != "Queued sites.csv as job J2\n" || !checked {
 			t.Fatalf("new layout %v: code %d %q", newLayout, code, out)
 		}
 	}
