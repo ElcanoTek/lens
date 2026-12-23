@@ -291,6 +291,20 @@ func TestAsServiceUser(t *testing.T) {
 	if done, code := h.AsServiceUser([]string{"token", "list"}); !done || code != 1 {
 		t.Fatalf("done=%v code=%d", done, code)
 	}
+	// LENS_APP_USER crosses the sudo re-run, so it may name root: root is
+	// then refused, never taken for the service account because the uids
+	// match.
+	h = newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "LENS_APP_USER": "root"})
+	h.LookupUser = func(name string) (int, int, error) {
+		if name != "root" {
+			return 0, 0, errors.New("no such user")
+		}
+		return 0, 0, nil
+	}
+	if done, code := h.AsServiceUser([]string{"token", "list"}); !done || code != 1 || len(h.execs) != 0 ||
+		!strings.Contains(h.stderr.String(), `the service account "root" is root`) {
+		t.Fatalf("LENS_APP_USER=root as root: done=%v code=%d stderr=%q", done, code, h.stderr.String())
+	}
 }
 
 // Root writes .env only into a root-trusted folder (R9): lens env set as

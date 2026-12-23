@@ -356,12 +356,19 @@ func (c *CLI) AsServiceUser(args []string) (done bool, code int) {
 		fmt.Fprintf(c.Stderr, "lens: service account %q missing — run bootstrap.sh\n", name)
 		return true, 1
 	}
-	if c.Geteuid() == uid {
-		return false, 0
-	}
 	cmd := "command"
 	if len(args) > 0 {
 		cmd = args[0]
+	}
+	// Root is never the service account: LENS_APP_USER crosses the sudo
+	// re-run, so the account named may be root itself, and matching uids
+	// would then let root open the service's .env and databases.
+	if uid == 0 {
+		fmt.Fprintf(c.Stderr, "lens %s: the service account %q is root; set LENS_APP_USER to the service account; nothing changed\n", cmd, name)
+		return true, 1
+	}
+	if c.Geteuid() == uid {
+		return false, 0
 	}
 	fmt.Fprintf(c.Stderr, "lens %s: %s is not on the release-folder layout, so this runs only as the service account %s itself; nothing changed\n",
 		cmd, c.appDir(), name)
