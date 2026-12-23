@@ -6,10 +6,10 @@ package submit
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,14 +23,9 @@ func testRunner(t *testing.T) (*Runner, *bytes.Buffer, *bytes.Buffer) {
 	r := &Runner{
 		Geteuid:    func() int { return 1000 },
 		LookupUser: func(string) (int, int, error) { return 990, 990, nil },
-		Chown:      func(string, int, int) error { t.Fatal("unexpected chown"); return nil },
 		Executable: func() (string, error) { return "/opt/lens/bin/lens", nil },
 		Exec:       func([]string, []string) error { t.Fatal("unexpected exec"); return nil },
-		AsServiceUser: func([]string) (bool, int) {
-			t.Fatal("unexpected re-run")
-			return true, 1
-		},
-		AppDir: t.TempDir(), ServiceUser: "lens",
+		AppDir:     t.TempDir(), ServiceUser: "lens",
 		Sleep:  func(time.Duration) { t.Fatal("unexpected wait") },
 		Stdout: &out, Stderr: &errOut,
 	}
@@ -88,6 +83,23 @@ func TestClientWritesRequestAndReportsTheJob(t *testing.T) {
 	}
 	if _, err := os.Stat(entry); err == nil {
 		t.Fatal("entry not cleaned up")
+	}
+}
+
+// The spool client's command-line form writes request.json into, and
+// removes, an entry in the service's spool: root is refused before it
+// touches the entry (R2, R11), on any layout.
+func TestClientRefusesRoot(t *testing.T) {
+	r, _, errOut := testRunner(t)
+	r.Geteuid = func() int { return 0 }
+	entry := cliEntry(t, "sites.csv")
+	before, _ := os.ReadDir(entry)
+	if code := r.Main([]string{"--entry", entry, "--input", "sites.csv"}); code != 1 || !strings.Contains(errOut.String(), "never as root") {
+		t.Fatalf("code %d stderr %q", code, errOut)
+	}
+	after, err := os.ReadDir(entry)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("the entry changed: %v -> %v (%v)", before, after, err)
 	}
 }
 
@@ -154,79 +166,40 @@ func TestOperatorArgumentErrors(t *testing.T) {
 		{[]string{file, "--categories", filepath.Join(dir, "nope.json")}, 1, "no such categories file"},
 	} {
 		r, _, errOut := testRunner(t)
+		r.Geteuid = func() int { return 990 } // the service account, which may submit anywhere
 		if code := r.Main(tc.args); code != tc.code || !strings.Contains(errOut.String(), tc.msg) {
 			t.Errorf("%v: code %d, stderr %q", tc.args, code, errOut)
 		}
 	}
 }
 
-func TestOperatorAsRootSpoolsAndHandsOffToTheServiceUser(t *testing.T) {
-	r, _, _ := testRunner(t)
+// Off the release-folder layout (an old-layout home, or none) root never
+// submits: it does not write the service's spool entry or chown it, and
+// never hands off with runuser or sudo -u (F-127 redesign, R6 and R11).
+// Nothing is queued and nothing re-runs. An operator who is not root still
+// re-runs under sudo, where root decides (a home closed to the operator
+// looks like no layout at all); TestOperatorReRunsUnderSudo covers that.
+func TestOperatorAsRootOffTheNewLayoutIsRefused(t *testing.T) {
+	r, _, errOut := testRunner(t)
+	r.Geteuid = func() int { return 0 }
+	r.NewLayout = func() bool { return false }
 	spool := filepath.Join(r.AppDir, "managed-files", "spool")
 	if err := os.MkdirAll(spool, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(r.AppDir, ".env"), []byte("OPENROUTER_API_KEY=x\nLENS_PUBLIC_URL=\"https://lens.example.com\"\n"), 0o600)
-	t.Setenv("LENS_PUBLIC_URL", "")
-	src := t.TempDir()
-	file := filepath.Join(src, "my sites.csv")
-	cats := filepath.Join(src, "cats.json")
+	file := filepath.Join(t.TempDir(), "sites.csv")
 	_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
-	_ = os.WriteFile(cats, []byte(spec), 0o600)
-
-	r.Geteuid = func() int { return 0 }
-	var chowned []string
-	r.Chown = func(path string, uid, gid int) error {
-		if uid != 990 || gid != 990 {
-			t.Fatalf("chown %s to %d:%d", path, uid, gid)
-		}
-		chowned = append(chowned, filepath.Base(path))
-		return nil
+	if code := r.Main([]string{file}); code != 1 || !strings.Contains(errOut.String(), "runs only as the service account lens itself") {
+		t.Fatalf("code %d stderr %q", code, errOut)
 	}
-	var handed []string
-	r.AsServiceUser = func(args []string) (bool, int) {
-		handed = args
-		return true, 0
-	}
-	if code := r.Main([]string{file, "--name", "deal sites", "--categories", cats, "--ctv", "--decision-model", "~typesafe/jev-latest"}); code != 0 {
-		t.Fatalf("code %d", code)
-	}
-	entries, _ := os.ReadDir(spool)
-	if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "submit-") {
+	if entries, _ := os.ReadDir(spool); len(entries) != 0 {
 		t.Fatalf("spool = %v", entries)
-	}
-	entry := filepath.Join(spool, entries[0].Name())
-	if st, _ := os.Stat(entry); st.Mode().Perm() != 0o700 {
-		t.Fatalf("entry mode %v", st.Mode())
-	}
-	for _, name := range []string{"my sites.csv", "categories.json"} {
-		st, err := os.Stat(filepath.Join(entry, name))
-		if err != nil || st.Mode().Perm() != 0o640 {
-			t.Fatalf("%s: %v %v", name, st, err)
-		}
-	}
-	slices.Sort(chowned)
-	if !reflect.DeepEqual(chowned, []string{"categories.json", "my sites.csv", entries[0].Name()}) {
-		t.Fatalf("chowned %v", chowned)
-	}
-	want := []string{"submit", "--entry", entry, "--input", "my sites.csv", "--name", "deal sites",
-		"--categories", filepath.Join(entry, "categories.json"), "--decision-model", "~typesafe/jev-latest", "--ctv", "--timeout=30"}
-	if !reflect.DeepEqual(handed, want) {
-		t.Fatalf("handed %v\nwant   %v", handed, want)
-	}
-	if got := os.Getenv("LENS_PUBLIC_URL"); got != "https://lens.example.com" {
-		t.Fatalf("LENS_PUBLIC_URL %q", got)
-	}
-	// The forwarded flags parse back to the same request on the client side.
-	opts, rest, err := parseFlags(handed[1:], &bytes.Buffer{}, true)
-	if err != nil || len(rest) != 0 || opts.name != "deal sites" || !opts.ctv || opts.entry != entry || opts.timeout != 30 {
-		t.Fatalf("opts %+v %v %v", opts, rest, err)
 	}
 }
 
 func TestOperatorWithoutSpoolFails(t *testing.T) {
 	r, _, errOut := testRunner(t)
-	r.Geteuid = func() int { return 0 }
+	r.Geteuid = func() int { return 990 }
 	file := filepath.Join(t.TempDir(), "sites.csv")
 	_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
 	if code := r.Main([]string{file}); code != 1 || !strings.Contains(errOut.String(), "run lens update") {
@@ -234,25 +207,15 @@ func TestOperatorWithoutSpoolFails(t *testing.T) {
 	}
 }
 
-func TestOperatorFailedHandOffRemovesTheEntry(t *testing.T) {
-	r, _, _ := testRunner(t)
-	spool := filepath.Join(r.AppDir, "managed-files", "spool")
-	_ = os.MkdirAll(spool, 0o700)
-	r.Geteuid = func() int { return 0 }
-	r.Chown = func(string, int, int) error { return nil }
-	r.AsServiceUser = func([]string) (bool, int) { return true, 127 }
-	file := filepath.Join(t.TempDir(), "sites.csv")
-	_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
-	if code := r.Main([]string{file}); code != 127 {
-		t.Fatalf("code %d", code)
-	}
-	if entries, _ := os.ReadDir(spool); len(entries) != 0 {
-		t.Fatalf("spool = %v", entries)
-	}
-}
-
+// An operator who is neither root nor the service re-runs the whole
+// command under sudo, whatever the home looks like to it (a 0750 root:lens
+// home is closed to an operator outside the group, so it reads as no layout
+// at all): root decides there. The argument list is pinned whole: the
+// preserved variables, the absolute file, the forwarded flags and the
+// timeout.
 func TestOperatorReRunsUnderSudo(t *testing.T) {
 	r, _, _ := testRunner(t)
+	r.NewLayout = func() bool { return false }
 	dir := t.TempDir()
 	file := filepath.Join(dir, "sites.csv")
 	_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
@@ -273,6 +236,8 @@ func TestOperatorReRunsUnderSudo(t *testing.T) {
 
 // The service account submits in process on either layout: it writes its own
 // spool entry, so it needs neither root nor sudo (it has no sudo rights).
+// The entry is 0700 and the files in it 0640 (the service reads them, no one
+// else), copies of the caller's input and categories.
 func TestOperatorAsTheServiceUserRunsInProcess(t *testing.T) {
 	for _, newLayout := range []bool{false, true} {
 		r, out, _ := testRunner(t)
@@ -285,14 +250,123 @@ func TestOperatorAsTheServiceUserRunsInProcess(t *testing.T) {
 			return nil
 		}
 		t.Setenv("LENS_PUBLIC_URL", "")
+		checked := false
 		r.Sleep = func(time.Duration) {
 			entries, _ := os.ReadDir(spool)
-			_ = os.WriteFile(filepath.Join(spool, entries[0].Name(), "result.json"), []byte(`{"job_id": "J2", "input_file": "sites.csv"}`), 0o600)
+			entry := filepath.Join(spool, entries[0].Name())
+			if !checked {
+				checked = true
+				if st, err := os.Lstat(entry); err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 || !strings.HasPrefix(entries[0].Name(), "submit-") {
+					t.Errorf("new layout %v: entry %s: %v %v", newLayout, entries[0].Name(), st, err)
+				}
+				input := filepath.Join(entry, "sites.csv")
+				if st, err := os.Lstat(input); err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o640 {
+					t.Errorf("new layout %v: sites.csv: %v %v", newLayout, st, err)
+				} else if got, _ := os.ReadFile(input); string(got) != "Domain\na.com\n" {
+					t.Errorf("new layout %v: sites.csv = %q", newLayout, got)
+				}
+				// The categories copy is folded into request.json (0600, the
+				// service's) and removed before the wait.
+				if _, err := os.Lstat(filepath.Join(entry, "categories.json")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("new layout %v: categories.json left in the entry", newLayout)
+				}
+				req := filepath.Join(entry, "request.json")
+				st, err := os.Lstat(req)
+				if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+					t.Errorf("new layout %v: request.json: %v %v", newLayout, st, err)
+				} else {
+					var got struct {
+						InputFile        string          `json:"input_file"`
+						CustomCategories json.RawMessage `json:"custom_categories"`
+					}
+					raw, _ := os.ReadFile(req)
+					if err := json.Unmarshal(raw, &got); err != nil || got.InputFile != "sites.csv" || len(got.CustomCategories) == 0 {
+						t.Errorf("new layout %v: request.json %s (%v)", newLayout, raw, err)
+					}
+				}
+			}
+			_ = os.WriteFile(filepath.Join(entry, "result.json"), []byte(`{"job_id": "J2", "input_file": "sites.csv"}`), 0o600)
+		}
+		src := t.TempDir()
+		file := filepath.Join(src, "sites.csv")
+		_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
+		cats := filepath.Join(src, "cats.json")
+		_ = os.WriteFile(cats, []byte(spec), 0o600)
+		if code := r.Main([]string{file, "--categories", cats}); code != 0 || out.String() != "Queued sites.csv as job J2\n" || !checked {
+			t.Fatalf("new layout %v: code %d %q", newLayout, code, out)
+		}
+	}
+}
+
+// A submit run from a shell that never loaded the instance's settings still
+// points at the dashboard: the real submit path reads LENS_PUBLIC_URL from
+// the home's .env (the configuration, not the caller's environment) and the
+// queued line carries it.
+func TestSubmitLoadsThePublicURLFromTheConfiguration(t *testing.T) {
+	for _, newLayout := range []bool{false, true} {
+		r, out, _ := testRunner(t)
+		spool := filepath.Join(r.AppDir, "managed-files", "spool")
+		_ = os.MkdirAll(spool, 0o700)
+		_ = os.WriteFile(filepath.Join(r.AppDir, ".env"), []byte("OPENROUTER_API_KEY=x\nLENS_PUBLIC_URL=\"https://lens.example.com\"\n"), 0o600)
+		t.Setenv("LENS_PUBLIC_URL", "")
+		r.Geteuid = func() int { return 990 }
+		r.NewLayout = func() bool { return newLayout }
+		r.Sleep = func(time.Duration) {
+			entries, _ := os.ReadDir(spool)
+			_ = os.WriteFile(filepath.Join(spool, entries[0].Name(), "result.json"), []byte(`{"job_id": "J3", "input_file": "sites.csv"}`), 0o600)
 		}
 		file := filepath.Join(t.TempDir(), "sites.csv")
 		_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
-		if code := r.Main([]string{file}); code != 0 || out.String() != "Queued sites.csv as job J2\n" {
+		if code := r.Main([]string{file}); code != 0 || out.String() != "Queued sites.csv as job J3 \u2014 https://lens.example.com/\n" {
 			t.Fatalf("new layout %v: code %d %q", newLayout, code, out)
+		}
+	}
+}
+
+// The decision model the caller picks reaches the job: the real submit
+// path hands --decision-model through to the spool client (forward), which
+// writes it into request.json for the service.
+func TestSubmitForwardsTheDecisionModel(t *testing.T) {
+	for _, newLayout := range []bool{false, true} {
+		r, _, errOut := testRunner(t)
+		spool := filepath.Join(r.AppDir, "managed-files", "spool")
+		_ = os.MkdirAll(spool, 0o700)
+		t.Setenv("LENS_PUBLIC_URL", "")
+		r.Geteuid = func() int { return 990 }
+		r.NewLayout = func() bool { return newLayout }
+		var model *string
+		r.Sleep = func(time.Duration) {
+			entries, _ := os.ReadDir(spool)
+			entry := filepath.Join(spool, entries[0].Name())
+			if model == nil {
+				var req struct {
+					DecisionModel *string `json:"decision_model"`
+				}
+				raw, err := os.ReadFile(filepath.Join(entry, "request.json"))
+				if err != nil || json.Unmarshal(raw, &req) != nil {
+					t.Fatalf("new layout %v: request.json %s (%v)", newLayout, raw, err)
+				}
+				none := ""
+				model = &none
+				if req.DecisionModel != nil {
+					model = req.DecisionModel
+				}
+			}
+			_ = os.WriteFile(filepath.Join(entry, "result.json"), []byte(`{"job_id": "J4", "input_file": "sites.csv"}`), 0o600)
+		}
+		src := t.TempDir()
+		file := filepath.Join(src, "sites.csv")
+		_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
+		cats := filepath.Join(src, "cats.json")
+		_ = os.WriteFile(cats, []byte(spec), 0o600)
+		if code := r.Main([]string{file, "--categories", cats, "--decision-model", "~typesafe/jev-latest"}); code != 0 {
+			t.Fatalf("new layout %v: code %d stderr %q", newLayout, code, errOut)
+		}
+		if model == nil {
+			t.Fatalf("new layout %v: the client never wrote request.json", newLayout)
+		}
+		if *model != "~typesafe/jev-latest" {
+			t.Fatalf("new layout %v: request.json decision_model = %q, want ~typesafe/jev-latest", newLayout, *model)
 		}
 	}
 }

@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestBootstrapOptionalSecretPrompt(t *testing.T) {
@@ -67,57 +65,32 @@ func TestBootstrapSummaryNamesTheConfiguredAuthHost(t *testing.T) {
 	}
 }
 
-// runuser keeps the cwd; from root's unreadable home, podman fails.
-func TestServiceUserCommandsNeverRunFromTheCallersCwd(t *testing.T) {
-	for _, script := range []string{"scripts/bootstrap.sh", "scripts/update.sh"} {
-		src := read(t, script)
-		cd, ru := strings.Index(src, `cd "$SRC_DIR"`), strings.Index(src, "runuser -u")
-		if cd < 0 || ru < 0 || cd > ru {
-			t.Errorf("%s: cd \"$SRC_DIR\" (%d) must precede the first runuser (%d)", script, cd, ru)
+// Root never hands a step to the service with runuser or sudo -u (R6): the
+// service's steps run through internal/runner (lens internal ...), which
+// gives them a new session, a fixed environment and the home as cwd.
+func TestRootScriptsNeverRunuserTheService(t *testing.T) {
+	for _, script := range []string{"scripts/bootstrap.sh", "scripts/update.sh", "scripts/rollback.sh", "scripts/lib/deploy.sh", "scripts/lib/layout2.sh"} {
+		for i, line := range strings.Split(read(t, script), "\n") {
+			code := strings.TrimSpace(line)
+			if strings.HasPrefix(code, "#") {
+				continue
+			}
+			if strings.Contains(code, "runuser") || strings.Contains(code, "sudo -u") {
+				t.Errorf("%s:%d runs a step as the service without the runner: %s", script, i+1, code)
+			}
 		}
 	}
 }
 
-// /usr/local/bin/lens links to bin/lens and root runs it for every operator
-// command, so bin/ must never belong to the service account (a compromised
-// service could otherwise rewrite the binary root runs next).
+// /usr/local/bin/lens is a copy of bin/lens and root runs it for every
+// operator command, so bin/ must never belong to the service account.
 func TestReleaseBinaryIsNeverOwnedByTheServiceUser(t *testing.T) {
 	for _, script := range []string{"scripts/bootstrap.sh", "scripts/update.sh"} {
-		src := read(t, script)
-		for _, line := range strings.Split(src, "\n") {
+		for _, line := range strings.Split(read(t, script), "\n") {
 			if strings.Contains(line, "chown") && strings.Contains(line, "/bin") && strings.Contains(line, "APP_USER") {
 				t.Errorf("%s hands bin/ to the service user: %s", script, strings.TrimSpace(line))
 			}
 		}
-		if !strings.Contains(src, `install -d -o root -g root -m 0755 "$PRIV_DIR/bin"`) && !strings.Contains(src, `chown -R "$BIN_OWNER" "$APP_DIR/bin"`) {
-			t.Errorf("%s does not give bin/ to root", script)
-		}
-	}
-	if !strings.Contains(read(t, "scripts/update.sh"), `BIN_OWNER="${LENS_BIN_OWNER:-root:root}"`) {
-		t.Error("update.sh's bin/ owner no longer defaults to root:root")
-	}
-}
-
-// Bootstrap must never compile in, or copy root's binary out of, the
-// service-owned $APP_DIR: a bootstrap re-run happens with the service up.
-func TestBootstrapBuildsOutsideTheServiceTree(t *testing.T) {
-	src := read(t, "scripts/bootstrap.sh")
-	for _, want := range []string{
-		`lens_build "$PRIV_DIR/tree"`,
-		`install -o root -g root -m 0755 "$PRIV_DIR/tree/bin/lens" "$PRIV_DIR/lens"`,
-		`mv -T "$PRIV_DIR/bin" "$APP_DIR/bin"`,
-		`LENS_BIN="$PRIV_DIR/lens"`,
-	} {
-		if !strings.Contains(src, want) {
-			t.Errorf("bootstrap.sh lost %q", want)
-		}
-	}
-	if strings.Contains(src, `lens_build "$APP_DIR"`) || strings.Contains(src, `"$APP_DIR/bin/lens" "$PRIV_DIR`) ||
-		strings.Contains(src, `"$APP_DIR/deploy/`) {
-		t.Error("bootstrap.sh builds in, or copies root's binary from, the service-owned tree")
-	}
-	if build, chown := strings.Index(src, `lens_build "$PRIV_DIR/tree"`), strings.Index(src, `"$INSTALL_SRC_DIR/" "$APP_DIR/"`+"\nchown -R \"$APP_USER:$APP_USER\" \"$APP_DIR\""); build < 0 || chown < build {
-		t.Error("bootstrap.sh hands $APP_DIR to the service user before building root's binary")
 	}
 }
 
@@ -126,147 +99,6 @@ func tree(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, body := range files {
 		write(t, filepath.Join(dir, name), body, 0o644)
-	}
-}
-
-var instanceState = []string{
-	".env", ".env.shared", "config.json", "managed-files/results.csv", "data/access.db",
-	".local/podman", ".config/containers", "progress.json",
-}
-
-// snapshot is update.sh's step 3 before the stop: code, venv when present,
-// unit, and the CLI as it is.
-const snapshot = `
-source "$1"; live="$2"; backup="$3"; unit="$4"; cli="$5"
-rsync -a "${LENS_STATE_EXCLUDES[@]}" "$live/" "$backup/"
-if [[ -d "$live/.venv" ]]; then cp -a "$live/.venv" "$backup/.venv"; fi
-install -m 0644 "$unit" "$backup/lens.service.previous"
-if [[ -e "$cli" || -L "$cli" ]]; then cp -a "$cli" "$backup/lens-cli.previous"; fi
-`
-
-// swapAndRestore is update.sh's swap followed by a failed health check.
-const swapAndRestore = `
-source "$1"; live="$2"; stage="$3"; backup="$4"; unit="$5"; cli="$6"
-export LENS_BIN_OWNER="$(id -un):$(id -gn)"
-rsync -a --delete "${LENS_STATE_EXCLUDES[@]}" "$stage/" "$live/"
-echo 'new unit' > "$unit"
-lens_install_cli "$live/bin/lens" "$cli" "$LENS_BIN_OWNER"
-lens_restore_release "$live" "$backup" "$unit" "$cli"
-`
-
-func setupState(t *testing.T, live, stage string) {
-	t.Helper()
-	for _, name := range instanceState {
-		write(t, filepath.Join(live, name), "operator-owned", 0o644)
-		write(t, filepath.Join(stage, name), "must not overwrite", 0o644)
-	}
-}
-
-func checkState(t *testing.T, live, backup string) {
-	t.Helper()
-	for _, name := range instanceState {
-		if got := readFile(t, filepath.Join(live, name)); got != "operator-owned" {
-			t.Errorf("%s = %q after restore", name, got)
-		}
-		if exists(filepath.Join(backup, name)) {
-			t.Errorf("snapshot captured instance state %s", name)
-		}
-	}
-}
-
-// A failed FIRST migration must bring the Python release back: its code,
-// its venv (which the swap never deleted), its unit and its bash CLI.
-func TestFailedFirstGoMigrationRestoresThePythonRelease(t *testing.T) {
-	requireTools(t, "rsync")
-	dir := t.TempDir()
-	live, stage, backup := filepath.Join(dir, "live"), filepath.Join(dir, "stage"), filepath.Join(dir, "backup")
-	unit, cli := filepath.Join(dir, "unit"), filepath.Join(dir, "cli")
-	setupState(t, live, stage)
-	tree(t, live, map[string]string{"web_service.py": "old", ".venv/bin/python": "old", "deploy/lens-cli": "old cli"})
-	tree(t, stage, map[string]string{"bin/lens": "new", "deploy/lens.service": "new", "go.mod": "new"})
-	write(t, unit, "old unit", 0o644)
-	write(t, cli, "old cli", 0o755)
-	if err := os.MkdirAll(backup, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if r := bash(t, snapshot, []string{lib(t), live, backup, unit, cli}); r.code != 0 {
-		t.Fatal(r.stderr)
-	}
-	if r := bash(t, swapAndRestore, []string{lib(t), live, stage, backup, unit, cli}); r.code != 0 {
-		t.Fatal(r.stderr)
-	}
-	if readFile(t, filepath.Join(live, "web_service.py")) != "old" || readFile(t, filepath.Join(live, ".venv/bin/python")) != "old" {
-		t.Fatal("Python code or venv not restored")
-	}
-	if exists(filepath.Join(live, "bin")) || exists(filepath.Join(live, "go.mod")) {
-		t.Fatal("Go release files survived the restore")
-	}
-	if readFile(t, unit) != "old unit" {
-		t.Fatal("unit not restored")
-	}
-	if fi, err := os.Lstat(cli); err != nil || fi.Mode()&os.ModeSymlink != 0 || readFile(t, cli) != "old cli" {
-		t.Fatalf("CLI not restored to the bash script: %v %v", fi, err)
-	}
-	checkState(t, live, backup)
-}
-
-func TestFailedGoUpdateRestoresThePreviousGoRelease(t *testing.T) {
-	requireTools(t, "rsync")
-	dir := t.TempDir()
-	live, stage, backup := filepath.Join(dir, "live"), filepath.Join(dir, "stage"), filepath.Join(dir, "backup")
-	unit, cli := filepath.Join(dir, "unit"), filepath.Join(dir, "cli")
-	setupState(t, live, stage)
-	tree(t, live, map[string]string{"bin/lens": "v1", "old-only.txt": "v1"})
-	tree(t, stage, map[string]string{"bin/lens": "v2", "new-only.txt": "v2"})
-	write(t, unit, "old unit", 0o644)
-	if err := os.Symlink(filepath.Join(live, "bin/lens"), cli); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(backup, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if r := bash(t, snapshot, []string{lib(t), live, backup, unit, cli}); r.code != 0 {
-		t.Fatal(r.stderr)
-	}
-	if r := bash(t, swapAndRestore, []string{lib(t), live, stage, backup, unit, cli}); r.code != 0 {
-		t.Fatal(r.stderr)
-	}
-	if readFile(t, filepath.Join(live, "bin/lens")) != "v1" || exists(filepath.Join(live, "new-only.txt")) ||
-		!exists(filepath.Join(live, "old-only.txt")) || exists(filepath.Join(live, ".venv")) {
-		t.Fatal("previous Go release not restored exactly")
-	}
-	assertCLICopy(t, cli, filepath.Join(live, "bin/lens"))
-	if readFile(t, cli) != "v1" {
-		t.Fatal("CLI is not the restored binary")
-	}
-	checkState(t, live, backup)
-}
-
-// Snapshots written by the Python-era update.sh have no lens-cli.previous;
-// the restored tree's deploy/lens-cli is the CLI then.
-func TestRestoreOfALegacySnapshotInstallsItsBashCLI(t *testing.T) {
-	requireTools(t, "rsync")
-	dir := t.TempDir()
-	live, backup := filepath.Join(dir, "live"), filepath.Join(dir, "backup")
-	unit, cli := filepath.Join(dir, "unit"), filepath.Join(dir, "cli")
-	tree(t, live, map[string]string{"bin/lens": "new", ".venv/python": "stale", ".env": "operator-owned"})
-	tree(t, backup, map[string]string{"app.py": "old", ".venv/python": "old", "deploy/lens-cli": "old",
-		"lens.service.previous": "old unit"})
-	if err := os.Symlink(filepath.Join(live, "bin/lens"), cli); err != nil {
-		t.Fatal(err)
-	}
-	r := bash(t, `source "$1"; export LENS_BIN_OWNER="$(id -un):$(id -gn)"; lens_restore_release "$2" "$3" "$4" "$5"`, []string{lib(t), live, backup, unit, cli})
-	if r.code != 0 {
-		t.Fatal(r.stderr)
-	}
-	if readFile(t, cli) != "old" || readFile(t, filepath.Join(live, ".venv/python")) != "old" || readFile(t, unit) != "old unit" {
-		t.Fatal("legacy snapshot not restored")
-	}
-	if fi, _ := os.Lstat(cli); fi.Mode()&os.ModeSymlink != 0 || fi.Mode().Perm() != 0o755 {
-		t.Fatalf("CLI mode = %v", fi.Mode())
-	}
-	if exists(filepath.Join(live, "bin")) || readFile(t, filepath.Join(live, ".env")) != "operator-owned" {
-		t.Fatal("restore touched the wrong files")
 	}
 }
 
@@ -368,51 +200,6 @@ func TestDeployGitNeedsNoHomeOrGlobalTrustConfig(t *testing.T) {
 	}
 	if exists(filepath.Join(src, ".gitconfig")) {
 		t.Fatal("lens_git wrote a config file")
-	}
-}
-
-func TestPruneRollbacksKeepsTheNewest(t *testing.T) {
-	for keep, survivors := range map[string]int{"": 2, "1": 1, "3": 3, "junk": 2, "0": 2} {
-		dir := t.TempDir()
-		app := filepath.Join(dir, "lens")
-		if err := os.MkdirAll(app, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		snaps := make([]string, 0, 5)
-		for n := range 5 {
-			snap := filepath.Join(dir, fmt.Sprintf("lens.rollback.%06d", n))
-			if err := os.MkdirAll(filepath.Join(snap, "bin"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			ts := time.Unix(int64(1_000_000+n), 0)
-			if err := os.Chtimes(snap, ts, ts); err != nil {
-				t.Fatal(err)
-			}
-			snaps = append(snaps, filepath.Base(snap))
-		}
-		if err := os.MkdirAll(filepath.Join(dir, "lens-other"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		r := bash(t, `. "$1"; lens_prune_rollbacks "$2" "$3"`, []string{lib(t), app, keep})
-		if r.code != 0 {
-			t.Fatal(r.stderr)
-		}
-		left, _ := filepath.Glob(filepath.Join(dir, "lens.rollback.*"))
-		names := make([]string, 0, len(left))
-		for _, l := range left {
-			names = append(names, filepath.Base(l))
-		}
-		sort.Strings(names)
-		if strings.Join(names, ",") != strings.Join(snaps[len(snaps)-survivors:], ",") {
-			t.Fatalf("keep=%q: left %v", keep, names)
-		}
-		if !exists(app) || !exists(filepath.Join(dir, "lens-other")) {
-			t.Fatal("pruned something that is not a snapshot")
-		}
-	}
-	r := bash(t, `. "$1"; lens_prune_rollbacks "$2" 2`, []string{lib(t), filepath.Join(t.TempDir(), "lens")})
-	if r.code != 0 || r.stdout != "" {
-		t.Fatalf("empty prune: %+v", r)
 	}
 }
 
@@ -583,39 +370,42 @@ func TestSSHKeyOnlyPutsBackAHandMadeDropInWhenSSHDTFails(t *testing.T) {
 	}
 }
 
-// The update path a deployed Python box takes: its OLD update.sh re-execs the
-// new one with these variables, inside the lock it already holds.
+// The update path an unmigrated box takes: its OLD update.sh (Python era or
+// Go) fetches, sees update.sh changed and re-execs this one with
+// LENS_UPDATE_NO_PULL, LENS_UPDATE_REEXEC and LENS_UPDATE_BASE_SHA inside
+// the lock it holds. This one stops at the layout check, before it builds,
+// stages, stops or writes anything, and prints the migration procedure.
+// On the new layout the release is staged before the service stops, and
+// retired trees are purged only after the switch.
 func TestUpdateScriptMigrationContract(t *testing.T) {
 	src := read(t, "scripts/update.sh")
 	for _, want := range []string{
-		`LENS_UPDATE_NO_PULL:-0`, `LENS_UPDATE_BASE_SHA:-$before_sha`, `LENS_UPDATE_YES:-0`, `--yes|-y) export LENS_UPDATE_YES=1`,
-		`lens_lock "$@"`, `lens_ensure_go`, `mktemp -d "${APP_DIR}.staging.XXXXXX"`, `lens_build "$STAGING"`,
-		`"$PRIV_DIR/lens" migrate-access-db`, `install -m 0755 "$STAGING/bin/lens" "$PRIV_DIR/lens"`, `cp -a "$APP_DIR/.venv" "$BACKUP/.venv"`,
-		`"$BACKUP/lens-cli.previous"`, `lens_install_cli "$PRIV_DIR/lens" "$CLI_TARGET" "$BIN_OWNER"`,
-		`install -m 0644 "$PRIV_DIR/deploy/lens.service" "$UNIT_DIR/"`, `ensure_auth_pubkey`,
-		`ensure_rootless_podman`, `remove_firecrawl`, `deploy/motd`, `lens_health`, `lens_prune_rollbacks`,
-		`.deployed-revision`,
+		`LENS_UPDATE_NO_PULL:-0`, `LENS_UPDATE_BASE_SHA:-$after_sha`, `LENS_UPDATE_YES:-0`, `--yes|-y) export LENS_UPDATE_YES=1`,
+		`lens_lock "$@"`, `lens_ensure_go`, `lens_migration_pending "$APP_DIR"`, `lens_migrate_procedure >&2`,
+		`lens_l2_stage "$staged_bin"`, `lens_l2_activate "$CUR_BIN"`, `internal purge-retired --app-dir "$APP_DIR"`,
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("update.sh lost %q", want)
 		}
 	}
-	// The venv goes only after the Go release answered /health.
-	health := strings.Index(src, `lens_health || die`)
-	retire := strings.Index(src, `rm -rf "$APP_DIR/.venv" "$APP_DIR/.venv.old"`)
-	if health < 0 || retire < health {
-		t.Error("the Python venv must be retired after the health check, never before")
+	gate := strings.Index(src, `lens_migrate_procedure >&2`)
+	for _, step := range []string{`lens_ensure_go`, `lens_build `, `lens_l2_stage "`, `lens_l2_activate "`, `mktemp`, `git fetch`, `fetch --quiet`} {
+		if i := strings.Index(src, step); i >= 0 && i < gate {
+			t.Errorf("update.sh runs %q before an old-layout box is refused", step)
+		}
 	}
-	// The build fails before anything live is touched.
-	if strings.Index(src, `lens_build "$STAGING"`) > strings.Index(src, "trap rollback EXIT\nsystemctl stop \"$SERVICE\"") {
-		t.Error("the staging build must precede the service stop")
+	if strings.Index(src, `lens_l2_stage "$staged_bin"`) > strings.Index(src, `lens_l2_activate "$CUR_BIN"`) {
+		t.Error("the release must be staged before the switch stops the service")
 	}
-	// So does staging a release folder, on the new layout.
-	if strings.Index(src, `lens_l2_stage "$staged_bin"`) > strings.Index(src, `systemctl stop "$SERVICE"`) {
-		t.Error("the release must be staged before the service stops")
+	if strings.Index(src, `internal purge-retired`) < strings.Index(src, `lens_l2_activate "$CUR_BIN"`) {
+		t.Error("retired trees are purged only after a healthy switch")
 	}
-	if strings.Contains(src, "python") || strings.Contains(src, " uv ") {
-		t.Error("update.sh must not need Python or uv")
+	for _, old := range []string{"python", " uv ", ".venv", "lens.rollback.", "ensure_rootless_podman", "remove_firecrawl", "BIN_OWNER", "chown"} {
+		for i, line := range strings.Split(src, "\n") {
+			if code := strings.TrimSpace(line); !strings.HasPrefix(code, "#") && strings.Contains(code, old) {
+				t.Errorf("update.sh:%d keeps the old layout's %q: %s", i+1, old, code)
+			}
+		}
 	}
 	excl := read(t, "scripts/lib/deploy.sh")
 	for _, want := range []string{"'/.venv'", "'/.env*'", "'/config.json'", "'/managed-files'", "'/data'", "'/.local'", "'/.config'", "'/.cache'"} {
@@ -626,12 +416,12 @@ func TestUpdateScriptMigrationContract(t *testing.T) {
 }
 
 func TestUnitRunsTheGoBinary(t *testing.T) {
-	unit := read(t, "deploy/lens.service")
+	unit := read(t, "deploy/lens-layout2.service")
 	for _, want := range []string{"ExecStart=/opt/lens/bin/lens serve --addr 127.0.0.1:8808", "WorkingDirectory=/opt/lens",
 		"EnvironmentFile=/opt/lens/.env", "ProtectSystem=full", "ReadWritePaths=/opt/lens /var/lib/lens",
 		"NoNewPrivileges=true        blocks"} {
 		if !strings.Contains(unit, want) {
-			t.Errorf("lens.service lost %q", want)
+			t.Errorf("lens-layout2.service lost %q", want)
 		}
 	}
 	for _, line := range strings.Split(unit, "\n") {
@@ -640,19 +430,6 @@ func TestUnitRunsTheGoBinary(t *testing.T) {
 				t.Errorf("%s breaks rootless podman and must stay absent", d)
 			}
 		}
-	}
-}
-
-// assertCLICopy checks the operator CLI is a regular file (never a symlink
-// into the service-owned tree) with the same bytes as the release binary.
-func assertCLICopy(t *testing.T, cli, bin string) {
-	t.Helper()
-	st, err := os.Lstat(cli)
-	if err != nil || !st.Mode().IsRegular() {
-		t.Fatalf("CLI %s is not a regular file: %v %v", cli, st, err)
-	}
-	if readFile(t, cli) != readFile(t, bin) {
-		t.Fatalf("CLI %s differs from %s", cli, bin)
 	}
 }
 

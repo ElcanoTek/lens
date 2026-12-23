@@ -442,7 +442,7 @@ func TestFlagsEnvTheServiceUserCannotRead(t *testing.T) {
 		t.Skip("root reads a mode-0000 file, so env-readable passes as root")
 	}
 	if c := checks["env-readable"]; c.Status != StatusFail || !strings.Contains(c.Detail, "permission denied") ||
-		!strings.Contains(c.Detail, "sudo lens env edit") || strings.Contains(c.Detail, "chown") {
+		!strings.Contains(c.Detail, "lens migrate-layout") || strings.Contains(c.Detail, "sudo lens env edit") || strings.Contains(c.Detail, "chown") {
 		t.Fatalf("env-readable = %+v", c)
 	}
 }

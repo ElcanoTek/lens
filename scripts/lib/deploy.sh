@@ -2,14 +2,13 @@
 # SPDX-License-Identifier: BUSL-1.1
 # Copyright (c) 2026 ElcanoTek, Inc.
 
-# Same exclusions for staging, deployment and rollback. These are instance data,
-# never release files. A Python-era .venv is excluded too, so --delete never
-# removes the interpreter a first Go migration may still have to roll back to;
-# update.sh snapshots it separately and retires it only after a healthy start.
-# .env.example is a tracked release file, as .gitignore's !.env.example says:
-# rsync stops at the first rule that matches, so its include comes before
-# '/.env*'. Without it, a checkout seeded from another one lacks the file and
-# `lens update` refuses it for local changes.
+# What a source build copies from the root-only clone into its build tree
+# leaves out: instance data, never release files (and the Python release's
+# .venv, should a clone carry one). .env.example is a tracked release file,
+# as .gitignore's !.env.example says: rsync stops at the first rule that
+# matches, so its include comes before '/.env*'. Used by update.sh and
+# bootstrap.sh, which source this file.
+# shellcheck disable=SC2034
 LENS_STATE_EXCLUDES=(
   --exclude='/.git' --exclude='/.venv' --exclude='/.venv.old'
   --include='/.env.example' --exclude='/.env*' --exclude='/config.json'
@@ -321,16 +320,8 @@ lens_layout2_home() {
   return 2
 }
 
-# lens_new_layout BIN APP_DIR: the same question asked of the verified binary
-# BIN. A binary that predates the check exits 2, which reads as the old
-# layout.
-lens_new_layout() {
-  lens_l2_installed "$2" && "$1" internal check-trusted "$2" >/dev/null 2>&1
-}
-
 # The .env keys bootstrap writes, and the only ones a re-run reads back
-# (F-127 redesign R7). .env is the service's file, and root's own settings
-# share its LENS_ prefix (LENS_DEPLOY_TMP, LENS_HOSTS_FILE, LENS_CADDY_TARGET,
+# (F-127 redesign R7). Root's own settings share its LENS_ prefix (LENS_DEPLOY_TMP, LENS_HOSTS_FILE, LENS_CADDY_TARGET,
 # LENS_RELEASE_*, ...), so root never imports that namespace: a key this
 # list does not name is never taken from .env, however it is spelled.
 LENS_ENV_KEYS=(AUTH_SIGNING_PUBKEY LENS_AUTH_MODE LENS_SESSION_SECRET LENS_ACCESS_DB
@@ -430,11 +421,9 @@ lens_ensure_go() {
 }
 
 # lens_install_cli SRC CLI OWNER — install the operator CLI as a copy of
-# SRC owned by OWNER (root:root in production). Never a symlink into the
-# release tree: /opt/lens belongs to the service user, who could rename the
-# root-owned bin/ out of the way and plant a binary that root then runs on
-# the next `lens update`. rm first so a previous symlink is not written
-# through; install to a temp name and rename so the CLI is never half-written.
+# SRC owned by OWNER (root:root in production), never a symlink into the
+# home. rm first so a previous symlink is not written through; install to a
+# temp name and rename so the CLI is never half-written.
 lens_install_cli() {
   local src="$1" cli="$2" owner="$3"
   install -m 0755 "$src" "$cli.new" || return
@@ -443,55 +432,11 @@ lens_install_cli() {
   mv "$cli.new" "$cli"
 }
 
-# lens_restore_release APP BACKUP UNIT CLI — put a snapshot taken by
-# update.sh back in place: code, the Python venv when the snapshot has one (a
-# failed first Go migration restores the Python release), the systemd unit and
-# the operator CLI. The CLI is a copy of deploy/lens-cli on Python releases and
-# a root-owned copy of bin/lens on Go releases (a symlink on the first Go
-# builds); lens-cli.previous holds whichever it was. Snapshots written by the Python-era update.sh have no lens-cli.previous,
-# so fall back to what the restored tree ships.
-lens_restore_release() {
-  local app="$1" backup="$2" unit="$3" cli="$4"
-  rsync -a --checksum --delete "${LENS_STATE_EXCLUDES[@]}" \
-    --exclude='/lens.service.previous' --exclude='/lens-cli.previous' \
-    "$backup/" "$app/" || return
-  rm -rf "$app/.venv" || return
-  if [[ -d "$backup/.venv" ]]; then
-    cp -a "$backup/.venv" "$app/.venv" || return
-  fi
-  install -m 0644 "$backup/lens.service.previous" "$unit" || return
-  # rm first: install/cp onto a symlink would write through it into bin/lens.
-  rm -f "$cli" || return
-  if [[ -L "$backup/lens-cli.previous" && -f "$app/bin/lens" ]]; then
-    # The first Go releases linked the CLI into the service-owned tree;
-    # restore it as a root-owned copy instead of reinstating the link.
-    lens_install_cli "$app/bin/lens" "$cli" "${LENS_BIN_OWNER:-root:root}"
-  elif [[ -e "$backup/lens-cli.previous" || -L "$backup/lens-cli.previous" ]]; then
-    cp -a "$backup/lens-cli.previous" "$cli"
-  elif [[ -x "$app/bin/lens" ]]; then
-    lens_install_cli "$app/bin/lens" "$cli" "${LENS_BIN_OWNER:-root:root}"
-  else
-    install -m 0755 "$app/deploy/lens-cli" "$cli"
-  fi
-}
-
 # lens_latest_fedora — read Fedora's releases.json on stdin and print the
 # newest stable release number. Betas ("45 Beta") and rawhide are not
 # numbers, so they never qualify; no numeric release at all fails closed.
 lens_latest_fedora() {
   jq -er '[.[]? | .version? | strings | select(test("^[0-9]+$")) | tonumber] | max'
-}
-
-# Keep the newest KEEP (default 2, minimum 1) <app_dir>.rollback.* snapshots
-# and delete the rest. Older snapshots are never restore candidates.
-lens_prune_rollbacks() {
-  local app_dir="$1" keep="${2:-2}"
-  [[ "$keep" =~ ^[0-9]+$ && "$keep" -ge 1 ]] || keep=2
-  local old=()
-  mapfile -t old < <(ls -1dt "${app_dir}".rollback.* 2>/dev/null | tail -n +"$((keep + 1))")
-  (( ${#old[@]} )) || return 0
-  rm -rf -- "${old[@]}"
-  printf 'pruned %d older rollback snapshot(s); kept the newest %d\n' "${#old[@]}" "$keep"
 }
 
 # The Vultr Fedora image ships Cockpit's root-capable web login on :9090; our boxes are administered over ssh only.

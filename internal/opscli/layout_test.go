@@ -131,9 +131,6 @@ func TestEnvSetOnTheNewLayoutWritesRootsFileByRename(t *testing.T) {
 	if len(h.fchowns) != 1 || !strings.HasSuffix(h.fchowns[0], " 0 986") {
 		t.Fatalf("fchowns %v, want one root:<lens gid>", h.fchowns)
 	}
-	if len(h.chowns) != 0 || len(h.chmods) != 0 {
-		t.Fatalf("path-based chown/chmod: %v %v", h.chowns, h.chmods)
-	}
 	if left, _ := filepath.Glob(filepath.Join(app, ".*.tmp-*")); len(left) != 0 {
 		t.Fatalf("temporary files left: %v", left)
 	}
@@ -182,9 +179,6 @@ func TestEnvEditOnTheNewLayoutEditsACopy(t *testing.T) {
 	}
 	if _, err := os.Stat(edited); !os.IsNotExist(err) {
 		t.Fatal("the copy was left behind")
-	}
-	if len(h.chowns) != 0 || len(h.chmods) != 0 {
-		t.Fatalf("path-based chown/chmod: %v %v", h.chowns, h.chmods)
 	}
 
 	// An editor that fails leaves .env alone.
@@ -269,7 +263,7 @@ func TestEnvEditFileRefusesOtherFilesAndTheOldLayout(t *testing.T) {
 	old := newHarness(t, 0, nil)
 	old.Run = h.Run
 	if code := old.Main("env", []string{"edit", "/opt/lens/.env.shared"}); code != 1 ||
-		!strings.Contains(old.stderr.String(), "only on the new layout") {
+		!strings.Contains(old.stderr.String(), "not on the release-folder layout") {
 		t.Errorf("old layout: exit %d, %q", code, old.stderr.String())
 	}
 

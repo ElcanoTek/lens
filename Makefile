@@ -5,7 +5,7 @@
 # scripts/bootstrap.sh and scripts/update.sh run `make build`, and CI runs the
 # same targets, so a fix to how Lens is built lands in one place.
 
-.PHONY: all build compile test test-race test-cover vet lint fmt fmt-check govulncheck shellcheck shellcheck-install stack-check version ci clean help
+.PHONY: all build compile test test-race test-cover vet lint fmt fmt-check govulncheck shellcheck shellcheck-install stack-check root-gate version ci clean help
 
 # GOTOOLCHAIN=auto: the operator does NOT have to hand-install the Go release
 # go.mod pins. That pin moves with every Go security release (govulncheck
@@ -56,6 +56,7 @@ help:
 	@echo "  make shellcheck   bash -n + shellcheck the deploy scripts"
 	@echo "  make shellcheck-install  pinned ShellCheck release into TOOLS_BIN (CI, cloud hook)"
 	@echo "  make stack-check  frontend standard: AGENTS.md block, flag.lock, no CDNs"
+	@echo "  make root-gate    no root shape the F-127 redesign forbids in the deploy scripts"
 	@echo "  make version      print what a build from this tree calls itself"
 	@echo "  make ci           everything CI's go + shell jobs run"
 
@@ -142,7 +143,13 @@ shellcheck-install:
 stack-check:
 	scripts/stack-check.sh
 
-ci: stack-check fmt-check build vet lint test-race govulncheck shellcheck
+# The F-127 redesign's gate over what root runs and installs on a box
+# (chown -R, .env writes, rsync into the home, StateDirectory=, S paths,
+# mktemp parents); see scripts/root-gate.sh.
+root-gate:
+	scripts/root-gate.sh
+
+ci: stack-check root-gate fmt-check build vet lint test-race govulncheck shellcheck
 
 clean:
 	rm -rf bin coverage.out

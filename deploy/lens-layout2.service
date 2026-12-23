@@ -1,7 +1,7 @@
 # Lens unit for the new layout (F-127 redesign): /opt/lens is root's, and
 # only managed-files/, podman's .local/.config/.cache and /var/lib/lens are
-# the service's. update.sh and bootstrap.sh install it as lens.service on a
-# box whose Lens home is root-trusted; every other box keeps lens.service.
+# the service's. update.sh, bootstrap.sh and lens migrate-layout install it
+# as /usr/local/lib/systemd/system/lens.service; it is the only Lens unit.
 [Unit]
 Description=Lens — domain/app scraper web UI
 After=network.target

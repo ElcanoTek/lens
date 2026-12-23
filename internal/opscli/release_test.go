@@ -95,7 +95,7 @@ func TestOldLayoutRefusesRollbackAndConfigEdit(t *testing.T) {
 			if code := h.Main(tc[0], tc[1:]); code != 1 || len(h.execs) != 0 || len(h.runs) != 0 {
 				t.Errorf("%v euid %d: exit %d execs %v runs %v", tc, euid, code, h.execs, h.runs)
 			}
-			if !strings.Contains(h.stderr.String(), "release folders") {
+			if !strings.Contains(h.stderr.String(), "release folders") && !strings.Contains(h.stderr.String(), "release-folder layout") {
 				t.Errorf("%v: stderr %q", tc, h.stderr.String())
 			}
 		}
@@ -189,7 +189,7 @@ func TestConfigEditAsAnOperatorReexecsAsRoot(t *testing.T) {
 
 // A root-trusted home without release folders (an empty /opt/lens made by
 // hand, or a mounted volume) is the old layout, as the scripts decide it:
-// update runs the clone's script, and rollback and config edit refuse.
+// update, rollback and config edit all refuse.
 func TestATrustedHomeWithoutReleasesIsTheOldLayout(t *testing.T) {
 	h := newHarness(t, 0, nil)
 	h.trusted["/opt/lens"] = true
@@ -204,17 +204,15 @@ func TestATrustedHomeWithoutReleasesIsTheOldLayout(t *testing.T) {
 	h = newHarness(t, 0, map[string]string{"LENS_SRC_DIR": src})
 	h.trusted["/opt/lens"] = true
 	h.bare["/opt/lens"] = true
-	if code := h.Main("update", nil); code != 0 {
-		t.Fatalf("update: exit %d: %s", code, h.stderr.String())
-	}
-	if got, want := strings.Join(h.lastExec(t).argv, " "), "bash "+filepath.Join(src, "scripts/update.sh"); got != want {
-		t.Fatalf("update ran %q, want %q", got, want)
+	if code := h.Main("update", nil); code != 1 || len(h.execs) != 0 {
+		t.Fatalf("update: exit %d execs %v: %s", code, h.execs, h.stderr.String())
 	}
 	for _, tc := range [][]string{{"rollback"}, {"config", "edit"}} {
 		h = newHarness(t, 0, nil)
 		h.trusted["/opt/lens"] = true
 		h.bare["/opt/lens"] = true
-		if code := h.Main(tc[0], tc[1:]); code != 1 || !strings.Contains(h.stderr.String(), "release folders") {
+		if code := h.Main(tc[0], tc[1:]); code != 1 || len(h.execs) != 0 ||
+			(!strings.Contains(h.stderr.String(), "release folders") && !strings.Contains(h.stderr.String(), "release-folder layout")) {
 			t.Errorf("%v: exit %d stderr %q", tc, code, h.stderr.String())
 		}
 	}
@@ -346,8 +344,8 @@ func TestABrokenReleaseHomeRefusesEveryRootStep(t *testing.T) {
 		h.trusted["/opt/lens"] = true
 		h.broken["/opt/lens"] = true
 		code := h.Main(tc[0], tc[1:])
-		if code != 1 || len(h.execs) != 0 || len(h.runs) != 0 || len(h.chowns) != 0 || len(h.fchowns) != 0 {
-			t.Errorf("root %v: exit %d execs %v runs %v chowns %v %v", tc, code, h.execs, h.runs, h.chowns, h.fchowns)
+		if code != 1 || len(h.execs) != 0 || len(h.runs) != 0 || len(h.fchowns) != 0 {
+			t.Errorf("root %v: exit %d execs %v runs %v fchowns %v", tc, code, h.execs, h.runs, h.fchowns)
 		}
 		if !strings.Contains(h.stderr.String(), "no current release") {
 			t.Errorf("root %v: stderr %q", tc, h.stderr.String())
@@ -364,7 +362,7 @@ func TestABrokenReleaseHomeRefusesEveryRootStep(t *testing.T) {
 // reexecedAsRoot reports whether the harness's only exec re-ran `lens args...`
 // under sudo, and nothing else ran.
 func reexecedAsRoot(h *harness, args ...string) bool {
-	if len(h.execs) != 1 || len(h.runs) != 0 || len(h.services) != 0 || len(h.chowns) != 0 || len(h.fchowns) != 0 {
+	if len(h.execs) != 1 || len(h.runs) != 0 || len(h.services) != 0 || len(h.fchowns) != 0 {
 		return false
 	}
 	argv := h.execs[0].argv
@@ -404,11 +402,10 @@ func TestANonRootCallerLetsRootDecideTheLayout(t *testing.T) {
 		}
 	}
 
-	// The service's home (the old layout): host still runs the clone's
-	// script under sudo, as on main.
+	// The service's home (the old layout): host runs nothing, under sudo or
+	// otherwise; the clone's scripts are the service's to rewrite there.
 	h := newHarness(t, 1000, nil)
-	if code := h.Main("host", []string{"check"}); code != 0 || len(h.execs) != 1 ||
-		!strings.Contains(strings.Join(h.execs[0].argv, " "), "/opt/lens-src/scripts/host.sh check") {
+	if code := h.Main("host", []string{"check"}); code != 1 || len(h.execs) != 0 {
 		t.Errorf("old layout host: exit %d execs %v", code, h.execs)
 	}
 }
@@ -441,6 +438,9 @@ func TestEnvSetAndDump0AskAboutTheFileTheyAreGiven(t *testing.T) {
 		if got := read(t, envFile); got != "A='v'\n" {
 			t.Fatalf(".env = %q", got)
 		}
+		// The file env set wrote as root is root's, closed: it passes the
+		// T check dump0 asks of it (the fake trusts only what it is told).
+		h.trusted[envFile] = true
 		if code := h.Main("env", []string{"dump0", envFile}); code != 0 || h.stdout.String() != "A\x00v\x00" || len(h.execs) != 0 {
 			t.Fatalf("env dump0: exit %d out %q execs %v: %s", code, h.stdout.String(), h.execs, h.stderr.String())
 		}
@@ -448,10 +448,13 @@ func TestEnvSetAndDump0AskAboutTheFileTheyAreGiven(t *testing.T) {
 
 	// Root, /opt/lens a broken root home, FILE in another (old-layout)
 	// home: both run there.
+	// (Root writes only into a root-trusted folder, so the folder is one.)
 	t.Run("root beside a broken /opt/lens", func(t *testing.T) {
 		h := newHarness(t, 0, map[string]string{"A": "v"})
 		h.trusted["/opt/lens"], h.broken["/opt/lens"] = true, true
-		setThenDump(t, h, filepath.Join(t.TempDir(), ".env"))
+		dir := t.TempDir()
+		h.trusted[dir] = true
+		setThenDump(t, h, filepath.Join(dir, ".env"))
 	})
 
 	// Root, FILE in a folder of root's that holds files but is no Lens
@@ -461,7 +464,9 @@ func TestEnvSetAndDump0AskAboutTheFileTheyAreGiven(t *testing.T) {
 		h := newHarness(t, 0, map[string]string{"A": "v"})
 		h.RootHomeHoldsFiles = func(string) bool { return true }
 		h.HomeIsRoots = func(string) bool { return true }
-		setThenDump(t, h, filepath.Join(t.TempDir(), ".env"))
+		dir := t.TempDir()
+		h.trusted[dir] = true
+		setThenDump(t, h, filepath.Join(dir, ".env"))
 	})
 
 	// Root, FILE in a broken root home: refused before the file is read or

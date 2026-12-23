@@ -7,12 +7,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ElcanoTek/lens/internal/migrate"
 	"github.com/ElcanoTek/lens/internal/runner"
 )
 
@@ -20,10 +23,13 @@ type migrateHarness struct {
 	migrateDeps
 	app, state string
 	runs       []runner.Spec
-	envWrites  [][2]string
-	staged     bool
-	cleaned    bool
-	out, err   bytes.Buffer
+	// checks counts the data-in-use questions, which inUse answers.
+	checks    int
+	inUse     func(spec runner.Spec) (int, error)
+	envWrites [][2]string
+	staged    bool
+	cleaned   bool
+	out, err  bytes.Buffer
 }
 
 func newMigrateHarness(t *testing.T, env string) *migrateHarness {
@@ -46,6 +52,10 @@ func newMigrateHarness(t *testing.T, env string) *migrateHarness {
 			if user != "lens" || home != h.app {
 				t.Fatalf("runner for %s in %s", user, home)
 			}
+			if len(spec.Args) > 1 && spec.Args[0] == "internal" && spec.Args[1] == "data-in-use" {
+				h.checks++
+				return h.inUse(spec)
+			}
 			h.runs = append(h.runs, spec)
 			return 0, nil
 		},
@@ -56,6 +66,24 @@ func newMigrateHarness(t *testing.T, env string) *migrateHarness {
 			h.envWrites = append(h.envWrites, v...)
 			return nil
 		},
+		retireData: func(app, state string, stdout io.Writer) error {
+			return migrate.RetireData(app, state, uint32(os.Geteuid()), time.Now().UTC(), stdout)
+		},
+	}
+	// The service's answer, from the same code the service runs, with the
+	// defaults in this test's state directory.
+	h.inUse = func(spec runner.Spec) (int, error) {
+		why, err := migrate.DataInUse(h.app, map[string]string{
+			"LENS_ACCESS_DB": filepath.Join(h.state, "access.db"), "LENS_API_TOKEN_DB": filepath.Join(h.state, "api_tokens.db"),
+		})
+		if err != nil {
+			return 1, nil
+		}
+		if why != "" {
+			_, _ = io.WriteString(spec.Stdout, why+"\n")
+			return dataInUseExit, nil
+		}
+		return 0, nil
 	}
 	h.stdout, h.stderr = &h.out, &h.err
 	return h
@@ -107,6 +135,79 @@ func TestInternalMigrateRunsAsTheServiceAndRewritesEnvItself(t *testing.T) {
 		}
 		if fi, _ := os.Stat(h2.state); fi.Mode().Perm() != 0o700 {
 			t.Fatal("root changed an existing state directory's mode")
+		}
+	}
+}
+
+// Once the access database lives in the state directory (the service step
+// succeeded and .env names no database in data/), the legacy data folder is
+// retired into the home's root-only .lens-retired, where a later update
+// purges it; while the step fails, or .env still names it, data stays.
+func TestInternalMigrateRetiresTheLegacyDataFolder(t *testing.T) {
+	h := newMigrateHarness(t, "")
+	target := filepath.Join(h.state, "access.db")
+	if err := os.WriteFile(filepath.Join(h.app, ".env"), []byte(`LENS_ACCESS_DB="`+target+"\"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(h.app, "data"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.app, "data", "access.db"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	failing := *h
+	failing.run = func(context.Context, string, string, runner.Spec) (int, error) { return 1, nil }
+	if code := failing.migrateDeps.migrate([]string{"--app-dir", h.app, "--state-dir", h.state, "--user", "lens"}); code == 0 {
+		t.Fatal("a failed service step exited 0")
+	}
+	if _, err := os.Lstat(filepath.Join(h.app, "data", "access.db")); err != nil {
+		t.Fatalf("data was retired although the service step failed: %v", err)
+	}
+
+	if code := h.migrate(); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if _, err := os.Lstat(filepath.Join(h.app, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("data is still in the home: %v", err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(h.app, ".lens-retired", "*", "data", "access.db")); len(m) != 1 {
+		t.Fatalf("retired data: %v; stdout %s", m, h.out.String())
+	}
+	if !strings.Contains(h.out.String(), "retired "+filepath.Join(h.app, "data")) {
+		t.Errorf("stdout does not say data was retired: %s", h.out.String())
+	}
+}
+
+// Root retires data only on the service's clean "no": when the service
+// says a database resolves into data (a link in its state directory, which
+// only the service may follow), or cannot be asked, data stays and the step
+// still succeeds.
+func TestInternalMigrateKeepsDataTheServiceStillResolvesInto(t *testing.T) {
+	for name, answer := range map[string]func(runner.Spec) (int, error){
+		"in use": func(s runner.Spec) (int, error) {
+			_, _ = io.WriteString(s.Stdout, "LENS_API_TOKEN_DB resolves into data\n")
+			return dataInUseExit, nil
+		},
+		"error":       func(runner.Spec) (int, error) { return 1, nil },
+		"runner fail": func(runner.Spec) (int, error) { return 0, errors.New("timed out") },
+	} {
+		h := newMigrateHarness(t, "LENS_ACCESS_DB='/var/lib/lens/access.db'\n")
+		h.inUse = answer
+		if err := os.MkdirAll(filepath.Join(h.app, "data"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if code := h.migrate(); code != 0 {
+			t.Fatalf("%s: exit %d: %s", name, code, h.err.String())
+		}
+		if h.checks != 1 {
+			t.Fatalf("%s: the service was asked %d times", name, h.checks)
+		}
+		if _, err := os.Lstat(filepath.Join(h.app, "data")); err != nil {
+			t.Errorf("%s: data was retired: %v", name, err)
+		}
+		if !strings.Contains(h.out.String(), "kept "+filepath.Join(h.app, "data")) {
+			t.Errorf("%s: stdout does not say data was kept: %s", name, h.out.String())
 		}
 	}
 }

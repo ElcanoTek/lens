@@ -435,6 +435,26 @@ func (b *l2Box) assertMigrateCalls(t *testing.T, after string) {
 	}
 }
 
+// assertCLICopy checks the operator CLI is a copy of bin: a regular file
+// with one link (never a symlink or a hard link into the release, which
+// root would then execute from the home), 0755, with the same bytes.
+func assertCLICopy(t *testing.T, cli, bin string) {
+	t.Helper()
+	st, err := os.Lstat(cli)
+	if err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("CLI %s is not a regular file: %v %v", cli, st, err)
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); !ok || sys.Nlink != 1 {
+		t.Fatalf("CLI %s is a hard link: %v", cli, st.Sys())
+	}
+	if st.Mode().Perm() != 0o755 {
+		t.Fatalf("CLI %s mode %v, want 0755", cli, st.Mode().Perm())
+	}
+	if !bytes.Equal([]byte(readFile(t, cli)), []byte(readFile(t, bin))) {
+		t.Fatalf("CLI %s differs from %s", cli, bin)
+	}
+}
+
 func (b *l2Box) assertOn(t *testing.T, id, commit string) {
 	t.Helper()
 	if got := b.link(t, "current"); got != id {
@@ -447,8 +467,8 @@ func (b *l2Box) assertOn(t *testing.T, id, commit string) {
 	if got := strings.TrimSpace(readFile(t, filepath.Join(rel, "REVISION"))); got != commit {
 		t.Errorf("releases/%s/REVISION = %s, want %s", id, got, commit)
 	}
+	assertCLICopy(t, b.cli, filepath.Join(rel, "bin/lens"))
 	for _, pair := range [][2]string{
-		{b.cli, filepath.Join(rel, "bin/lens")},
 		{filepath.Join(b.units, "lens.service"), filepath.Join(rel, "deploy/lens-layout2.service")},
 		{b.motd, filepath.Join(rel, "deploy/motd")},
 	} {
@@ -2015,9 +2035,7 @@ func TestASwitchBackVerifiesTheReleaseItReturnsTo(t *testing.T) {
 			if r2 == r1 || b.link(t, "previous") != r1 {
 				t.Fatalf("current %q previous %q, want the new release and %q", r2, b.link(t, "previous"), r1)
 			}
-			if !bytes.Equal([]byte(readFile(t, b.cli)), []byte(readFile(t, filepath.Join(b.app, "releases", r2, "bin/lens")))) {
-				t.Error("the CLI is not the new release's")
-			}
+			assertCLICopy(t, b.cli, filepath.Join(b.app, "releases", r2, "bin/lens"))
 			log := readFile(t, b.systemctlLog)
 			if exists(filepath.Join(b.dir, "lens-active")) || strings.LastIndex(log, "start lens.service") > strings.LastIndex(log, "stop lens.service") {
 				t.Errorf("the service was not left stopped:\n%s", log)

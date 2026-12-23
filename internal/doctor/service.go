@@ -160,7 +160,7 @@ func (s *serviceDiagnosis) binary() {
 	if raw, err := readInHome(s.o.Home, ".deployed-revision", 4096); err == nil {
 		deployed = strings.TrimSpace(string(raw))
 	}
-	s.checks = append(s.checks, binaryCheck(s.ctx, s.h, s.home("bin", "lens"), deployed))
+	s.checks = append(s.checks, binaryCheck(s.ctx, s.h, s.home("bin", "lens"), deployed, s.o.NewLayout))
 }
 
 // describe names what is at a path that is not the regular file or
@@ -179,22 +179,30 @@ func describe(fi FileInfo) string {
 	return "a file"
 }
 
+// oldLayoutEnvFix is the remedy for a .env the service cannot fix itself on
+// the old layout. lens env edit runs only on the new layout (it refuses an
+// old-layout home and prints the migration procedure), and migration's
+// step 6 carries .env, one root wrote included, into a root-owned file,
+// mode 0640 in the service's group.
+const oldLayoutEnvFix = "this box is on the old layout, where lens env edit no longer runs: " +
+	"migrate it (lens migrate-layout --help), which carries .env into a root-owned file, mode 0640 in the service's group"
+
 // envPermissions is the old layout's ownership and mode check: there the
 // service owns .env, mode 0600 (or 0640). On the new layout root checks its
 // own file (rootConfigFile). Each remedy is one that works for the file as
 // it is: the service account can chmod only a file it owns, so a .env
-// another account owns (root, after an edit as root) is put back by sudo
-// lens env edit, which restores the service's ownership and mode 0600.
+// another account owns (root, after an edit as root) is fixed by migrating
+// the box (oldLayoutEnvFix).
 func (s *serviceDiagnosis) envPermissions() {
 	fi, err := s.h.Lstat(s.home(".env"))
 	switch {
 	case err != nil:
-		s.add("env-permissions", false, "", ".env is missing; run bootstrap or restore .env", false)
+		s.add("env-permissions", false, "", ".env is missing; restore it as the service account, or "+oldLayoutEnvFix, false)
 	case fi.Mode&fs.ModeType != 0:
 		s.add("env-permissions", false, "", ".env is "+describe(fi)+", not a regular file; doctor does not follow it. Replace it with the real file", false)
 	case fi.UID != s.uid:
 		s.add("env-permissions", false, "", fmt.Sprintf(".env belongs to uid %d, not the service account's (uid %d), "+
-			"so the service cannot fix it; sudo lens env edit puts the service's ownership and mode 0600 back", fi.UID, s.uid), false)
+			"so the service cannot fix it; %s", fi.UID, s.uid, oldLayoutEnvFix), false)
 	default:
 		perm := fi.Mode.Perm()
 		problem := "the service account cannot read and update it"
@@ -210,14 +218,15 @@ func (s *serviceDiagnosis) envPermissions() {
 // cannot read here, a job cannot either.
 func (s *serviceDiagnosis) configuration() *envReport {
 	raw, err := readInHome(s.o.Home, ".env", maxConfigBytes)
-	remedy := "sudo lens env edit puts ownership back. " +
-		"Jobs run as the service user and load .env themselves; a root-owned 0600 file crashes every run."
+	remedy := "jobs run as the service user and load .env themselves, so every run fails; " + oldLayoutEnvFix
+	restore, fix := "migrate the box: lens migrate-layout --help", "Fix it as the account that owns it; on the old layout lens env edit no longer runs"
 	if s.o.NewLayout {
 		remedy = "sudo lens env edit rewrites it root-owned, mode 0640 in the service's group, which the service reads."
+		restore, fix = "sudo lens env edit", "Fix it with sudo lens env edit"
 	}
 	if err != nil {
 		s.add("env-readable", false, "", "the service cannot read .env ("+reason(err)+"); "+remedy, false)
-		s.add("configuration", false, "", "Cannot read configuration; restore .env (sudo lens env edit)", false)
+		s.add("configuration", false, "", "Cannot read configuration; restore .env ("+restore+")", false)
 		return nil
 	}
 	s.add("env-readable", true, "the service can read .env", "", false)
@@ -226,11 +235,11 @@ func (s *serviceDiagnosis) configuration() *envReport {
 	env, err := inspectEnvBytes(raw)
 	if err != nil {
 		s.add("configuration", false, "", "the service reads .env but cannot parse it ("+reason(err)+
-			"); every job fails to load it. Fix it with sudo lens env edit", false)
+			"); every job fails to load it. "+fix, false)
 		return nil
 	}
 	good := len(env.Missing) == 0 && env.KeyOK && env.ModeOK && env.SessionOK
-	r := "lens env edit: check auth mode, signing key, session secret and required credentials"
+	r := whenMigrated(s.o.NewLayout, "sudo lens env edit") + ": check auth mode, signing key, session secret and required credentials"
 	if len(env.Missing) > 0 {
 		r += "; missing: " + strings.Join(env.Missing, ", ")
 	}
@@ -285,7 +294,7 @@ func (s *serviceDiagnosis) pythonLeftovers() {
 	}
 	s.add("python-venv", len(found) == 0, "no retired Python virtualenv",
 		"Retired Python virtualenv still present ("+strings.Join(found, ", ")+
-			" in the Lens home); the next successful lens update or lens rebuild removes it", true)
+			" in the Lens home); the next successful "+whenMigrated(s.o.NewLayout, "lens update or lens rebuild")+" removes it", true)
 }
 
 // authDatabases checks the SQLite files under /var/lib/lens that outlive
@@ -310,7 +319,7 @@ func (s *serviceDiagnosis) authDatabases(env *envReport) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && central:
 		s.add("access-db", false, "",
-			"Central-auth access database missing; lens update (migrate-access-db) creates it", false)
+			"Central-auth access database missing; "+whenMigrated(s.o.NewLayout, "lens update")+" (migrate-access-db) creates it", false)
 	case errors.Is(err, fs.ErrNotExist):
 		s.add("access-db", true, "not used (elcano mode)", "", false)
 	case err != nil:
@@ -396,12 +405,12 @@ func (s *serviceDiagnosis) disk() {
 // root under /tmp that breaks every later call, so it is not started.
 func (s *serviceDiagnosis) podman() {
 	if !s.h.LookPath("podman") {
-		s.add("podman", false, "", "Optional container scraping unavailable; install Podman with bootstrap", true)
+		s.add("podman", false, "", "Optional container scraping unavailable; install Podman with "+whenMigrated(s.o.NewLayout, "bootstrap"), true)
 		return
 	}
 	if s.o.RuntimeDir == "" {
 		s.add("podman", false, "", "The service has no runtime directory (/run/user/"+strconv.Itoa(s.uid)+
-			"), so Podman cannot run for it; lens update enables lingering for the service account", true)
+			"), so Podman cannot run for it; "+whenMigrated(s.o.NewLayout, "lens update")+" enables lingering for the service account", true)
 		return
 	}
 	podman := func(timeout time.Duration, args ...string) int {
@@ -410,7 +419,7 @@ func (s *serviceDiagnosis) podman() {
 	}
 	works := podman(20*time.Second, "info") == 0
 	s.add("podman", works, "service-user rootless Podman works",
-		"Check subuid/subgid, lingering and the service user's Podman; rerun bootstrap", true)
+		"Check subuid/subgid, lingering and the service user's Podman; rerun "+whenMigrated(s.o.NewLayout, "bootstrap"), true)
 	if !works {
 		return
 	}
@@ -424,7 +433,7 @@ func (s *serviceDiagnosis) podman() {
 	}
 	s.add("chrome-image", podman(defaultCommandTimeout, "image", "exists", image) == 0,
 		image+" present",
-		image+" is not pre-pulled; the first deep scrape downloads it (~1 GB). lens update pre-pulls it", true)
+		image+" is not pre-pulled; the first deep scrape downloads it (~1 GB). "+whenMigrated(s.o.NewLayout, "lens update")+" pre-pulls it", true)
 	s.firecrawlLeftovers()
 }
 

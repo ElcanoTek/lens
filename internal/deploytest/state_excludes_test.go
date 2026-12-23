@@ -17,15 +17,6 @@ func gitEnv(home string) opt {
 		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
 }
 
-func gitRun(t *testing.T, home, dir string, args ...string) string {
-	t.Helper()
-	r := runCmd(t, append([]string{"git", "-C", dir}, args...), gitEnv(home))
-	if r.code != 0 {
-		t.Fatalf("git %v: %+v", args, r)
-	}
-	return r.stdout
-}
-
 // LENS_STATE_EXCLUDES names instance data, never release files: every file
 // git tracks at the repository root must survive a copy through it, while the
 // instance data the deploy scripts protect stays out.
@@ -50,7 +41,9 @@ func TestStateExclusionsKeepEveryTrackedFile(t *testing.T) {
 	for _, name := range tracked {
 		write(t, filepath.Join(src, name), "release", 0o644)
 	}
-	state := append([]string{".env.local", ".env.bak", "site_analysis.log", "input.csv", "output.csv"}, instanceState...)
+	state := []string{".env.local", ".env.bak", "site_analysis.log", "input.csv", "output.csv",
+		".env", ".env.shared", "config.json", "managed-files/results.csv", "data/access.db",
+		".local/podman", ".config/containers", "progress.json"}
 	for _, name := range state {
 		write(t, filepath.Join(src, name), "operator-owned", 0o644)
 	}
@@ -66,46 +59,6 @@ func TestStateExclusionsKeepEveryTrackedFile(t *testing.T) {
 	for _, name := range state {
 		if exists(filepath.Join(dst, name)) {
 			t.Errorf("LENS_STATE_EXCLUDES copies instance data %s", name)
-		}
-	}
-}
-
-// bootstrap.sh run from a checkout other than $INSTALL_SRC_DIR seeds that
-// directory by copying the tree and its .git. The seeded checkout must be
-// clean, or `lens update` refuses it for "local changes"; and the source
-// checkout's own instance data (its .env, config.json, uploads) stays behind.
-func TestBootstrapSeedsACleanCheckoutFromAnotherCheckout(t *testing.T) {
-	requireTools(t, "git", "rsync")
-	home, src, dst := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "lens-src")
-	tree(t, src, map[string]string{
-		".gitignore":           ".env\n.env.*\n!.env.example\nconfig.json\nmanaged-files/\n",
-		".env.example":         "OPENROUTER_API_KEY=\n",
-		"config.json.example":  "{}\n",
-		"go.mod":               "module example\n",
-		"scripts/bootstrap.sh": "#!/bin/sh\n",
-	})
-	gitRun(t, home, src, "init", "-q", "-b", "main")
-	gitRun(t, home, src, "add", "-A")
-	gitRun(t, home, src, "commit", "-q", "-m", "release")
-	tree(t, src, map[string]string{
-		".env": "OPENROUTER_API_KEY=sk-dev", ".env.local": "dev", "config.json": "{\"dev\": 1}",
-		"managed-files/results.csv": "dev",
-	})
-
-	seed := between(t, read(t, "scripts/bootstrap.sh"), `if [[ "$NEW_LAYOUT" != 1 ]] && [[ ! -d "$INSTALL_SRC_DIR/.git"`, `step "3/7`)
-	r := runCmd(t, []string{bashPath(t), "-euc", `source "$1"; die() { echo "DIE $*" >&2; exit 1; }
-SRC_DIR="$2" INSTALL_SRC_DIR="$3" PINNED_SRC_CHECKOUT=0 FROM_SOURCE=0 NEW_LAYOUT=0
-` + seed, "test", lib(t), src, dst}, gitEnv(home))
-	if r.code != 0 {
-		t.Fatalf("seed: %+v", r)
-	}
-	// update.sh's own guard: [[ -z "$(git status --porcelain)" ]].
-	if st := gitRun(t, home, dst, "status", "--porcelain"); st != "" {
-		t.Errorf("seeded checkout has local changes, so lens update would refuse it:\n%s", st)
-	}
-	for _, name := range []string{".env", ".env.local", "config.json", "managed-files"} {
-		if exists(filepath.Join(dst, name)) {
-			t.Errorf("seeding copied the source checkout's %s", name)
 		}
 	}
 }

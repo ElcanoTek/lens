@@ -128,7 +128,6 @@ func TestBootstrapSharesUpdatesRootPathRules(t *testing.T) {
 		`APP_USER="${APP_USER:-${LENS_APP_USER:-lens}}"`,
 		`APP_DIR="$(lens_clean_dir "$APP_DIR")"`,
 		`INSTALL_SRC_DIR="$(lens_clean_dir "$INSTALL_SRC_DIR")"`,
-		`scripts/version.sh" --repo "$SRC_DIR" released-at HEAD`,
 		`scripts/version.sh" --repo "$INSTALL_SRC_DIR" describe`,
 	} {
 		if !strings.Contains(src, want) {
@@ -384,7 +383,13 @@ func TestVersionScriptRepoOption(t *testing.T) {
 // read as "no tag": that would build from source and skip the release's
 // signature check.
 func TestReleasedAtFailuresStopTheDeploy(t *testing.T) {
-	for _, script := range []string{"scripts/update.sh", "scripts/bootstrap.sh"} {
+	// bootstrap.sh no longer reads it: its target is --tag, the latest
+	// release, or with --from-source origin's default branch, never what the
+	// root-only clone's HEAD happens to be.
+	if strings.Contains(read(t, "scripts/bootstrap.sh"), "released-at") {
+		t.Error("bootstrap.sh reads released-at again: check it stops on failure, as update.sh does")
+	}
+	for _, script := range []string{"scripts/update.sh"} {
 		n := 0
 		for i, line := range strings.Split(read(t, script), "\n") {
 			code := strings.TrimSpace(line)
@@ -402,8 +407,8 @@ func TestReleasedAtFailuresStopTheDeploy(t *testing.T) {
 	}
 }
 
-// Bootstrap reads the checkout's release tag before its dnf step, so on a
-// host without git it installs git first rather than failing there.
+// Bootstrap clones before its dnf step, so on a host without git it installs
+// git first rather than failing there.
 func TestLensEnsureGit(t *testing.T) {
 	realGit, err := exec.LookPath("git")
 	if err != nil {
@@ -450,9 +455,9 @@ func TestLensEnsureGit(t *testing.T) {
 		})
 	}
 	src := read(t, "scripts/bootstrap.sh")
-	ensure, tag := strings.Index(src, "lens_ensure_git || die"), strings.Index(src, "released-at HEAD")
-	if ensure < 0 || tag < 0 || ensure > tag {
-		t.Fatal("bootstrap.sh must run lens_ensure_git before it reads the release tag")
+	ensure, clone := strings.Index(src, "lens_ensure_git || die"), strings.Index(src, "command git clone")
+	if ensure < 0 || clone < 0 || ensure > clone {
+		t.Fatal("bootstrap.sh must run lens_ensure_git before it clones")
 	}
 }
 

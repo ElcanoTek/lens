@@ -64,11 +64,12 @@ curl -fsSL https://raw.githubusercontent.com/ElcanoTek/lens/main/install.sh | su
 The installer function is parsed in full before it runs. In a root SSH shell, use `bash`
 instead of `sudo bash`. `install.sh` refuses to replace an existing checkout:
 use `lens update` for upgrades, or `/opt/lens-src/scripts/bootstrap.sh` to
-reconfigure. For a reviewed/pinned install, clone the repository, check out the
-desired release tag (or commit), inspect its scripts and run
-`sudo bash scripts/bootstrap.sh` (a tagged checkout verifies and installs that
-tag's signed release binary; a detached untagged commit or `--from-source`
-builds that commit from source).
+reconfigure. For a reviewed install, clone the repository, inspect its
+scripts and run `sudo bash scripts/bootstrap.sh --tag vYYYY.MM.DD.N` (or
+`--from-source` to build origin's default branch). Bootstrap always installs
+from its own fresh root-only clone, never from the checkout it was started
+in, so the checkout's own HEAD does not pick the release: `--tag` does, else
+the latest release.
 
 The installer prompts for:
 
@@ -127,7 +128,7 @@ Seven steps, in order:
 1. **`dnf install`** — `git curl jq rsync openssl util-linux
    ca-certificates`, plus `chromium chromedriver` (unless `SKIP_CHROME`),
    `podman` (unless `SKIP_DEEP`), and `golang make` only when `--from-source`
-   (`LENS_FROM_SOURCE=1`) or an untagged commit is being built from source. In
+   (`LENS_FROM_SOURCE=1`) is used. In
    default signed-release mode no Go toolchain or `make` is installed on the
    box. Then, when `cockpit-ws` is installed, it removes Cockpit with
    `dnf -y remove 'cockpit*'`: the Vultr Fedora image ships Cockpit's
@@ -144,45 +145,42 @@ Seven steps, in order:
    again if `sshd -t` rejects it, and never fails the install. It also skips
    when `sshd -T` shows public-key login off.
    `LENS_KEEP_SSH_PASSWORDS=1` skips it.
-2. **User, directory and source** — creates the `lens` *system* user with home
-   `/opt/lens` and shell `/usr/sbin/nologin`. Then the rootless-podman
-   prerequisites: subuid/subgid ranges `200000-265535` (system users get none
-   by default, and without them image unpacking fails), `loginctl
-   enable-linger lens` so `/run/user/<uid>` survives without a login session,
-   `podman system migrate` to clear any stale pause process, and a pre-pull of
-   the Chrome image so the first deep crawl doesn't stall on a large
-   download. Finally it seeds `/opt/lens-src` (keeping `.git`) and rsyncs it to
-   `/opt/lens` with `--delete`, preserving `.git`, `.env*` (but not the
-   tracked `.env.example`, which ships with the release), `config.json`,
-   `managed-files`, the legacy `data` directory during migration, a
-   Python-era `.venv`, CLI run files, and podman's `.local`/`.config`/`.cache`.
-3. **Release binary (or `--from-source` build)** — by default, downloads and
-   verifies the latest keyless Sigstore OIDC signed release binary
-   (`lens_release_verify_manifest` + `lens_release_fetch` using the `cosign`
-   pinned in `scripts/cosign.lock` and cached under `/var/cache/lens-cosign`)
-   and installs it to `/opt/lens/bin/lens` without needing Go or `make`. When
-   `--from-source` (`LENS_FROM_SOURCE=1`) or an untagged commit is used,
-   `make build` in `/opt/lens` emits `/opt/lens/bin/lens`, stamped with the
-   checkout's commit (`scripts/lib/deploy.sh`, `lens_build`), using
-   `GOTOOLCHAIN=auto`, `GOENV=off`, and `/var/cache/lens-build`. The binary is
-   static (`CGO_ENABLED=0`) and carries the dashboard assets and taxonomy.
-   `bin/` is owned by root: root runs this binary for every operator command,
-   so the service account must not be able to rewrite it.
-4. **Configuration and state** — writes `.env` with `lens env set` (values
-   travel through the environment, never argv), owned `lens:lens`, mode
-   `0600`, then creates `/var/lib/lens` and atomically migrates the legacy
-   `/opt/lens/data/access.db` when present (`lens migrate-access-db`). A
-   custom `LENS_ACCESS_DB` is never moved or rewritten.
-5. **Unit and CLI** — installs `lens.service` and installs `/usr/local/bin/lens`
-   as a root-owned copy of the binary (replacing the copied bash script a
-   Python release installed there). It is a copy, not a link into `/opt/lens`,
-   because that tree belongs to the service user and root runs the CLI.
-6. **Start** — enables and starts the service, polls
-   `http://127.0.0.1:8808/health` for up to 15 s and, if Lens never becomes
-   ready, stops it and fails the installation. Once it is ready, a Python-era
-   `.venv` left in `/opt/lens` is removed.
+2. **User** — creates the `lens` *system* user with home `/opt/lens` and
+   shell `/usr/sbin/nologin`. Before that (step 0) bootstrap makes its
+   root-only clone `/opt/lens-src` (`git clone` as root, 0700; an existing one
+   is reused only when it is root-only all the way down and clean) and
+   re-runs that clone's own `bootstrap.sh`.
+3. **Release** — by default, downloads and verifies the latest keyless
+   Sigstore OIDC signed release binary (`lens_release_verify_manifest` +
+   `lens_release_fetch`, with the `cosign` pinned in `scripts/cosign.lock` and
+   cached under `/var/cache/lens-cosign`) without needing Go or `make`; with
+   `--from-source` (`LENS_FROM_SOURCE=1`) it builds origin's default branch
+   in a root-only folder (`lens_build`: `GOTOOLCHAIN=auto`, `GOENV=off`,
+   `/var/cache/lens-build`). The binary is static (`CGO_ENABLED=0`) and
+   carries the dashboard assets and taxonomy. It is sealed with the clone's
+   `scripts/` and `deploy/` into `releases/<id>`; on a fresh box the whole
+   home is built in a root-only `/opt/.lens-new-XXXXXX` and renamed to
+   `/opt/lens`.
+4. **Configuration** — writes `.env` with `lens env set` (values travel
+   through the environment, never argv), `root:lens 0640`, by rename, and
+   makes the service's folders (`managed-files`, `.local`, `.config`,
+   `.cache`) empty and the service's when missing.
+5. **Rootless podman** — as the service, through the runner: subuid/subgid
+   ranges `200000-265535` (root edits `/etc/subuid` and `/etc/subgid`),
+   `loginctl enable-linger lens` so `/run/user/<uid>` survives without a
+   login session, `podman system migrate` and a pre-pull of the Chrome image
+   so the first deep crawl doesn't stall (unless `SKIP_DEEP`).
+6. **Start** — switches to the release (`lens_l2_activate`, as an update
+   does): the access database is migrated to `/var/lib/lens` as the service
+   (a custom `LENS_ACCESS_DB` is never moved or rewritten), the unit
+   (`/usr/local/lib/systemd/system/lens.service`), `/usr/local/bin/lens` (a
+   root-owned copy of the binary) and `/etc/motd` are installed from the
+   release, and the service is started and must answer
+   `http://127.0.0.1:8808/health`. On a re-run a new release that does not
+   answer is switched away from. Then older releases and retired trees older
+   than 14 days are pruned.
 7. **TLS** — optionally installs Caddy, opens http/https in firewalld and
-   waits up to 45 s for TLS. Finally it installs `deploy/motd` to `/etc/motd`.
+   waits up to 45 s for TLS.
 
 Given a public hostname (step 4), bootstrap also names the box after it, so
 prompts stop reading `root@vultr`. It renames only when the current static
@@ -205,22 +203,22 @@ again to fill missing configuration; use `lens env edit` to change existing valu
 ## Layout and identity
 
 ```
-/opt/lens-src/          git checkout — the only place `lens update` fetches into
-/opt/lens/              runtime install and Lens home (owned by lens:lens)
-  ├── bin/lens          the release: one static binary (owned by root)
-  ├── .deployed-revision   commit the running release was built from
-  ├── .env              secrets, 0600 lens:lens
-  ├── managed-files/
+/opt/lens-src/          root-only git clone (0700): the only place updates fetch into
+/opt/lens/              the Lens home, root's (0755); see "The new layout" below
+  ├── releases/<id>/    sealed releases: bin/lens scripts/ deploy/ REVISION MANIFEST
+  ├── current, previous links to releases/<id>; bin -> current/bin
+  ├── .env              secrets, root:lens 0640 (written by root, by rename)
+  ├── config.json       root:lens 0640
+  ├── managed-files/    the service's
   │   ├── inputs/       uploaded CSV/XLSX lists
   │   ├── outputs/      per-job output.csv, progress.json, .log, plus _jobs.json
   │   └── spool/        lens submit hand-off (0700)
-  ├── .local/ .config/ .cache/   rootless podman storage (holds the pulled images)
-  └── (release tree, rsynced from /opt/lens-src; the binary needs none of it)
+  └── .local/ .config/ .cache/   the service's rootless podman storage (holds the pulled images)
 /var/lib/lens/          persistent application state (owned by lens:lens, 0750)
   ├── access.db         central allowlist, hashed sessions and revocation state, 0600
   └── api_tokens.db     API token hashes and the download-link key (once minted)
 /var/cache/lens-build/  root-owned Go module/build cache and toolchain (disposable)
-/etc/systemd/system/lens.service
+/usr/local/lib/systemd/system/lens.service   the current release's deploy/lens-layout2.service
 /usr/local/bin/lens                     operator CLI: root-owned copy of bin/lens
 /etc/caddy/Caddyfile.d/lens.caddyfile   (optional; or conf.d/lens.caddy)
 /etc/motd
@@ -479,10 +477,12 @@ contacting the site from this host.
 
 Bootstrap and every update install `/usr/local/bin/lens` as a root-owned copy
 of the release binary, so the operator CLI and the service are always the same
-build (`lens --version` prints it). It is never a link into `/opt/lens`: that
-tree belongs to the service user, and root runs the CLI.
-Commands that need root re-run themselves under `sudo`; `lens token`,
-`lens access` and the second half of `lens submit` re-run as the service user.
+build (`lens --version` prints it). It is never a link into `/opt/lens`:
+root runs the CLI, so nothing in the Lens home may change what it runs.
+Commands that need root re-run themselves under `sudo`. `lens token`,
+`lens access` and `lens submit` re-run as root as well, and root runs their
+service half as `lens` through the service runner, on the new layout only
+(below); on any other home they run only as the `lens` account itself.
 An operator needs sudo rights but not a root shell. `lens --help` lists every
 command.
 
@@ -491,8 +491,8 @@ command.
 A box whose `/opt/lens` passes the root-trusted check (`lens internal
 check-trusted /opt/lens`: every component from `/` root's, closed to group and
 others, no ACL) and holds release folders (a `current` link whose
-`bin/lens` exists) is on the new layout (a root-owned but empty `/opt/lens`,
-made by hand or a mounted volume, takes the old path, as a missing one does):
+`bin/lens` exists) is on the new layout, the only one this release installs,
+updates or acts on as root:
 
 ```
 /opt/lens/                    root:root 0755   the Lens home and WorkingDirectory
@@ -500,11 +500,14 @@ made by hand or a mounted volume, takes the old path, as a missing one does):
   current, previous           root symlinks    -> releases/<id>, replaced by rename
   bin                         root symlink     -> current/bin (the unit keeps /opt/lens/bin/lens)
   .env  .env.shared config.json  root:lens 0640  written only by root, by rename
-  .lens-retired/              root:root 0700   releases that no longer verified, kept for a look
+  .lens-retired/              root:root 0700   releases that no longer verified, and the retired data/
+                                               (purged after 14 days, below)
   managed-files/ .local/ .config/ .cache/  lens:lens  the service's
 /opt/lens-src/                root:root 0700   root-only git clone
 /usr/local/lib/systemd/system/lens.service     the current release's deploy/lens-layout2.service
 /usr/local/bin/lens, /etc/motd                 copies from the current release
+/opt/.lens-retired/           root:root 0700   what migration and bootstrap retired (purged after 14 days)
+/var/lib/lens/                lens:lens        the access and API-token databases (the service's)
 ```
 
 `<id>` is the release tag, or `src-<sha12>-<utc>` for a source build. A release
@@ -608,7 +611,8 @@ On such a box:
   that `lens internal migrate-access-db` runs is not root and acts on nothing
   of root's.
 - `lens submit` by an operator who is not root re-runs under sudo before it
-  looks at a root-owned home, as the other operator commands do. The clone's own `HEAD` never
+  looks at a root-owned home, as the other operator commands do.
+- The clone's own `HEAD` never
   picks the target: it is `--tag`, else the latest release, or with
   `--from-source` the tip of origin's default branch. A fresh install builds
   the home in a root-only `/opt/.lens-new-XXXXXX` and renames it to
@@ -664,21 +668,30 @@ missing or dangling `current`, or one not written exactly as
 `releases/<id>`: a trailing slash or an absolute path reaches the same files
 but the switch, the switch back and pruning cannot read it), is neither:
 `lens update` and bootstrap stop before changing anything in it, since the
-old path would hand the tree to the service.
+old layout's steps are gone and nothing may act on it as root.
 Whenever such a home holds files, every `lens` command that acts on the home as root
 (`update`, `rebuild`, `rollback`, `host`, `env`, `config`, `submit`, `token`,
 `access`, `migrate-access-db`, and root's `run` and `manage`) refuses too,
-rather than taking the old path.
+rather than act on it.
 Fix the path's permissions. So is a root-owned `/opt/lens` that holds files but no release at all
-(an install that stopped part way; an empty one, or one with only
-`lost+found`, takes the old path): move it aside and re-run bootstrap.
+(an install that stopped part way): move it aside and re-run bootstrap. An
+empty one (or one with only `lost+found`) is refused by `lens update`;
+bootstrap installs only where `/opt/lens` does not exist yet, so remove it
+first.
 Bootstrap itself never leaves that state, since it builds a fresh home beside
 `/opt/lens` and renames it into place.
 
 `lens token` and `lens access` refuse a service account that is root
 (`LENS_APP_USER=root`, which the sudo re-run carries), as the runner does.
 
-Every other box keeps the behaviour described above.
+On any other home (the old layout, where the `lens` account owns
+`/opt/lens`, or a home that is not installed) no root command acts:
+`lens update`, `rebuild`, `rollback`, `host`, `env show` and `env edit` stop
+before running anything and, on an old-layout home, print the migration
+procedure ([Migrating a box to the new layout](#migrating-a-box-to-the-new-layout));
+`lens env set` as root writes only into a root-trusted folder; and
+`lens token`, `lens access` and `lens submit` run only as the `lens` account
+itself (never handed to it with `runuser` or `sudo -u` from root).
 
 | Command | What it does |
 |---|---|
@@ -689,16 +702,16 @@ Every other box keeps the behaviour described above.
 | `lens logs` | `journalctl -fu lens.service` |
 | `lens logs [args…]` | Passes arguments straight to journalctl, e.g. `lens logs -n 200 --since -1h` |
 | `lens update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade] [--from-source]` | Fetch, verify and stage the signed release binary (or build from source with `--from-source`), restart, health check; restore the previous release on failure |
-| `lens rollback` | New layout only: switch back to the previous release folder, restart, health check |
-| `lens config edit` | New layout only: edit `config.json` as a copy, written back `root:lens 0640` |
+| `lens rollback` | Switch back to the previous release folder, restart, health check |
+| `lens config edit` | Edit `config.json` as a copy, written back `root:lens 0640` |
 | `lens doctor [--json] [--strict] [--public-url https://HOST]` | Read-only diagnostics; exit 1 on failures (also warnings with `--strict`) |
 | `lens host check` | Refresh DNF metadata and show package updates |
 | `lens host update [--yes]` | Upgrade packages from enabled DNF repositories |
 | `lens host tools [--yes]` | Install/update distro Node, npm and Go |
 | `lens host upgrade [--yes]` | Download latest stable Fedora release upgrade; print offline reboot command |
-| `lens rebuild [--from-source]` | Re-stage and restart the *current* checkout without fetching (verifies the signed release when `HEAD` is on a retained release tag; pass `--from-source` for pruned tags or explicit source builds). |
+| `lens rebuild [--from-source]` | Re-stage and restart the *current* release's commit without fetching (verifies the signed release when that commit is a retained release tag; pass `--from-source` for pruned tags or explicit source builds). |
 | `lens env [show]` | Print `/opt/lens/.env` with anything matching `TOKEN\|KEY\|SECRET\|PASSWORD\|PUBKEY` redacted |
-| `lens env edit [FILE]` | Open `/opt/lens/.env` (or, with release folders, `FILE`: `/opt/lens/.env.shared`) in `$EDITOR` (default `vi`); follow with `lens restart` |
+| `lens env edit [FILE]` | Edit a copy of `/opt/lens/.env` (or `FILE`: `/opt/lens/.env.shared`) in `$EDITOR` (default `vi`), written back by rename; follow with `lens restart` |
 | `lens submit FILE [options]` | Queue a dashboard run from a file on the host (see below) |
 | `lens access grant\|revoke <email>`, `lens access list` | Central-auth allowlist on this instance |
 | `lens token create\|list\|revoke` | API tokens (see below) |
@@ -733,9 +746,9 @@ long to wait for the service, default 30). It prints the job id once the
 service has queued it.
 
 The hand-off goes through `/opt/lens/managed-files/spool/` (mode 0700, owned by
-the service user): the CLI copies the file in as root, then validation and the
-request run as the service user. On the new layout (above) root never
-copies the file: the CLI reads it as the account that ran `sudo lens submit`
+the service user), and root never touches the file or the spool. Off the new
+layout only the `lens` account itself submits, writing its own spool entry.
+On the new layout (above) the CLI reads the file as the account that ran `sudo lens submit`
 (by any path to the binary, `sudo ./bin/lens submit` included; root from a root
 shell such as `sudo -i`; refused when it cannot tell which), the path as typed
 (`missing/../sites.csv` is refused, not read as `sites.csv`), refusing FUSE mounts, paths into
@@ -764,33 +777,19 @@ is in [API.md](API.md).
 
 ## Updating and rolling back
 
-On a box on the old layout (`/opt/lens` owned by the `lens` account) `lens
-update` stops before any step, changes nothing, and prints the out-of-band
-migration ([below](#migrating-a-box-to-the-new-layout)): every release from
-the layout-2 marker on installs only into release folders. Bootstrap does the
-same on an old install.
+`lens update` runs the current release's `scripts/update.sh` (see
+[The new layout](#the-new-layout-root-owned-optlens-with-release-folders) for
+how it stages and switches):
 
-`lens update` runs `scripts/update.sh`, which is deliberately staged so a bad
-build cannot take down a working install:
-
-1. **Fetch.** By default (signed-release mode), resolves the latest published
-   `vYYYY.MM.DD.N` release tag (or `--tag vYYYY.MM.DD.N`), fetches tags with
-   `git fetch --force --tags origin`, verifies the signed `release.json` and
-   `SHA256SUMS` manifest before checking out the tag, prints the incoming
-   commits and asks for confirmation. (When `--from-source` / `LENS_FROM_SOURCE=1`
-   is passed, it instead runs `git fetch origin` and fast-forwards the target
-   branch — the checked-out branch, or `LENS_UPDATE_BRANCH`.) Already up to date
-   exits 0 only if the deployed revision stamp also matches — a failed previous
-   deployment can be retried normally. Local source changes abort before
-   deployment. If the update changed `update.sh` or `scripts/lib/deploy.sh`, the
-   script re-execs the new copy in rebuild-only mode, because bash is still
-   holding the old inode.
-2. **Heal.** Ensure `AUTH_SIGNING_PUBKEY` is present (prompting when
-   interactive) — without it every request redirects in a loop. Then ensure
-   the rootless-podman prerequisites and the pre-pulled Chrome image, which
-   fixes hosts bootstrapped before deep-scrape support existed. Then, when
-   `/etc/caddy/Caddyfile` exists and Caddy is installed, apply bootstrap's
-   Caddy global options (`admin off`, HTTP/1.1 + HTTP/2 only; see
+1. **Fetch.** By default (signed-release mode) it resolves the latest
+   published `vYYYY.MM.DD.N` release tag (or `--tag vYYYY.MM.DD.N`), fetches
+   tags into the root-only clone, verifies the signed `release.json` and
+   `SHA256SUMS` before checking out the tag, prints the incoming commits and
+   asks for confirmation. With `--from-source` / `LENS_FROM_SOURCE=1` it
+   follows origin's default branch (or `LENS_UPDATE_BRANCH`) instead. "Already
+   up to date" needs the current release to be the target.
+2. **Caddy.** When `/etc/caddy/Caddyfile` exists and Caddy is installed, apply
+   bootstrap's Caddy global options (`admin off`, HTTP/1.1 + HTTP/2 only; see
    [Caddy](#caddy-recommended-and-what-bootstrap-installs)). The options are
    added to a copy beside the Caddyfile; only when that changes anything is
    the copy validated, renamed over the Caddyfile and a running Caddy
@@ -801,101 +800,113 @@ build cannot take down a working install:
    between the rename and a Caddy seen running puts the previous file back,
    so the retry applies it again (`LENS_UPDATE_SKIP_CADDY=1` skips this
    step).
-3. **Stage.** By default, verify the release's keyless Sigstore OIDC bundle
-   (`release.json` and `SHA256SUMS`) with the `cosign` binary pinned in
-   `scripts/cosign.lock`, download and verify `lens-linux-${arch}`, and stage
-   the release tree into `/opt/lens.staging.XXXXXX` without requiring Go or
-   `make` on the host. (When `--from-source` / `LENS_FROM_SOURCE=1` is passed,
-   install `golang` and `make` from dnf if either is missing and run `make build`
-   in `/opt/lens.staging.XXXXXX` with `GOTOOLCHAIN=auto` and
-   `/var/cache/lens-build`.) The staged `bin/lens --version` must report the
-   target commit.
-   Staging next to `$APP_DIR` rather than in `/tmp` is deliberate: a tree
-   staged under `/tmp` keeps its SELinux `tmp_t` label across a move and
-   systemd then refuses to exec it (203/EXEC). A failed verification, download
-   or build dies here with the live install untouched.
-4. **Swap.** Snapshot the deployed release under `/opt/lens.rollback.XXXXXX`
-   — the release tree with its `bin/lens`, a Python-era `.venv` if there is
-   one, the unit and the operator CLI — then stop the service, migrate a
-   legacy access database to `/var/lib/lens` (`lens migrate-access-db`, run
-   from the staged binary), and rsync the staged tree over `$APP_DIR`
-   (preserving `.git`, `.venv`, `.env*` other than the tracked `.env.example`,
-   `config.json`, `managed-files`,
-   legacy `data`, podman's caches and CLI run files). `restorecon` the new
-   `bin/`, reinstall the unit, install `/usr/local/bin/lens` as a root-owned copy of the new binary,
-   retire the old Firecrawl stack if present (see below), refresh `/etc/motd`,
-   then restart.
-5. **Verify.** Poll `/health` with bounded requests. On success write
-   `.deployed-revision` and remove a leftover Python `.venv` / `.venv.old`.
-   On any failure after stopping, automatically restore the snapshot (code,
-   binary, venv if any, unit and CLI) and probe readiness again. The command
-   still exits non-zero, even if recovery succeeds.
-   After a successful update only the newest two `/opt/lens.rollback.*`
-   snapshots are kept (`LENS_KEEP_ROLLBACKS` changes the count); a failed
-   update prunes nothing. Snapshots exclude instance data and do not replace
-   backups. Power loss/SIGKILL requires manual recovery.
+3. **Stage.** Verify the release's keyless Sigstore bundle with the `cosign`
+   pinned in `scripts/cosign.lock` and download `lens-linux-${arch}` into a
+   root-only folder (no Go needed), or with `--from-source` build in a
+   root-only `releases/.build-XXXXXX` (installing `golang` and `make` from
+   dnf when missing, `GOTOOLCHAIN=auto`, `/var/cache/lens-build`). The release
+   is sealed into `releases/<id>` and verified; a failure here leaves the
+   live release running.
+4. **Switch.** The staged release's own `update.sh` ensures
+   `AUTH_SIGNING_PUBKEY` (written by `lens env set`), the rootless-podman
+   prerequisites and the Chrome image (as the service), removes what the
+   retired Firecrawl stack left, and switches to the release
+   (`lens_l2_activate`: stop, migrate the access database as the service,
+   switch, start, health check, and on any failure switch back).
+5. **Prune.** After a healthy switch every release but `current` and
+   `previous` is deleted, and so is every retired tree older than 14 days
+   ([Retired trees](#retired-trees)).
 
 Update environment variables: `LENS_UPDATE_YES`, `LENS_UPDATE_NO_PULL`,
-`LENS_UPDATE_BRANCH`, `LENS_UPDATE_SKIP_DEEP`, `LENS_UPDATE_SKIP_CADDY`,
-`LENS_KEEP_ROLLBACKS`.
+`LENS_UPDATE_BRANCH`, `LENS_UPDATE_SKIP_DEEP`, `LENS_UPDATE_SKIP_CADDY`.
 The build honours `GOTOOLCHAIN` (default `auto`), `GOPROXY`, `GOSUMDB` and
 `LENS_BUILD_CACHE` (default `/var/cache/lens-build`) from the environment.
+
+### An unmigrated box
+
+A box still on the old layout (`/opt/lens` owned by the `lens` account; a
+Python-era box included) is migrated once, out of band
+([below](#migrating-a-box-to-the-new-layout)). Until then:
+
+- `lens update` on it runs the old CLI's old `update.sh` from its old clone.
+  That fetches, sees that `update.sh` changed, and re-runs this release's
+  `update.sh`, which stops at its layout check before it builds, stages,
+  stops or writes anything, prints the migration procedure and exits 1
+  ("on the old layout; nothing changed"). The box keeps running the release
+  it had.
+- `bootstrap.sh` stops the same way, and so does a new release's
+  `lens update`, `rebuild`, `rollback`, `host` or `env` if its CLI is run
+  there by hand.
+- Nothing else changes on its own: the service keeps running, jobs keep
+  running, and no file in `/opt/lens` is touched.
+
+### Retired trees
+
+Nothing a deploy replaces is deleted on the spot. It is renamed into a
+root-only (0700) folder on its own filesystem, under a UTC stamp:
+
+- `/opt/.lens-retired/<stamp>/`: `lens migrate-layout`'s old home, old clone
+  and journal; bootstrap's replaced clone (a clone set with `LENS_SRC_DIR`
+  outside `/opt` is retired beside it, in its own parent's `.lens-retired`,
+  which the purge covers too);
+- `/opt/lens/.lens-retired/<stamp>-XXXXXX/`: a release folder that no longer
+  verified, and the old `/opt/lens/data` once the access database lives in
+  `/var/lib/lens`;
+- `/var/lib/.lens-retired/<stamp>/`: a `/var/lib/lens` that was not the
+  service's, set aside by migration.
+
+`/opt/lens/data` held the access database before it moved to
+`/var/lib/lens`. It is retired (renamed, not copied) by the access-database
+step of the next release switch, while the service is stopped, once
+`/opt/lens/.env` leaves `LENS_ACCESS_DB` and `LENS_API_TOKEN_DB` unset or
+names a path in `/var/lib/lens` for each; `lens migrate-layout` does the same
+in its step 8, and only when the service itself, asked through the runner,
+finds that neither database (nor its default) resolves into `data/` through
+a link in the paths it owns (root never follows those links). Anything else
+keeps the folder, and the step says why: a path
+outside `/var/lib/lens` (root does not resolve where it leads, so a path
+through a symlink to the home counts as possibly in it), a line in a form
+systemd, the shell and Lens might read differently (a lone carriage return
+or a trailing backslash among them; a line as `lens env set` writes it is
+fine), or a `.env` that does not parse.
+
+After every healthy update, `lens internal purge-retired` deletes each
+stamped tree in those folders that is more than 14 days old. It works by
+descriptor, never by path: every directory is opened with `O_NOFOLLOW`, so a
+symlink planted inside a retired tree is removed as a link, never followed;
+it never opens anything but a directory, and never reads, chowns or chmods
+anything; and it stays on the tree's own filesystem (a mount inside it is
+left). Who owns an entry does not matter: unlinking a name changes nothing
+it pointed at. Whatever it leaves is printed with the reason (`! left PATH: ...`), the
+update still succeeds, and the next update tries again. To look at a retired
+tree before it goes, copy it out within the 14 days; to keep it, move it out
+of the retired folder. The spool's retired cron and `at` jobs
+(`/var/spool/.lens-retired`) are not purged.
 
 ### Retiring the old Firecrawl stack
 
 Earlier releases ran a self-hosted Firecrawl stack as an extra crawl rung. It
-has been removed, and `lens update` cleans it off existing hosts automatically:
-it disables and deletes `firecrawl.service`, removes the `elcano-firecrawl`
-containers and volumes, removes the Firecrawl images (plus `redis:alpine`,
-`rabbitmq:3-alpine` and dangling layers — typically many GB) and deletes
-`/opt/lens/firecrawl`. The deep crawler's Chrome image is kept. The step is
-idempotent, and `lens doctor` warns while `firecrawl.service` is still loaded.
+has been removed. Migration stops and masks `firecrawl.service`, and every
+update removes what the stack left in the service's podman storage (its
+containers, volume, networks and images) as the service
+(`lens internal firecrawl`); `lens doctor` lists any leftovers as
+`firecrawl-leftovers`. The deep crawler's Chrome image is kept.
 
 ### Rolling back
 
-**Failed deploy** — the updater attempts automatic recovery. If recovery itself
-fails, use the snapshot path printed by the updater:
+`lens rollback` switches back to `previous` (see
+[The new layout](#the-new-layout-root-owned-optlens-with-release-folders));
+an update whose new release fails its health check switches back on its own.
+To go to an older signed release, update to its tag:
 
 ```bash
-sudo systemctl stop lens.service
-sudo bash -c 'source /opt/lens-src/scripts/lib/deploy.sh; lens_restore_release /opt/lens /opt/lens.rollback.XXXXXX /etc/systemd/system/lens.service /usr/local/bin/lens'
-sudo restorecon -RF /opt/lens/bin    # and /opt/lens/.venv when restoring a Python release
-sudo systemctl daemon-reload
-sudo systemctl start lens.service
-lens doctor
+sudo lens update --tag vYYYY.MM.DD.N --allow-downgrade --yes
 ```
 
-`lens_restore_release` puts back the snapshot's tree, its `bin/lens`, its
-Python `.venv` when it has one, the unit and whatever `/usr/local/bin/lens`
-was (a copy of the binary, or the Python release's copied bash script; a
-symlink left by an early Go build is restored as a copy).
-Application rollback does not undo DNF packages, the Go toolchain or module
-cache in `/var/cache/lens-build`, migrated auth state or the removal of the
-old Firecrawl stack.
-
-**Bad code** — roll back to one of the 20 retained signed GitHub Releases (no Go toolchain required on the host), or check out a previous commit and rebuild from source without fetching:
-
-```bash
-# Roll back to a retained signed release tag:
-sudo lens update --tag vYYYY.MM.DD.N --yes
-
-# Or check out an untagged commit / pruned older tag and rebuild from source:
-cd /opt/lens-src
-sudo git checkout <previous-sha>
-sudo lens rebuild --from-source
-```
-
-Use `lens update --tag vYYYY.MM.DD.N` to roll back to a signed release, or
-`lens rebuild --from-source` after checking out an arbitrary commit or a release
-tag whose GitHub Release object was pruned after 20 newer releases (do not run
-bare `lens update` from a detached HEAD, which resolves the latest release or
-branch tip and moves straight back to the version you were trying to leave).
-The end of a successful update prints the retained snapshot path. Prefer that
-snapshot when a previous failed update already advanced the source checkout.
-Going back across the Go rewrite this way — checking out a Python-era commit
-and rebuilding — is not supported: that commit's `update.sh` expects uv and the
-Python runtime the Go release no longer has. Restore the Python release from a
-rollback snapshot that still holds its `.venv` instead (above).
+Only releases that say layout 2 can be installed; a release from before the
+release folders is refused at its signed `release.json`. Rolling back does
+not undo DNF packages, the Go build cache, migrated auth state or the
+removal of the old Firecrawl stack.
 
 ## Migrating a box to the new layout
 
@@ -1099,64 +1110,17 @@ cat /opt/lens/.env.rejected   # the settings that were not carried, by name
 
 Python-era boxes are on the old layout: they move to the Go release with
 `lens migrate-layout` ([above](#migrating-a-box-to-the-new-layout)), which
-leaves the venv in the retired old home. `lens update` on such a box re-execs
-the current `update.sh`, which stops with that procedure. What follows
-describes the in-place update releases before the layout-2 marker performed.
+retires the old home with its venv into `/opt/.lens-retired/` (purged 14 days
+later). `lens update` on such a box runs the Python release's `update.sh`,
+which fetches and re-runs this release's `update.sh`; that stops with the
+migration procedure and changes nothing ([An unmigrated box](#an-unmigrated-box)).
 
-Hosts installed before the Go rewrite move to it with a normal update — no
-reinstall, no manual steps:
-
-```bash
-lens update --yes
-```
-
-On such a host `lens` is still the Python release's bash CLI, which runs the
-*old* `scripts/update.sh`. That script fetches and fast-forwards as usual,
-sees that `update.sh` changed and re-execs the new one in rebuild-only mode
-(`LENS_UPDATE_NO_PULL=1`, with the deploy lock still held). From there the
-Go `update.sh` runs on its own:
-
-- By default it resolves and verifies the latest keyless Sigstore OIDC signed
-  release binary (`cosign` cached in `/var/cache/lens-cosign`) and stages
-  `bin/lens` without installing Go or `make` (or, when `--from-source` /
-  `LENS_FROM_SOURCE=1` is passed or `HEAD` is an untagged commit, installs
-  `golang` and `make` with dnf and builds `bin/lens` in staging using
-  `GOTOOLCHAIN=auto` and `/var/cache/lens-build`).
-- The rollback snapshot includes the Python `.venv` (about 250 MB) along with
-  the code, the old unit and the old bash CLI.
-- The swap leaves `.venv` in place, installs the new unit
-  (`ExecStart=/opt/lens/bin/lens serve …`) and replaces the copied
-  `/usr/local/bin/lens` script with a root-owned copy of the binary.
-- **Only after the Go release answers `/health`** is `.venv` (and any
-  `.venv.old`) removed. If the health check fails, rollback restores the
-  Python release — code, venv, unit and bash CLI — and starts it again, and
-  `lens update` exits non-zero. `lens logs` shows why the Go release did not
-  come up; fix that and run `lens update` again (it re-stages the target
-  release). The restored Python CLI's `lens doctor` does not work in
-  this state — it runs `scripts/doctor.sh` from `/opt/lens-src`, which is
-  already on the Go release.
-
-Everything instance-specific carries over unchanged: `.env`, `config.json`,
-`managed-files/` (job history, inputs, outputs, `_jobs.json`),
-`/var/lib/lens/access.db` and `api_tokens.db` (same schemas, so central
-sessions, the allowlist and Fleet's tokens keep working), and the podman
-storage with the Chrome image. Queued jobs stay queued, and a job running at
-the stop pauses gracefully and automatically resumes from its `progress.json`
-when the service starts back up.
-
-Afterwards:
-
-```bash
-lens --version          # Go build version and commit
-lens doctor --strict    # binary, assets, python-venv: no leftovers
-```
-
-The Python release's uv cache under `/opt/lens/.cache/uv` and uv-managed
-Pythons under `/opt/lens/.local/share/uv` are no longer used; they can be
-removed once you no longer want to roll back to a Python snapshot. Leave the
-rest of `.local`, `.config` and `.cache` alone — podman's storage lives there.
-Once the snapshot holding the venv ages out (`LENS_KEEP_ROLLBACKS`, two
-updates), the Python release can no longer be restored automatically.
+Everything instance-specific carries over: `.env` and `config.json` (filtered
+to the settings this release reads; the rest are listed in
+`/opt/lens/.env.rejected`), `managed-files/` (job history, inputs, outputs,
+`_jobs.json`), `/var/lib/lens/access.db` and `api_tokens.db` (same schemas, so
+central sessions, the allowlist and Fleet's tokens keep working), and the
+podman storage with the Chrome image.
 
 ## Doctor and host maintenance
 
@@ -1223,13 +1187,17 @@ names it expects from it, with control characters removed. No remedy is a root
 paths; they are named relative to the Lens home (`managed-files/spool`).
 A root-owned 0600 `.env` still fails `env-readable`: the dashboard starts
 (systemd reads EnvironmentFile as root) but every job crashes because it
-loads `.env` as `lens`; `sudo lens env edit` puts the file back. On the old
-layout `env-permissions` fails for a `.env` another account owns (root, after
-an edit as root), even one every account can read, and asks for the same
-`sudo lens env edit`, since `lens` cannot change a file it does not own; for
-one `lens` owns it names the mode and asks for `chmod 600` as `lens`. A `.env`
-the service reads but cannot parse (bytes that are not UTF-8, say) passes
-`env-readable` and fails `configuration` with the parse error.
+loads `.env` as `lens`; on the new layout `sudo lens env edit` puts the file
+back. On the old layout `env-permissions` fails for a `.env` another account
+owns (root, after an edit as root), even one every account can read: `lens`
+cannot change a file it does not own and `lens env edit` refuses the old
+layout, so the remedy is the migration (`lens migrate-layout --help`), which
+carries `.env` into a root-owned file, mode 0640; for one `lens` owns it names
+the mode and asks for `chmod 600` as `lens`. A `.env` the service reads but
+cannot parse (bytes that are not UTF-8, say) passes `env-readable` and fails
+`configuration` with the parse error. On the old layout every remedy that
+names `lens update`, `rebuild`, `host`, `env edit` or bootstrap says to
+migrate first, since each of them refuses an old-layout home.
 It reports installed optional tool versions, not remote patch availability; use
 `lens host check` for DNF updates. DNF's “updates available” exit 100 is normalized
 to success, while repository failures remain errors.
@@ -1297,12 +1265,10 @@ Everything a run produces lives under `/opt/lens/managed-files/`:
 | `outputs/<job>.log` | Per-job log |
 | `outputs/_jobs.json` | Queue state, reloaded on restart |
 
-Both `bootstrap.sh` and `update.sh` exclude `managed-files` from their
-`rsync --delete`, so upgrades never touch it. The central-auth database lives
-outside the release tree at `/var/lib/lens/access.db`, so source deployment and
-rollback cannot delete it. The legacy `/opt/lens/data` directory is also
-preserved during migration; remove it only after verifying the new database.
-Nothing prunes run output — it accumulates until you remove it from the
+Releases live in their own folders, so an update never touches
+`managed-files`. The central-auth database lives at `/var/lib/lens/access.db`,
+outside the release folders, so an update or rollback cannot delete it.
+Nothing prunes run output: it accumulates until you remove it from the
 dashboard or on disk.
 
 Back up `managed-files/outputs/` (the results you paid OpenRouter for) and
@@ -1316,21 +1282,61 @@ are minted and handed out. Note that output CSVs
 contain the identifiers you analysed and the access database contains client
 account metadata, so treat backups accordingly.
 
-For a simple manual backup, briefly stop Lens so SQLite and its write-ahead log
-cannot change while `tar` reads them:
+The service's files are read and written only as the `lens` account, never by
+root (a root `tar` would follow whatever the service left in them): `tar`
+runs as `lens` through `systemd-run` (no terminal, a clean environment) and
+streams to root's side over a pipe. Root's own files (`.env`, `.env.shared`,
+`config.json`, whichever exist) are read by root. For a manual backup,
+briefly stop Lens so SQLite cannot change while `tar` reads it. The whole
+state directory is archived, not just the `.db` files: a stopped service can
+leave recent changes (sign-ins, allowlist edits, revocations) only in
+`access.db-wal`, which SQLite replays on the next open. The archives hold
+secrets (`.env`'s keys, the session and token databases), so make them in a
+folder only you can enter, with a umask that keeps every file private.
+Every archive is streamed to a file your own shell creates, so you own all
+three and can copy them off the box:
 
 ```bash
+umask 077 && mkdir -p -m 0700 ~/lens-backup && cd ~/lens-backup
+# On SELinux-enforcing Fedora add -p SELinuxContext=system_u:system_r:unconfined_service_t:s0
+# if tar is refused (see "Doctor and host maintenance" on systemd-run).
+asl() { sudo systemd-run --quiet --pipe --wait --collect -p User=lens -p Group=lens "$@"; }
 sudo systemctl stop lens.service
-sudo tar czf lens-backup-$(date +%F).tar.gz \
-  -C /opt/lens managed-files/outputs .env \
-  -C /var/lib/lens access.db api_tokens.db   # drop api_tokens.db if no token was ever minted
+asl -p WorkingDirectory=/opt/lens tar -czf - managed-files/outputs > lens-files-$(date +%F).tar.gz
+asl -p WorkingDirectory=/var/lib/lens tar -czf - . > lens-db-$(date +%F).tar.gz
+sudo tar -C /opt/lens --ignore-failed-read -czf - .env .env.shared config.json > lens-config-$(date +%F).tar.gz   # a missing one is skipped with a warning
 sudo systemctl start lens.service
 ```
 
-For automated backups without downtime, use SQLite's backup API to create a
-consistent snapshot first, then upload that snapshot to private backup storage.
-Do not copy a live SQLite file directly and do not use S3 as its active
-filesystem.
+To restore, stop Lens and unpack each stream as the account that owns it.
+The service's files go back as `lens` (it writes them as its own, never as
+root); first remove any write-ahead log left in the state directory, which
+SQLite would otherwise replay into the restored database. The configuration
+is unpacked into a root-only folder and each file put in place the way
+`lens env set` writes one: a copy owned `root:lens 0640` next to it, renamed
+over it.
+
+```bash
+sudo systemctl stop lens.service
+asl -p WorkingDirectory=/opt/lens tar -xzf - < lens-files-YYYY-MM-DD.tar.gz
+asl -p WorkingDirectory=/var/lib/lens rm -f -- access.db-wal access.db-shm api_tokens.db-wal api_tokens.db-shm
+asl -p WorkingDirectory=/var/lib/lens tar -xzf - < lens-db-YYYY-MM-DD.tar.gz
+d=$(sudo mktemp -d /root/lens-restore.XXXXXX)
+sudo tar -C "$d" --no-same-owner -xzf lens-config-YYYY-MM-DD.tar.gz
+for f in .env .env.shared config.json; do
+  sudo test -f "$d/$f" || continue
+  sudo install -o root -g lens -m 0640 "$d/$f" "/opt/lens/$f.restore" \
+    && sudo mv -f "/opt/lens/$f.restore" "/opt/lens/$f"
+done
+sudo rm -rf -- "$d"
+sudo systemctl start lens.service
+lens doctor
+```
+
+For automated backups without downtime, use SQLite's backup API (as `lens`)
+to create a consistent snapshot first, then upload that snapshot to private
+backup storage. Do not copy a live SQLite file directly and do not use S3 as
+its active filesystem.
 
 A dashboard job running when the service stops pauses gracefully and is
 re-queued so the next start automatically resumes it from its `progress.json`
@@ -1465,8 +1471,7 @@ subuid/subgid range:
 sudo usermod --add-subuids 200000-265535 lens
 sudo usermod --add-subgids 200000-265535 lens
 sudo loginctl enable-linger lens
-sudo runuser -u lens -- env XDG_RUNTIME_DIR=/run/user/$(id -u lens) \
-  HOME=/opt/lens podman system migrate
+sudo lens internal podman --app-dir /opt/lens -- system migrate
 ```
 
 `XDG_RUNTIME_DIR not set` or a missing `/run/user/<uid>` means lingering is
@@ -1476,12 +1481,13 @@ running an update is usually the fastest fix.
 If containers die on restart with mount-namespace errors, a stale pause
 process is pinning an old namespace; `podman system migrate` clears it.
 That command stops the user's running containers. Normal updates only run it
-when they add subuid/subgid mappings, so an unsuccessful staging build does not
-stop an otherwise healthy deep-crawl container.
+when they add subuid/subgid mappings, so a failed build does not stop an
+otherwise healthy deep-crawl container.
 
 ### Build fails during an update or bootstrap
 
-The live install is untouched (the build runs in staging), so this is never an
+The live install is untouched (the build runs in a root-only folder under
+`releases/` and is never switched to), so this is never an
 outage. The usual causes:
 
 - **No Go.** `lens update` installs `golang` and `make` itself; if dnf cannot,
@@ -1527,15 +1533,17 @@ reaches Lens, so raise the proxy limit first.
 
 Usual suspects, in order: `managed-files/outputs/` (never pruned), podman
 image storage under `/opt/lens/.local/share/containers` (`deep_scrape_pull_policy:
-always` accumulates image layers), `/opt/lens.rollback.*` snapshots (the
-first Go update's also holds the Python venv), the Go build cache in
+always` accumulates image layers), retired trees under `/opt/.lens-retired`
+and `/opt/lens/.lens-retired` (purged 14 days after they were retired; a
+migrated Python box's also holds the venv), the Go build cache in
 `/var/cache/lens-build` (disposable; see above), `/var/lib/lens/access.db`, and
 journald.
 
 ```bash
-sudo du -sh /opt/lens/managed-files/* /opt/lens/.local/share/containers /opt/lens.rollback.* /var/cache/lens-build /var/lib/lens
-sudo runuser -u lens -- env XDG_RUNTIME_DIR=/run/user/$(id -u lens) \
-  HOME=/opt/lens podman image prune -a
+sudo du -sh /opt/.lens-retired /opt/lens/.lens-retired /var/cache/lens-build
+sudo systemd-run --quiet --pipe --wait --collect -p User=lens -p WorkingDirectory=/opt/lens \
+  du -sh managed-files/outputs .local/share/containers /var/lib/lens
+sudo lens internal podman --app-dir /opt/lens -- image prune -a
 sudo journalctl --vacuum-time=14d
 ```
 
