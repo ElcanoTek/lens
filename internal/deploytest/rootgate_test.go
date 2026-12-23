@@ -94,3 +94,16 @@ func TestRootGateAllowsLensMktempAndSkipsCIHelpers(t *testing.T) {
 		t.Fatal("mktemp -p outside deploy.sh's lens_mktemp passed")
 	}
 }
+
+// A rule grep could not evaluate (a bad pattern, a failing grep) stops the
+// gate: only grep's "no match" counts as nothing found, so a broken check
+// never passes. Here grep is a stub that fails as a bad pattern does.
+func TestRootGateFailsWhenGrepFails(t *testing.T) {
+	stubs := t.TempDir()
+	write(t, filepath.Join(stubs, "grep"), "#!/bin/sh\necho 'grep: Unmatched ( or \\(' >&2\nexit 2\n", 0o755)
+	r := runCmd(t, []string{bashPath(t), filepath.Join(repo(t), "scripts", "root-gate.sh"), repo(t)},
+		extend("PATH="+stubs+string(filepath.ListSeparator)+"/usr/bin:/bin"))
+	if r.code == 0 || !strings.Contains(r.stderr, "grep failed (exit 2) on rule: chown -R") {
+		t.Fatalf("exit %d\n%s%s", r.code, r.stdout, r.stderr)
+	}
+}

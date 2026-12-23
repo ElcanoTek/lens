@@ -28,6 +28,18 @@ func mkdirMode(t *testing.T, path string, mode os.FileMode) {
 	}
 }
 
+// skipUnlessMountRequired handles a failed tmpfs mount: a root that may not
+// mount (EPERM, as in an unprivileged container) skips, unless
+// LENS_TEST_REQUIRE_MOUNT is set (CI's root run sets it); any other error
+// fails, so a broken fixture never passes as a skip.
+func skipUnlessMountRequired(t *testing.T, err error) {
+	t.Helper()
+	if errors.Is(err, unix.EPERM) && os.Getenv("LENS_TEST_REQUIRE_MOUNT") == "" {
+		t.Skipf("cannot mount here: %v", err)
+	}
+	t.Fatalf("mount: %v", err)
+}
+
 func writeTestFile(t *testing.T, path, data string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -167,10 +179,7 @@ func TestPurgeLeavesWhatItMayNotDelete(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(stuck, "b", "mine"), "x")
 	if err := unix.Mount("tmpfs", mnt, "tmpfs", 0, ""); err != nil {
-		if os.Getenv("LENS_TEST_REQUIRE_MOUNT") == "" {
-			t.Skipf("cannot mount here: %v", err)
-		}
-		t.Fatal(err)
+		skipUnlessMountRequired(t, err)
 	}
 	t.Cleanup(func() { _ = unix.Unmount(mnt, unix.MNT_DETACH) })
 	writeTestFile(t, filepath.Join(mnt, "inside"), "x")
@@ -518,10 +527,7 @@ func TestRetireDataKeepsAMountedDataFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := unix.Mount("tmpfs", data, "tmpfs", 0, ""); err != nil {
-		if os.Getenv("LENS_TEST_REQUIRE_MOUNT") == "" {
-			t.Skipf("cannot mount here: %v", err)
-		}
-		t.Fatal(err)
+		skipUnlessMountRequired(t, err)
 	}
 	t.Cleanup(func() { _ = unix.Unmount(data, unix.MNT_DETACH) })
 	var out bytes.Buffer

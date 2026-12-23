@@ -206,6 +206,33 @@ func TestOperatorWithoutSpoolFails(t *testing.T) {
 	}
 }
 
+// An operator who is neither root nor the service re-runs the whole
+// command under sudo, whatever the home looks like to it (a 0750 root:lens
+// home is closed to an operator outside the group, so it reads as no layout
+// at all): root decides there. The argument list is pinned whole: the
+// preserved variables, the absolute file, the forwarded flags and the
+// timeout.
+func TestOperatorReRunsUnderSudo(t *testing.T) {
+	r, _, _ := testRunner(t)
+	r.NewLayout = func() bool { return false }
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sites.csv")
+	_ = os.WriteFile(file, []byte("Domain\na.com\n"), 0o600)
+	t.Chdir(dir)
+	var argv []string
+	r.Exec = func(a, _ []string) error {
+		argv = a
+		return nil
+	}
+	if code := r.Main([]string{"sites.csv", "--no-research-fallback"}); code != 0 {
+		t.Fatalf("code %d", code)
+	}
+	want := []string{"sudo", "--preserve-env=LENS_APP_DIR,LENS_APP_USER,LENS_HOME", "/opt/lens/bin/lens", "submit", file, "--no-research-fallback", "--timeout=30"}
+	if !reflect.DeepEqual(argv, want) {
+		t.Fatalf("argv %v", argv)
+	}
+}
+
 // The service account submits in process on either layout: it writes its own
 // spool entry, so it needs neither root nor sudo (it has no sudo rights).
 func TestOperatorAsTheServiceUserRunsInProcess(t *testing.T) {

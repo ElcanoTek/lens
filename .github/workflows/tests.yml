@@ -104,8 +104,10 @@ jobs:
           go build -o "$RUNNER_TEMP/lens-bin" ./cmd/lens
           # opscli: root verifies the whole current release before it runs
           # any of its scripts (a real seal, a real trust check).
+          # LENS_TEST_REQUIRE_MOUNT=1: a test that mounts a tmpfs (migrate's
+          # purge and data retirement) fails here instead of skipping.
           for pkg in runner runner/runnertest submit auth opscli migrate; do
-            (cd "internal/$pkg" && sudo "$RUNNER_TEMP/${pkg//\//-}.test" -test.count=1 -test.v)
+            (cd "internal/$pkg" && sudo LENS_TEST_REQUIRE_MOUNT=1 "$RUNNER_TEMP/${pkg//\//-}.test" -test.count=1 -test.v)
           done
           (cd cmd/lens && sudo "$RUNNER_TEMP/lens.test" -test.count=1 -test.v)
           # The release-folder cases (layout2_test.go) drive bootstrap,

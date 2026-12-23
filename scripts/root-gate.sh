@@ -91,22 +91,31 @@ allow='^scripts/lib/deploy\.sh:[0-9]+:[[:space:]]*mktemp -p "\$LENS_DEPLOY_TMP" 
 
 lines="$(code)"
 fail=0
-for rule in "${rules[@]}"; do
-  name="${rule%%|*}" re="${rule#*|}"
+
+# check NAME RE: report every line RE matches. grep's 1 (no match) is the
+# only status taken as "nothing found": anything else (a bad pattern, grep
+# missing or failing) stops the gate, so a rule that was not evaluated can
+# never pass.
+check() {
+  local name="$1" re="$2" hits rc=0 hit
+  hits="$(grep -E -- "$re" <<<"$lines")" || rc=$?
+  if [[ "$rc" -gt 1 ]]; then
+    echo "root-gate: grep failed (exit $rc) on rule: $name" >&2
+    exit 2
+  fi
   while IFS= read -r hit; do
     [[ -n "$hit" ]] || continue
     [[ "$hit" =~ $allow ]] && continue
     printf 'root-gate: %s: %s\n' "$name" "$hit" >&2
     fail=1
-  done < <(grep -E -- "$re" <<<"$lines" || true)
+  done <<<"$hits"
+}
+
+for rule in "${rules[@]}"; do
+  check "${rule%%|*}" "${rule#*|}"
 done
 # A mktemp -p must name the deploy folder: lens_mktemp is the way to it.
-while IFS= read -r hit; do
-  [[ -n "$hit" ]] || continue
-  [[ "$hit" =~ $allow ]] && continue
-  printf 'root-gate: mktemp -p outside lens_mktemp: %s\n' "$hit" >&2
-  fail=1
-done < <(grep -E -- '(^|[^[:alnum:]_])mktemp\b[^;&|)]*[[:space:]]-p\b' <<<"$lines" || true)
+check 'mktemp -p outside lens_mktemp' '(^|[^[:alnum:]_])mktemp\b[^;&|)]*[[:space:]]-p\b'
 
 if [[ "$fail" != 0 ]]; then
   echo "root-gate: FAILED (see scripts/root-gate.sh for what each rule protects)" >&2
