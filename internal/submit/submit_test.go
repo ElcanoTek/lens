@@ -85,6 +85,23 @@ func TestClientWritesRequestAndReportsTheJob(t *testing.T) {
 	}
 }
 
+// The spool client's command-line form writes request.json into, and
+// removes, an entry in the service's spool: root is refused before it
+// touches the entry (R2, R11), on any layout.
+func TestClientRefusesRoot(t *testing.T) {
+	r, _, errOut := testRunner(t)
+	r.Geteuid = func() int { return 0 }
+	entry := cliEntry(t, "sites.csv")
+	before, _ := os.ReadDir(entry)
+	if code := r.Main([]string{"--entry", entry, "--input", "sites.csv"}); code != 1 || !strings.Contains(errOut.String(), "never as root") {
+		t.Fatalf("code %d stderr %q", code, errOut)
+	}
+	after, err := os.ReadDir(entry)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("the entry changed: %v -> %v (%v)", before, after, err)
+	}
+}
+
 func TestClientReportsRejection(t *testing.T) {
 	r, out, errOut := testRunner(t)
 	entry := cliEntry(t, "sites.csv")

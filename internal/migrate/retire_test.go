@@ -359,11 +359,38 @@ func TestDataInUseResolvesLinksAsTheService(t *testing.T) {
 			t.Errorf("%s: DataInUse = %q, %v; want in use", name, why, err)
 		}
 	}
-	app, _, defaults := setup(t, "LENS_ACCESS_DB='data/../data/x.db'\n")
+	// Through data and out again: by a second link inside it, or by a
+	// link into a folder below it followed by ..; neither opens once data
+	// is renamed, so both count although they end outside it.
+	app, state, defaults := setup(t, "LENS_API_TOKEN_DB='STATE/tokens/live/api_tokens.db'\n")
+	if err := os.Symlink(filepath.Join(app, "data"), filepath.Join(state, "tokens")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(state, "actual"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(state, "actual"), filepath.Join(app, "data", "live")); err != nil {
+		t.Fatal(err)
+	}
+	if why, err := DataInUse(app, defaults); why == "" || err != nil {
+		t.Errorf("a path through data and back out: %q, %v", why, err)
+	}
+	app, state, defaults = setup(t, "LENS_ACCESS_DB='STATE/link/../access.db'\n")
+	if err := os.Mkdir(filepath.Join(app, "data", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(app, "data", "sub"), filepath.Join(state, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if why, err := DataInUse(app, defaults); why == "" || err != nil {
+		t.Errorf("link/.. through data: %q, %v", why, err)
+	}
+	// A relative path through data counts too.
+	app, _, defaults = setup(t, "LENS_ACCESS_DB='data/../data/x.db'\n")
 	if why, _ := DataInUse(app, defaults); why == "" {
 		t.Error("a relative path into data is not in use")
 	}
-	app, state, defaults := setup(t, "LENS_API_TOKEN_DB='STATE/tokens/api_tokens.db'\n")
+	app, state, defaults = setup(t, "LENS_API_TOKEN_DB='STATE/tokens/api_tokens.db'\n")
 	if err := os.Mkdir(filepath.Join(state, "tokens"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -444,6 +471,7 @@ func TestRetireDataKeepsDataStillInUse(t *testing.T) {
 		"# note\rLENS_API_TOKEN_DB=data/api_tokens.db\rexport LENS_API_TOKEN_DB='/var/lib/lens/api_tokens.db'\n",
 		"LENS_API_TOKEN_\\\nDB=data/api_tokens.db\n",
 		"# a comment \\\nLENS_ACCESS_DB=data/access.db\n",
+		"LENS_ACCESS_DB='/var/lib/lens/link/../access.db'\n",
 	} {
 		app := t.TempDir()
 		writeTestFile(t, filepath.Join(app, "data", "access.db"), "live")
@@ -474,6 +502,34 @@ func TestRetireDataRetiresWhenBothDatabasesAreInTheStateDirectory(t *testing.T) 
 	}
 	if exists(filepath.Join(app, "data")) {
 		t.Errorf("data stayed: %s", &out)
+	}
+}
+
+// A data folder that is a mount point is kept, and the step goes on: like
+// every other doubt it must not stop an update. Root only: it mounts a
+// tmpfs.
+func TestRetireDataKeepsAMountedDataFolder(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to mount")
+	}
+	app := t.TempDir()
+	data := filepath.Join(app, "data")
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("tmpfs", data, "tmpfs", 0, ""); err != nil {
+		if os.Getenv("LENS_TEST_REQUIRE_MOUNT") == "" {
+			t.Skipf("cannot mount here: %v", err)
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(data, unix.MNT_DETACH) })
+	var out bytes.Buffer
+	if err := RetireData(app, "/var/lib/lens", uint32(os.Geteuid()), purgeNow, &out); err != nil {
+		t.Fatalf("RetireData on a mount point: %v", err)
+	}
+	if !exists(data) || !strings.Contains(out.String(), "kept "+data+": it is a mount point") {
+		t.Errorf("a mounted data folder was not kept: %s", &out)
 	}
 }
 

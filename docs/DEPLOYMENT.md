@@ -1286,8 +1286,9 @@ state directory is archived, not just the `.db` files: a stopped service can
 leave recent changes (sign-ins, allowlist edits, revocations) only in
 `access.db-wal`, which SQLite replays on the next open. The archives hold
 secrets (`.env`'s keys, the session and token databases), so make them in a
-folder only you can enter, with a umask that keeps every file private
-(`sudo` keeps the stricter umask for root's `tar` too):
+folder only you can enter, with a umask that keeps every file private.
+Every archive is streamed to a file your own shell creates, so you own all
+three and can copy them off the box:
 
 ```bash
 umask 077 && mkdir -p -m 0700 ~/lens-backup && cd ~/lens-backup
@@ -1297,7 +1298,7 @@ asl() { sudo systemd-run --quiet --pipe --wait --collect -p User=lens -p Group=l
 sudo systemctl stop lens.service
 asl -p WorkingDirectory=/opt/lens tar -czf - managed-files/outputs > lens-files-$(date +%F).tar.gz
 asl -p WorkingDirectory=/var/lib/lens tar -czf - . > lens-db-$(date +%F).tar.gz
-sudo tar -C /opt/lens --ignore-failed-read -czf lens-config-$(date +%F).tar.gz .env .env.shared config.json   # a missing one is skipped with a warning
+sudo tar -C /opt/lens --ignore-failed-read -czf - .env .env.shared config.json > lens-config-$(date +%F).tar.gz   # a missing one is skipped with a warning
 sudo systemctl start lens.service
 ```
 

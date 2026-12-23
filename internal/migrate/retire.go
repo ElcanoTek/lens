@@ -308,7 +308,11 @@ func RetireData(app, state string, rootUID uint32, now time.Time, stdout io.Writ
 	case err != nil:
 		return err
 	case sx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0:
-		return fmt.Errorf("%s is a mount point; not retiring it", filepath.Join(app, dataDir))
+		// Something is mounted there (by an operator, or a FUSE daemon the
+		// service left running): not a folder to rename away. Keep it, as
+		// every other doubt does, and let the update go on.
+		fmt.Fprintf(stdout, "kept %s: it is a mount point\n", filepath.Join(app, dataDir))
+		return nil
 	}
 	dir, err := retiredFolder(app, rootUID, now)
 	if err != nil {
@@ -376,6 +380,9 @@ func dataStillNamed(envFile, state string) (string, error) {
 			canonical[p.Key+`="`+*p.Value+`"`] = true
 		}
 		v := *p.Value
+		if slices.Contains(strings.Split(v, "/"), "..") {
+			return fmt.Sprintf("%s=%s has a .. in it, which the kernel resolves after the link before it", p.Key, safeName(v)), nil
+		}
 		if !filepath.IsAbs(v) || !atOrBelow(filepath.Clean(v), filepath.Clean(state)) {
 			return fmt.Sprintf("%s=%s is not in %s", p.Key, safeName(v), state), nil
 		}
@@ -485,6 +492,10 @@ func DataInUse(app string, defaults map[string]string) (string, error) {
 	case err != nil:
 		return "", err
 	}
+	w, err := newDataWalker(data)
+	if err != nil {
+		return "", err
+	}
 	raw, err := readNoFollow(filepath.Join(app, ".env"), maxConfig)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
@@ -510,39 +521,110 @@ func DataInUse(app string, defaults map[string]string) (string, error) {
 			}
 		}
 		if !filepath.IsAbs(value) {
-			value = filepath.Join(app, value)
+			value = app + "/" + value // not filepath.Join, which would clean away a link/..
 		}
-		resolved, err := resolveExisting(filepath.Clean(value))
+		via, err := w.through(value)
 		if err != nil {
 			return fmt.Sprintf("%s (%s) cannot be resolved: %v", key, safeName(value), err), nil
 		}
-		if atOrBelow(resolved, data) {
+		if via != "" {
 			how := "set to"
 			if !set {
 				how = "defaults to"
 			}
-			return fmt.Sprintf("%s %s %s, which resolves to %s, in %s", key, how, safeName(value), safeName(resolved), data), nil
+			return fmt.Sprintf("%s %s %s, which passes through %s, in %s", key, how, safeName(value), safeName(via), data), nil
 		}
 	}
 	return "", nil
 }
 
-// resolveExisting is p with every link on its longest existing prefix
-// resolved, and the rest appended: where a database that does not exist yet
-// would be made.
-func resolveExisting(p string) (string, error) {
-	rest := ""
-	for d := p; ; d = filepath.Dir(d) {
-		r, err := filepath.EvalSymlinks(d)
-		if err == nil {
-			return filepath.Join(r, rest), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) || d == filepath.Dir(d) {
-			return "", err
-		}
-		if _, lerr := os.Lstat(d); lerr == nil {
-			return "", fmt.Errorf("%s is a link to nothing", d) // where it points is unknown here
-		}
-		rest = filepath.Join(filepath.Base(d), rest)
+// dataWalker resolves a path the way the kernel does, one component at a
+// time, and reports the first place on the way that is the data folder or
+// below it: a path that passes through data and leaves it again by another
+// link (data/live -> elsewhere), or comes back out of it with .., still
+// stops opening once data is renamed. Nothing is cleaned lexically first,
+// so link/.. is resolved through link.
+type dataWalker struct {
+	data   string
+	dataFI os.FileInfo
+	links  int
+}
+
+// maxLinks is the kernel's limit on links followed in one lookup.
+const maxLinks = 40
+
+func newDataWalker(data string) (*dataWalker, error) {
+	fi, err := os.Stat(data)
+	if err != nil {
+		return nil, err
 	}
+	return &dataWalker{data: data, dataFI: fi}, nil
+}
+
+// through walks p (absolute) and returns the first point on it in data
+// ("" when none is). A component after one that does not exist is taken as
+// written, where the database would be made; a .. after one is an error, as
+// it is for the kernel.
+func (w *dataWalker) through(p string) (string, error) {
+	pending := strings.Split(p, "/")
+	cur, missing := "/", false
+	for len(pending) > 0 {
+		c := pending[0]
+		pending = pending[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			if missing {
+				return "", fmt.Errorf("%s does not exist, so .. after it cannot be resolved", cur)
+			}
+			cur = filepath.Dir(cur)
+		default:
+			next := filepath.Join(cur, c)
+			if missing {
+				cur = next
+				break
+			}
+			fi, err := os.Lstat(next)
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				missing, cur = true, next
+			case err != nil:
+				return "", err
+			case fi.Mode()&os.ModeSymlink != 0:
+				if w.links++; w.links > maxLinks {
+					return "", errors.New("too many links")
+				}
+				target, err := os.Readlink(next)
+				if err != nil {
+					return "", err
+				}
+				if filepath.IsAbs(target) {
+					cur = "/"
+				}
+				pending = append(strings.Split(target, "/"), pending...)
+				continue
+			default:
+				cur = next
+			}
+		}
+		if w.in(cur, missing) {
+			return cur, nil
+		}
+	}
+	return "", nil
+}
+
+// in is whether cur, reached by resolving every link before it, is data or
+// below it: by path, and for a folder that exists also by identity (data
+// reached by another name, a bind mount).
+func (w *dataWalker) in(cur string, missing bool) bool {
+	if atOrBelow(cur, w.data) {
+		return true
+	}
+	if missing {
+		return false
+	}
+	fi, err := os.Stat(cur)
+	return err == nil && os.SameFile(fi, w.dataFI)
 }

@@ -170,6 +170,13 @@ func (o *options) forward() []string {
 // Main is the method form of the package-level Main.
 func (r *Runner) Main(args []string) int {
 	if len(args) > 0 && (args[0] == "--entry" || strings.HasPrefix(args[0], "--entry=")) {
+		// The spool client writes into, and removes, an entry in the
+		// service's spool: never as root (R2, R11). Lens's own callers run
+		// it in-process as the service; this form is only for the service.
+		if r.Geteuid() == 0 {
+			fmt.Fprintln(r.Stderr, "lens submit --entry runs only as the service account, never as root; nothing was queued")
+			return 1
+		}
 		return r.client(args)
 	}
 	return r.operator(args)
