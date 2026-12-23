@@ -184,13 +184,15 @@ func TestEnvPermissionsRemedyFitsTheOwnerAndTheMode(t *testing.T) {
 		}
 		c := checks["env-permissions"]
 		if c.Status != StatusFail || !strings.Contains(c.Detail, "not the service account's") ||
-			!strings.Contains(c.Detail, "sudo lens env edit") || strings.Contains(c.Detail, "as the service account, chmod") {
-			t.Fatalf("env-permissions = %+v, want ownership named and put back by sudo lens env edit", c)
+			!strings.Contains(c.Detail, "lens migrate-layout") || strings.Contains(c.Detail, "sudo lens env edit") ||
+			strings.Contains(c.Detail, "as the service account, chmod") {
+			t.Fatalf("env-permissions = %+v, want ownership named and fixed by migrating (lens env edit refuses the old layout)", c)
 		}
 	})
 	t.Run("another account's private .env", func(t *testing.T) {
 		c := envChecksFor(t, env, 0o600, self+1)["env-permissions"]
-		if c.Status != StatusFail || !strings.Contains(c.Detail, "sudo lens env edit") || strings.Contains(c.Detail, "chmod") {
+		if c.Status != StatusFail || !strings.Contains(c.Detail, "lens migrate-layout") || strings.Contains(c.Detail, "sudo lens env edit") ||
+			strings.Contains(c.Detail, "chmod") {
 			t.Fatalf("env-permissions = %+v", c)
 		}
 	})
@@ -238,6 +240,11 @@ func TestEnvTheServiceReadsButCannotParseFailsOnlyConfiguration(t *testing.T) {
 			c := checks["configuration"]
 			if c.Status != StatusFail || !strings.Contains(c.Detail, "not valid UTF-8") || strings.Contains(c.Detail, "ownership") {
 				t.Fatalf("configuration = %+v, want the parse error", c)
+			}
+			// The remedy is one that runs on this layout: lens env edit
+			// refuses an old-layout home.
+			if got := strings.Contains(c.Detail, "sudo lens env edit"); got != layout {
+				t.Fatalf("configuration = %+v: names sudo lens env edit %v, want %v", c, got, layout)
 			}
 		})
 	}

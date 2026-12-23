@@ -179,12 +179,20 @@ func describe(fi FileInfo) string {
 	return "a file"
 }
 
+// oldLayoutEnvFix is the remedy for a .env the service cannot fix itself on
+// the old layout. lens env edit runs only on the new layout (it refuses an
+// old-layout home and prints the migration procedure), and migration's
+// step 6 carries .env, one root wrote included, into a root-owned file,
+// mode 0640 in the service's group.
+const oldLayoutEnvFix = "this box is on the old layout, where lens env edit no longer runs: " +
+	"migrate it (lens migrate-layout --help), which carries .env into a root-owned file, mode 0640 in the service's group"
+
 // envPermissions is the old layout's ownership and mode check: there the
 // service owns .env, mode 0600 (or 0640). On the new layout root checks its
 // own file (rootConfigFile). Each remedy is one that works for the file as
 // it is: the service account can chmod only a file it owns, so a .env
-// another account owns (root, after an edit as root) is put back by sudo
-// lens env edit, which restores the service's ownership and mode 0600.
+// another account owns (root, after an edit as root) is fixed by migrating
+// the box (oldLayoutEnvFix).
 func (s *serviceDiagnosis) envPermissions() {
 	fi, err := s.h.Lstat(s.home(".env"))
 	switch {
@@ -194,7 +202,7 @@ func (s *serviceDiagnosis) envPermissions() {
 		s.add("env-permissions", false, "", ".env is "+describe(fi)+", not a regular file; doctor does not follow it. Replace it with the real file", false)
 	case fi.UID != s.uid:
 		s.add("env-permissions", false, "", fmt.Sprintf(".env belongs to uid %d, not the service account's (uid %d), "+
-			"so the service cannot fix it; sudo lens env edit puts the service's ownership and mode 0600 back", fi.UID, s.uid), false)
+			"so the service cannot fix it; %s", fi.UID, s.uid, oldLayoutEnvFix), false)
 	default:
 		perm := fi.Mode.Perm()
 		problem := "the service account cannot read and update it"
@@ -210,14 +218,15 @@ func (s *serviceDiagnosis) envPermissions() {
 // cannot read here, a job cannot either.
 func (s *serviceDiagnosis) configuration() *envReport {
 	raw, err := readInHome(s.o.Home, ".env", maxConfigBytes)
-	remedy := "sudo lens env edit puts ownership back. " +
-		"Jobs run as the service user and load .env themselves; a root-owned 0600 file crashes every run."
+	remedy := "jobs run as the service user and load .env themselves, so every run fails; " + oldLayoutEnvFix
+	restore, fix := "migrate the box: lens migrate-layout --help", "Fix it as the account that owns it; on the old layout lens env edit no longer runs"
 	if s.o.NewLayout {
 		remedy = "sudo lens env edit rewrites it root-owned, mode 0640 in the service's group, which the service reads."
+		restore, fix = "sudo lens env edit", "Fix it with sudo lens env edit"
 	}
 	if err != nil {
 		s.add("env-readable", false, "", "the service cannot read .env ("+reason(err)+"); "+remedy, false)
-		s.add("configuration", false, "", "Cannot read configuration; restore .env (sudo lens env edit)", false)
+		s.add("configuration", false, "", "Cannot read configuration; restore .env ("+restore+")", false)
 		return nil
 	}
 	s.add("env-readable", true, "the service can read .env", "", false)
@@ -226,7 +235,7 @@ func (s *serviceDiagnosis) configuration() *envReport {
 	env, err := inspectEnvBytes(raw)
 	if err != nil {
 		s.add("configuration", false, "", "the service reads .env but cannot parse it ("+reason(err)+
-			"); every job fails to load it. Fix it with sudo lens env edit", false)
+			"); every job fails to load it. "+fix, false)
 		return nil
 	}
 	good := len(env.Missing) == 0 && env.KeyOK && env.ModeOK && env.SessionOK
