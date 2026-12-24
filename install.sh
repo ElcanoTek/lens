@@ -125,7 +125,7 @@ main() {
   "$dir/lens-linux-$arch" extract-deploy "$LENS_INSTALL_WORK/tree" \
     || { echo "release $tag does not carry its own scripts: it is from before Lens was binary-only; install a newer one" >&2; exit 1; }
   # A child, not exec: this shell removes the work folder when it ends.
-  env LENS_BOOTSTRAP_WORK="$LENS_INSTALL_WORK" LENS_UPDATE_TAG="$tag" \
+  env APP_DIR="$app" LENS_BOOTSTRAP_WORK="$LENS_INSTALL_WORK" LENS_UPDATE_TAG="$tag" \
     bash "$LENS_INSTALL_WORK/tree/scripts/bootstrap.sh" || rc=$?
   exit "$rc"
 }
