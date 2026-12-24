@@ -6,8 +6,8 @@
 // bin/lens, scripts/, deploy/ and a MANIFEST.
 //
 // A release is assembled by root in a fresh root-only folder
-// (releases/.incoming-XXXXXX) from a cosign-verified binary or a build in the
-// root-only clone. Seal then:
+// (releases/.incoming-XXXXXX) from a cosign-verified binary and the deploy
+// files it carries. Seal then:
 //   - refuses anything but directories and regular files (a symlink, a FIFO,
 //     a device), a regular file with more than one link, a setuid or setgid
 //     file, a name with a control character, and a release that does not say
@@ -63,7 +63,7 @@ type Tree struct {
 }
 
 // idPattern is the release ids the scripts make (lens_l2_valid_id): a tag,
-// or src-<sha12>-<UTC time> for a source build. Always one plain path
+// or src-<sha12>-<UTC time> for one built on the box before Lens was binary-only. Always one plain path
 // component.
 var idPattern = regexp.MustCompile(`^(v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*|src-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z)$`)
 

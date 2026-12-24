@@ -2,83 +2,21 @@
 # SPDX-License-Identifier: BUSL-1.1
 # Copyright (c) 2026 ElcanoTek, Inc.
 
-# What a source build copies from the root-only clone into its build tree
-# leaves out: instance data, never release files (and the Python release's
-# .venv, should a clone carry one). .env.example is a tracked release file,
-# as .gitignore's !.env.example says: rsync stops at the first rule that
-# matches, so its include comes before '/.env*'. Used by update.sh and
-# bootstrap.sh, which source this file.
+# Shared helpers of the root scripts. No git and nothing that builds: a Lens
+# box has no source checkout and no toolchain, only signed releases
+# (scripts/lib/release.sh).
+
+# Says this set of scripts is from a binary-only release: one whose binary
+# carries its own deploy files and whose scripts are installed in
+# /usr/local/lib/lens (lens_l2_install_lib reads this line from the release
+# it installs).
 # shellcheck disable=SC2034
-LENS_STATE_EXCLUDES=(
-  --exclude='/.git' --exclude='/.venv' --exclude='/.venv.old'
-  --include='/.env.example' --exclude='/.env*' --exclude='/config.json'
-  --exclude='/managed-files' --exclude='/data'
-  --exclude='/.local' --exclude='/.config' --exclude='/.cache'
-  --exclude='/input.csv' --exclude='/output.csv' --exclude='/progress.json'
-  --exclude='/*.log'
-)
-
-# Root-owned Go caches for every deploy build: GOPATH, the module cache, the
-# build cache and any toolchain GOTOOLCHAIN=auto downloads. Keeping them out
-# of $HOME means builds neither litter /root nor depend on HOME being set
-# (systemd and sudo -i differ), and reruns reuse the downloaded modules.
-LENS_BUILD_CACHE="${LENS_BUILD_CACHE:-/var/cache/lens-build}"
-
-# Root runs git in the source checkout: through lens_git, and inside
-# scripts/version.sh. A checkout's own config can name programs for git to
-# run, so these settings are fixed for every git this deploy starts, through
-# the environment: command scope, which overrides every config file.
-#   - core.hooksPath=/dev/null, core.fsmonitor=false: never run the
-#     checkout's hooks or its file-system monitor;
-#   - gc.auto=0, maintenance.auto=false: no background gc or maintenance;
-#   - merge.stat=false: no diffstat after a merge (a diff root does not
-#     need, and one more place a checkout's diff drivers could be asked);
-#   - https only: protocol.allow=never with protocol.https.allow=always, and
-#     GIT_ALLOW_PROTOCOL=https, which also overrides a protocol.<name>.allow
-#     in the checkout's config (protocol.allow alone loses to a
-#     protocol.ext.allow=always there, and an ext:: remote runs a command).
-#     LENS_GIT_TEST_FILE_PROTOCOL=1 adds file, for tests whose origin is a
-#     local path; it never crosses sudo.
-# Diff and log calls also pass --no-ext-diff --no-textconv, which only those
-# subcommands accept, and the merge passes --no-stat.
-# These settings are defence in depth, not the boundary: a checkout's config
-# can still name programs no setting turns off as a class (filter drivers,
-# credential helpers, alternateRefsCommand, a gpg.program for signed logs).
-# Nobody but root may therefore write a checkout root runs git in: on the new
-# layout the root-only clone must pass `lens internal check-trusted-tree`
-# first. A box on the old layout keeps main's behaviour until it migrates.
-lens_git_harden() {
-  local -a kv=(
-    core.hooksPath /dev/null core.fsmonitor false
-    gc.auto 0 maintenance.auto false merge.stat false
-    protocol.allow never protocol.https.allow always
-  )
-  local allow=https i
-  if [[ "${LENS_GIT_TEST_FILE_PROTOCOL:-0}" == 1 ]]; then
-    kv+=(protocol.file.allow always)
-    allow=https:file
-  fi
-  export GIT_CONFIG_COUNT=$(( ${#kv[@]} / 2 )) GIT_ALLOW_PROTOCOL="$allow"
-  for (( i = 0; i < ${#kv[@]}; i += 2 )); do
-    export "GIT_CONFIG_KEY_$(( i / 2 ))=${kv[i]}" "GIT_CONFIG_VALUE_$(( i / 2 ))=${kv[i + 1]}"
-  done
-}
-lens_git_harden
-
-lens_git() {
-  local source="$1" real; shift
-  # Legacy installs have a service-owned checkout. Scope trust to this command
-  # instead of writing root's global config (HOME may be unset under systemd).
-  # git compares safe.directory with the checkout's real path (git before
-  # 2.46 literally), so name it resolved: no symlink, no relative path.
-  real="$(CDPATH='' cd -P -- "$source" 2>/dev/null && pwd -P)" || real="$source"
-  command git -c "safe.directory=$real" -C "$real" "$@"
-}
+LENS_BINARY_ONLY=1
 
 # lens_clean_dir PATH — PATH spelled as Go's filepath.Clean spells it, which
 # is what opscli and doctor use: no repeated, trailing or "." components, and
 # ".." applied to the component before it ("/.." stays "/"). Root's own
-# paths (APP_DIR, SRC_DIR) take this one spelling: ${APP_DIR}.staging.* must
+# paths (APP_DIR) take this one spelling: ${APP_DIR}.staging.* must
 # sit beside APP_DIR, not inside it, so /opt/lens/ and /opt/lens/. must both
 # name /opt/lens. Lexical only: symlinks are not resolved.
 lens_clean_dir() {
@@ -377,47 +315,6 @@ lens_health() {
     sleep 1
   done
   return 1
-}
-
-# lens_build TREE [COMMIT] [VERSION] — `make build` in TREE, emitting
-# TREE/bin/lens. Staging trees carry no .git, so the caller passes the
-# revision and describe string the Makefile would otherwise ask git for.
-# GOTOOLCHAIN=auto (also the Makefile default) lets a lagging distro golang
-# fetch go.mod's pinned toolchain; GOENV=off ignores any per-user go env file
-# and the module proxy/sumdb are the upstream defaults unless the caller set
-# them (Fedora's go.env says GOPROXY=direct, which is slower and needs every
-# origin reachable).
-lens_build() {
-  local tree="$1" commit="${2:-}" version="${3:-}" cache="$LENS_BUILD_CACHE"
-  local -a vars=()
-  [[ -n "$commit" ]] && vars+=("COMMIT=$commit")
-  [[ -n "$version" ]] && vars+=("VERSION=$version")
-  install -d -m 0700 "$cache" || return
-  env GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" GOENV=off \
-    GOPATH="$cache/gopath" GOMODCACHE="$cache/gomod" GOCACHE="$cache/gocache" \
-    GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}" GOSUMDB="${GOSUMDB:-sum.golang.org}" \
-    HOME="$cache" make -C "$tree" --no-print-directory build "${vars[@]}" || return
-  [[ -x "$tree/bin/lens" ]] || { echo "make build did not emit $tree/bin/lens" >&2; return 1; }
-}
-
-# lens_ensure_go — install the distro Go toolchain (plus make) when missing.
-# Any Go >= 1.21 is enough: GOTOOLCHAIN=auto downloads the pinned release.
-# lens_ensure_git — install git when it is missing. Bootstrap reads the
-# checkout's release tag before its dnf step, and a checkout copied to a
-# host without git must get git first, not fail (or read as untagged).
-lens_ensure_git() {
-  command -v git >/dev/null 2>&1 && return 0
-  dnf install -y git >/dev/null || return
-  command -v git >/dev/null 2>&1
-}
-
-lens_ensure_go() {
-  local -a missing=()
-  command -v go >/dev/null 2>&1 || missing+=(golang)
-  command -v make >/dev/null 2>&1 || missing+=(make)
-  (( ${#missing[@]} )) || return 0
-  dnf install -y "${missing[@]}" >/dev/null || return
-  command -v go >/dev/null 2>&1 && command -v make >/dev/null 2>&1
 }
 
 # lens_install_cli SRC CLI OWNER — install the operator CLI as a copy of

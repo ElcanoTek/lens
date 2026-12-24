@@ -45,15 +45,17 @@ import (
 // Service is the systemd unit the operator commands drive.
 const Service = "lens.service"
 
-// preserveEnv is what crosses sudo. The first seven are the bash CLI's list
+// preserveEnv is what crosses sudo. The first ones are the bash CLI's list
 // (update.sh reads them); LENS_APP_USER and LENS_HOME are added because the
 // Go CLI re-executes itself under sudo, and the re-run must see the same
 // install the operator pointed it at.
 var preserveEnv = []string{
-	"LENS_SRC_DIR", "LENS_APP_DIR", "LENS_UPDATE_YES", "LENS_UPDATE_BRANCH",
+	"LENS_SRC_DIR", "LENS_APP_DIR", "LENS_UPDATE_YES",
 	"LENS_UPDATE_SKIP_DEEP", "LENS_KEEP_ROLLBACKS", "EDITOR",
 	"LENS_APP_USER", "LENS_HOME", "LENS_FROM_SOURCE", "LENS_UPDATE_TAG", "LENS_ALLOW_DOWNGRADE",
 	"LENS_UPDATE_SKIP_CADDY",
+	// Optional: releases are public, but a token raises GitHub's API limit.
+	"GITHUB_TOKEN", "GH_TOKEN",
 }
 
 // CLI holds every side effect of the operator commands. New fills each field
@@ -154,14 +156,10 @@ func AppDir() string { return New().appDir() }
 // ServiceUser is the service account (LENS_APP_USER, default lens).
 func ServiceUser() string { return New().serviceUser() }
 
-// appDir and srcDir are cleaned (no trailing slash, no "//" or "."), the
-// one spelling the deploy scripts use too: /opt/lens/ must name the same
+// appDir is cleaned (no trailing slash, no "//" or "."), the one spelling the deploy scripts use too: /opt/lens/ must name the same
 // tree as /opt/lens, and ${APP_DIR}.staging.* must sit beside it, not in it.
 func (c *CLI) appDir() string {
 	return filepath.Clean(firstNonEmpty(c.Getenv("LENS_APP_DIR"), "/opt/lens"))
-}
-func (c *CLI) srcDir() string {
-	return filepath.Clean(firstNonEmpty(c.Getenv("LENS_SRC_DIR"), "/opt/lens-src"))
 }
 func (c *CLI) envFile() string { return filepath.Join(c.appDir(), ".env") }
 func (c *CLI) serviceUser() string {
@@ -211,8 +209,7 @@ func (c *CLI) Main(cmd string, args []string) int {
 		case "update":
 			return c.releaseScript(cmd, "update.sh", nil, args)
 		case "rebuild":
-			// Rebuild and restart the current release's commit, without
-			// fetching a newer one.
+			// Deploy the current release again, from its signed files.
 			return c.releaseScript(cmd, "update.sh", []string{"LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1"}, args)
 		case "rollback":
 			return c.releaseScript(cmd, "rollback.sh", nil, args)
@@ -243,14 +240,13 @@ func (c *CLI) Main(cmd string, args []string) int {
 }
 
 // releaseScript runs scripts/<script> from the current release on the new
-// layout (F-127 redesign, R5): never from the source clone, which is
-// root-only (0700) and which root uses only to fetch and build. A caller who
-// is not root re-runs `lens cmd args...` under sudo before touching anything,
-// so an operator needs no access to the clone. As root, this binary (the
+// layout (F-127 redesign, R5). A caller who is not root re-runs `lens cmd
+// args...` under sudo before touching anything. As root, this binary (the
 // root-owned CLI) first verifies the whole current release: every file the
 // script sources (scripts/lib/*.sh) runs as root too, so checking the named
 // script alone is not enough. The script then runs from the verified
-// releases/<id> folder, told the clone with --repo.
+// releases/<id> folder; the same scripts are in /usr/local/lib/lens for a box
+// whose current release cannot run its own.
 func (c *CLI) releaseScript(cmd, script string, env, args []string) int {
 	if c.Geteuid() != 0 {
 		return c.reexecAsRoot(cmd, args)
@@ -263,9 +259,6 @@ func (c *CLI) releaseScript(cmd, script string, env, args []string) int {
 	path := filepath.Join(dir, "scripts", script)
 	argv := append([]string{"env"}, env...)
 	argv = append(argv, "bash", path)
-	if script == "update.sh" {
-		argv = append(argv, "--repo", c.srcDir())
-	}
 	return c.exec(append(argv, args...), "")
 }
 
@@ -388,18 +381,20 @@ Service
   lens serve [--addr 127.0.0.1:8808]   run the dashboard/API/MCP server (systemd does this)
 
 Deploy and maintain
-  lens update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade] [--from-source]
-                                fetch + verify signed release (or build from source) + restart;
+  lens update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade]
+                                download + verify the latest signed release (or --tag) + restart;
                                 switch back on failure (unattended: LENS_UPDATE_YES=1 lens update)
-  lens rebuild [--from-source]  re-stage + restart the current release's commit (no fetch)
+  lens rebuild                  deploy the current release again from its signed files + restart
   lens rollback                 switch back to the previous release folder and restart
   lens migrate-layout --tag vYYYY.MM.DD.N | --resume
                                 move a box installed before release folders to them, once,
                                 from that release's verified binary (lens migrate-layout --help)
   lens doctor [--json] [--strict] [--public-url https://HOST]
                                 read-only diagnostics (including auth + runtime)
-  lens host check|update|tools|upgrade [--yes] [--dry-run]
-                                packages, optional Node/npm/Go, stable Fedora
+  lens host check|update|upgrade [--yes] [--dry-run]
+                                packages, stable Fedora
+  lens extract-deploy DIR       write the unit, proxy configs and operator scripts this
+                                binary carries into DIR (deploys use it)
   lens env [show]               print /opt/lens/.env (secrets redacted)
   lens env edit [FILE]          edit /opt/lens/.env in $EDITOR, then: lens restart
                                 (FILE: /opt/lens/.env.shared, on boxes with release folders)

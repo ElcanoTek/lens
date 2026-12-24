@@ -35,7 +35,9 @@ Go, version 1.21 or newer, and `make`. `go.mod` pins the exact toolchain
 (currently 1.27.5); the Makefile exports `GOTOOLCHAIN=auto`, so an older local
 Go downloads the pinned release on first use instead of failing. CI builds with
 the pinned release, and the deploy-build job also proves an older distro Go
-(1.24) still gets there.
+(1.24) still gets there. Servers build nothing: they install the signed
+binaries `release.yml` publishes from `main`, so a change reaches a box only
+through a release.
 
 ```bash
 git clone https://github.com/ElcanoTek/lens.git
@@ -79,9 +81,10 @@ Two things to know about the suite:
   `config.json`. Keep new tests that way; don't read the working directory.
 
 `internal/deploytest` runs the bash deploy scripts end to end against a scratch
-tree with stub tools on `PATH` (needs `bash`, `rsync`, `jq`; skips without
-them). One test — the Python-era `update.sh` re-execing into the Go one — only
-runs as root; CI runs it separately under `sudo`.
+tree with stub tools on `PATH` (needs `bash`, `git`, `jq`; the cases for older
+update scripts also need `rsync`; each skips without its tools). The
+release-folder cases only run as root; CI runs them separately under `sudo`,
+from a list in `tests.yml` that a test keeps complete.
 
 ## Linting and checks
 

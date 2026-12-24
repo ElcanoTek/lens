@@ -143,7 +143,7 @@ func TestReleaseWorkflowLabelsTheLayoutFromTheCommit(t *testing.T) {
 // (a Go install on the old layout, or a Python-era one) it stops before any
 // step and prints the out-of-band migration, leaving the home as it was.
 func TestBootstrapRefusesAnOldLayoutHome(t *testing.T) {
-	requireTools(t, "git", "flock")
+	requireTools(t, "flock")
 	for name, files := range map[string]map[string]string{
 		"Go release":     {"bin/lens": "#!/bin/sh\necho ran >> RAN\n", ".env": "OPENROUTER_API_KEY=k\n", "managed-files/x": "x"},
 		"Python release": {"web_service.py": "python", ".venv/bin/python": "python", ".env": "OPENROUTER_API_KEY=k\n"},
@@ -153,10 +153,9 @@ func TestBootstrapRefusesAnOldLayoutHome(t *testing.T) {
 			src, app := filepath.Join(dir, "src"), filepath.Join(dir, "lens")
 			for _, rel := range []string{"scripts/bootstrap.sh", "scripts/lib/deploy.sh", "scripts/lib/release.sh",
 				"scripts/lib/layout2.sh", "scripts/lib/hostname.sh", "scripts/lib/caddy-site.sh", "scripts/lib/dnscheck.sh",
-				"scripts/version.sh", "deploy/layout", "go.mod"} {
+				"scripts/cosign.lock", "deploy/layout"} {
 				write(t, filepath.Join(src, rel), read(t, rel), 0o755)
 			}
-			write(t, filepath.Join(src, "cmd/lens/main.go"), "package main\n", 0o644)
 			tree(t, app, files)
 			giveOldHomeToService(t, app)
 			stubs := filepath.Join(dir, "stubs")
@@ -180,7 +179,7 @@ func TestBootstrapRefusesAnOldLayoutHome(t *testing.T) {
 					t.Fatalf("%s changed", rel)
 				}
 			}
-			if exists(filepath.Join(app, "RAN")) || exists(filepath.Join(dir, "lens-src")) {
+			if exists(filepath.Join(app, "RAN")) || exists(filepath.Join(dir, "lib")) {
 				t.Fatal("bootstrap acted on the old home")
 			}
 		})
@@ -232,7 +231,7 @@ func TestEveryReleaseSwitchRefusesWhileAMigrationIsPartWay(t *testing.T) {
 		src, app := filepath.Join(dir, "src"), filepath.Join(dir, "lens")
 		for _, rel := range []string{"scripts/bootstrap.sh", "scripts/lib/deploy.sh", "scripts/lib/release.sh",
 			"scripts/lib/layout2.sh", "scripts/lib/hostname.sh", "scripts/lib/caddy-site.sh", "scripts/lib/dnscheck.sh",
-			"scripts/version.sh", "deploy/layout", "go.mod"} {
+			"scripts/cosign.lock", "deploy/layout"} {
 			write(t, filepath.Join(src, rel), read(t, rel), 0o755)
 		}
 		tree(t, app, map[string]string{"releases/r1/bin/lens": "x"})

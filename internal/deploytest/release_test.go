@@ -177,6 +177,29 @@ type releaseFixture struct {
 	failVerify bool
 	// layout, when non-zero, is the "layout" release.json declares.
 	layout int
+	// older are the releases published before tag, still served.
+	older map[string]olderRelease
+	// fetched is every release file served, as TAG/NAME.
+	fetched []string
+}
+
+type olderRelease struct {
+	commit string
+	body   []byte
+	layout int
+}
+
+// publish makes tag the latest release, built from commit, and keeps
+// serving the one that was.
+func (f *releaseFixture) publish(tag, commit string, body []byte) {
+	f.update(func(f *releaseFixture) {
+		if f.older == nil {
+			f.older = map[string]olderRelease{}
+		}
+		f.older[f.tag] = olderRelease{f.commit, f.binaryBody, f.layout}
+		delete(f.older, tag)
+		f.tag, f.commit, f.layout, f.binaryBody = tag, commit, 2, body
+	})
 }
 
 func (f *releaseFixture) update(fn func(*releaseFixture)) {
@@ -234,22 +257,30 @@ esac
 
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		tagVal := f.tag
-		relTag := f.tag
+		latest := f.tag
+		tagVal, commit, body, layoutVal := f.tag, f.commit, f.binaryBody, f.layout
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/releases/"); ok {
+			f.fetched = append(f.fetched, rest)
+			asked, _, _ := strings.Cut(rest, "/")
+			if o, ok := f.older[asked]; ok {
+				tagVal, commit, body, layoutVal = asked, o.commit, o.body, o.layout
+			}
+		}
+		relTag := tagVal
 		if f.wrongTag {
 			relTag = "v2026.01.01.1"
 		}
-		relCommit := f.commit
+		relCommit := commit
 		if f.wrongSHA {
 			relCommit = strings.Repeat("f", 40)
 		}
-		binBytes := append([]byte(nil), f.binaryBody...)
+		binBytes := append([]byte(nil), body...)
 		tamperBin := f.tamperBin
 		tamperJSON := f.tamperJSON
 		failVerify := f.failVerify
 		layout := ""
-		if f.layout != 0 {
-			layout = fmt.Sprintf(`,"layout":%d`, f.layout)
+		if layoutVal != 0 {
+			layout = fmt.Sprintf(`,"layout":%d`, layoutVal)
 		}
 		f.mu.Unlock()
 
@@ -262,7 +293,7 @@ esac
 
 		switch r.URL.Path {
 		case "/latest":
-			_, _ = fmt.Fprintf(w, `{"tag_name":%q}`, tagVal)
+			_, _ = fmt.Fprintf(w, `{"tag_name":%q}`, latest)
 		case "/cosign/cosign-linux-amd64", "/cosign/cosign-linux-arm64":
 			_, _ = w.Write(cosignScript)
 		case "/releases/" + tagVal + "/SHA256SUMS":
@@ -325,77 +356,142 @@ func TestReleaseVerifyAndFetchContract(t *testing.T) {
 	f := newReleaseFixture(t, tag, commit)
 	outDir := filepath.Join(filepath.Dir(f.root), "staged")
 
+	f.update(func(f *releaseFixture) { f.layout = 2 })
 	call := fmt.Sprintf(`. %q
 tag="$(lens_release_latest_tag)"
 [ "$tag" = %q ]
-lens_release_verify_manifest %q "$tag" %q %q
-bin="$(lens_release_fetch %q "$tag" %q %q %q)"
+bin="$(lens_release_fetch "$tag" %q %q)"
+[ "$(lens_release_commit %q)" = %q ]
 "$bin" --version
-`, f.lib, tag, f.root, commit, f.cache, f.root, outDir, f.cache, commit)
+lens_release_verify_dir "$tag" %q %q
+`, f.lib, tag, outDir, f.cache, outDir, commit, outDir, f.cache)
 
 	r := bash(t, call, nil, extend(f.env()...))
 	if r.code != 0 || !strings.Contains(r.stdout, commit) {
 		t.Fatalf("release verify+fetch failed (%d):\nstdout=%s\nstderr=%s", r.code, r.stdout, r.stderr)
 	}
 
-	// Tampered binary is rejected.
-	f.update(func(f *releaseFixture) { f.tamperBin = true })
-	r = bash(t, fmt.Sprintf(`. %q && lens_release_fetch %q %q %q %q %q`,
-		f.lib, f.root, tag, filepath.Join(filepath.Dir(f.root), "bad-bin"), f.cache, commit),
-		nil, extend(f.env()...))
-	f.update(func(f *releaseFixture) { f.tamperBin = false })
+	// A file changed after the download fails the check bootstrap.sh makes
+	// again when it is handed the folder.
+	bin := filepath.Join(outDir, "lens-linux-amd64")
+	if !exists(bin) {
+		bin = filepath.Join(outDir, "lens-linux-arm64")
+	}
+	write(t, bin, readFile(t, bin)+"# changed\n", 0o755)
+	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_dir %q %q %q`, f.lib, tag, outDir, f.cache), nil, extend(f.env()...))
 	if r.code == 0 || !strings.Contains(r.stderr, "does not match the signed SHA256SUMS") {
-		t.Fatalf("tampered binary was not rejected: (%d, %s)", r.code, r.stderr)
+		t.Fatalf("a file changed after the download passed: (%d, %s)", r.code, r.stderr)
 	}
 
-	// Tampered release.json is rejected.
-	f.update(func(f *releaseFixture) { f.tamperJSON = true })
-	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`,
-		f.lib, f.root, tag, commit, f.cache),
-		nil, extend(f.env()...))
-	f.update(func(f *releaseFixture) { f.tamperJSON = false })
-	if r.code == 0 || !strings.Contains(r.stderr, "release.json does not match the signed SHA256SUMS") {
-		t.Fatalf("tampered release.json was not rejected: (%d, %s)", r.code, r.stderr)
+	for _, c := range []struct {
+		name string
+		set  func(f *releaseFixture, on bool)
+		want string
+	}{
+		{"tampered binary", func(f *releaseFixture, on bool) { f.tamperBin = on }, "does not match the signed SHA256SUMS"},
+		{"tampered release.json", func(f *releaseFixture, on bool) { f.tamperJSON = on }, "release.json does not match the signed SHA256SUMS"},
+		{"wrong tag in release.json", func(f *releaseFixture, on bool) { f.wrongTag = on }, "release.json does not name " + tag},
+		{"invalid signature", func(f *releaseFixture, on bool) { f.failVerify = on }, "signature verification FAILED"},
+	} {
+		f.update(func(f *releaseFixture) { c.set(f, true) })
+		bad := filepath.Join(filepath.Dir(f.root), "bad")
+		r = bash(t, fmt.Sprintf(`. %q && lens_release_fetch %q %q %q`, f.lib, tag, bad, f.cache), nil, extend(f.env()...))
+		f.update(func(f *releaseFixture) { c.set(f, false) })
+		if r.code == 0 || !strings.Contains(r.stderr, c.want) {
+			t.Errorf("%s was not rejected: (%d, %s)", c.name, r.code, r.stderr)
+		}
+		if left, _ := os.ReadDir(bad); len(left) != 0 || strings.TrimSpace(r.stdout) != "" {
+			t.Errorf("%s: files or a path came out: %v %q", c.name, left, r.stdout)
+		}
 	}
-
-	// Wrong tag in release.json is rejected.
-	f.update(func(f *releaseFixture) { f.wrongTag = true })
-	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`,
-		f.lib, f.root, tag, commit, f.cache),
-		nil, extend(f.env()...))
-	f.update(func(f *releaseFixture) { f.wrongTag = false })
-	if r.code == 0 || !strings.Contains(r.stderr, "release.json does not name "+tag) {
-		t.Fatalf("wrong tag in release.json was not rejected: (%d, %s)", r.code, r.stderr)
-	}
-
-	// Wrong commit in release.json is rejected.
-	f.update(func(f *releaseFixture) { f.wrongSHA = true })
-	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`,
-		f.lib, f.root, tag, commit, f.cache),
-		nil, extend(f.env()...))
-	f.update(func(f *releaseFixture) { f.wrongSHA = false })
-	if r.code == 0 || !strings.Contains(r.stderr, "does not name commit "+commit) {
-		t.Fatalf("wrong commit in release.json was not rejected: (%d, %s)", r.code, r.stderr)
-	}
-
-	// Invalid Sigstore bundle is rejected.
-	f.update(func(f *releaseFixture) { f.failVerify = true })
-	r = bash(t, fmt.Sprintf(`. %q && lens_release_verify_manifest %q %q %q %q`,
-		f.lib, f.root, tag, commit, f.cache),
-		nil, extend(f.env()...))
-	f.update(func(f *releaseFixture) { f.failVerify = false })
-	if r.code == 0 || !strings.Contains(r.stderr, "signature verification FAILED") {
-		t.Fatalf("invalid signature was not rejected: (%d, %s)", r.code, r.stderr)
+	if left, _ := os.ReadDir(f.tmp); len(left) != 0 {
+		t.Errorf("temp folders left in the deploy folder: %v", left)
 	}
 
 	// Tampered cosign binary is rejected when cosign.lock does not match.
 	write(t, filepath.Join(f.root, "scripts/cosign.lock"),
 		"version v3.1.4\nlinux/amd64 "+strings.Repeat("0", 64)+"\nlinux/arm64 "+strings.Repeat("0", 64)+"\n", 0o644)
-	r = bash(t, fmt.Sprintf(`. %q && lens_release_cosign %q %q`,
-		f.lib, f.root, filepath.Join(filepath.Dir(f.root), "bad-cosign")),
+	r = bash(t, fmt.Sprintf(`. %q && lens_release_cosign %q`,
+		f.lib, filepath.Join(filepath.Dir(f.root), "bad-cosign")),
 		nil, extend(f.env()...))
 	if r.code == 0 || !strings.Contains(r.stderr, "does not match the digest pinned in cosign.lock") {
 		t.Fatalf("tampered cosign was not rejected: (%d, %s)", r.code, r.stderr)
+	}
+}
+
+// Releases are public: no token is needed. One that is set goes only to
+// api.github.com, on curl's stdin (argv is world-readable in ps), and one
+// GitHub refuses does not stop the update.
+func TestReleaseAPITokenIsOptionalAndNeverInArgv(t *testing.T) {
+	const token = "ghp_testtoken123"
+	const api = "https://api.github.com/repos/ElcanoTek/lens/releases/latest"
+	for _, c := range []struct {
+		name, url string
+		env       []string
+		refuse    bool
+		withToken string // requests made with the token, then without
+	}{
+		{"no token", api, nil, false, "no"},
+		{"GITHUB_TOKEN", api, []string{"GITHUB_TOKEN=" + token}, false, "yes"},
+		{"GH_TOKEN", api, []string{"GH_TOKEN=" + token}, false, "yes"},
+		{"refused token", api, []string{"GITHUB_TOKEN=" + token}, true, "yes no"},
+		{"another host", "https://mirror.example/latest", []string{"GITHUB_TOKEN=" + token}, false, "no"},
+		{"a token that is a curl option", api, []string{"GITHUB_TOKEN=x\"\nurl = \"https://evil.example"}, false, "no"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			argv, got := filepath.Join(dir, "argv"), filepath.Join(dir, "got")
+			refuse := ""
+			if c.refuse {
+				refuse = "exit 22"
+			}
+			stub(t, dir, "curl", `echo "$*" >> "`+argv+`"
+case "$*" in
+  *"--config -"*) cat >> "`+dir+`/stdin"; echo yes >> "`+got+`"; `+refuse+` ;;
+  *) echo no >> "`+got+`" ;;
+esac
+echo '{"tag_name": "v2026.12.20.1"}'`)
+			r := bash(t, `. "$1"; lens_release_latest_tag`, []string{filepath.Join(repo(t), "scripts/lib/release.sh")},
+				extend(append([]string{"PATH=" + dir + ":" + os.Getenv("PATH"), "GITHUB_TOKEN=", "GH_TOKEN=",
+					"LENS_RELEASE_LATEST_URL=" + c.url}, c.env...)...))
+			if r.code != 0 || r.stdout != "v2026.12.20.1" {
+				t.Fatalf("exit %d %q %s", r.code, r.stdout, r.stderr)
+			}
+			if g := strings.Join(strings.Fields(readFile(t, got)), " "); g != c.withToken {
+				t.Errorf("requests with a token: %q, want %q", g, c.withToken)
+			}
+			if a := readFile(t, argv); strings.Contains(a, token) || strings.Contains(a, "Bearer") {
+				t.Errorf("the token is in curl's argv: %s", a)
+			}
+			if strings.HasPrefix(c.withToken, "yes") && readFile(t, filepath.Join(dir, "stdin")) != "header = \"Authorization: Bearer "+token+"\"\n" {
+				t.Errorf("curl's stdin: %q", readFile(t, filepath.Join(dir, "stdin")))
+			}
+			if strings.Contains(r.stderr, token) {
+				t.Errorf("the token was printed: %s", r.stderr)
+			}
+
+			// install.sh asks the same way; it stops here, at a name that is
+			// no release tag.
+			for _, f := range []string{"argv", "got", "stdin"} {
+				_ = os.Remove(filepath.Join(dir, f))
+			}
+			stub(t, dir, "curl", strings.ReplaceAll(readFile(t, filepath.Join(dir, "curl")), "v2026.12.20.1", "main"))
+			stub(t, dir, "dnf", "exit 0")
+			r = runCmd(t, []string{bashPath(t), filepath.Join(repo(t), "install.sh")}, env(append([]string{
+				"PATH=" + dir + ":" + os.Getenv("PATH"), "GITHUB_TOKEN=", "GH_TOKEN=", "LENS_RELEASE_LATEST_URL=" + c.url,
+				"LENS_UPDATE_TEST_NONROOT=1", "LENS_APP_DIR=" + filepath.Join(dir, "app"), "LENS_RELEASE_ARCH=amd64",
+				"LENS_DEPLOY_TMP=" + filepath.Join(dir, "tmp"), "LENS_COSIGN_CACHE=" + filepath.Join(dir, "cosign"),
+			}, c.env...)...))
+			if r.code == 0 || !strings.Contains(r.stderr, "not a release tag: main") {
+				t.Fatalf("install.sh: exit %d %s", r.code, r.stderr)
+			}
+			if g := strings.Join(strings.Fields(readFile(t, got)), " "); g != c.withToken {
+				t.Errorf("install.sh's requests with a token: %q, want %q", g, c.withToken)
+			}
+			if out := readFile(t, argv) + r.stdout + r.stderr; strings.Contains(out, token) {
+				t.Errorf("install.sh shows the token: %s", out)
+			}
+		})
 	}
 }
 

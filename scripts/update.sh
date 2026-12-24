@@ -3,17 +3,27 @@
 # Copyright (c) 2026 ElcanoTek, Inc.
 # scripts/update.sh — staged update for a Lens install on release folders.
 #
-# The Lens home is root's (root-trusted, F-127 redesign, scripts/lib/layout2.sh)
-# and root reaches the service's files only by running a process as the
-# service. The run has two halves. The current release's copy of this script
-# fetches and verifies the target in the root-only clone (--repo, never this
-# script's own location) and stages it as a new, sealed releases/<id>; it
-# then re-executes the staged release's own copy (LENS_UPDATE_STAGED=<id>),
-# which switches current to it, installs its unit and CLI, restarts and
-# health-checks, and on failure switches back. Nothing is rsynced into or out
-# of the home and no snapshot of it is taken: rollback is a switch between
+# A Lens box installs signed CI releases and nothing else: no source checkout,
+# no git, no Go or Node (docs/DEPLOYMENT.md). The Lens home is root's
+# (root-trusted, F-127 redesign, scripts/lib/layout2.sh) and root reaches the
+# service's files only by running a process as the service.
+#
+# The run has two halves. The first (the current release's copy of this
+# script, or the one installed in /usr/local/lib/lens) finds the latest
+# published release (or --tag), refuses an automatic downgrade, downloads and
+# verifies the release against the cosign pin beside it (lib/release.sh), and
+# stages it as a new, sealed releases/<tag>, whose scripts and unit the
+# verified binary writes itself (lens extract-deploy). It then re-executes the
+# staged release's own copy (LENS_UPDATE_STAGED=<tag>), which switches current
+# to it, installs its unit, CLI and /usr/local/lib/lens, restarts and
+# health-checks, and on failure switches back. Rollback is a switch between
 # release folders. Once healthy it prunes older releases and purges retired
 # trees older than 14 days.
+#
+# A box last updated by a release that still kept a root-only clone
+# (/opt/lens-src) needs one update: its update.sh stages this release from the
+# clone and re-executes the staged copy, --repo and all, which finishes
+# without the clone. Nothing reads /opt/lens-src after that.
 #
 # A box still on the old layout (the home the service's, `chown -R lens:lens
 # /opt/lens`) is refused before any step, with the migration procedure (lens
@@ -27,7 +37,9 @@ set -euo pipefail
 # (and so not root-trusted), under 077 the service could not read them.
 umask 022
 
-SRC_DIR="${SRC_DIR:-${LENS_SRC_DIR:-/opt/lens-src}}"
+# The source checkout boxes had before releases were binary-only. Never read:
+# named only to say it can be deleted, and to purge what was retired beside it.
+OLD_SRC_DIR="${LENS_SRC_DIR:-/opt/lens-src}"
 APP_DIR="${APP_DIR:-${LENS_APP_DIR:-/opt/lens}}"
 # The service account: APP_USER, else LENS_APP_USER (the name the operator
 # CLI uses and carries across sudo), else lens.
@@ -42,7 +54,7 @@ MOTD_FILE="${LENS_MOTD_FILE:-/etc/motd}"
 CADDYFILE="${LENS_CADDYFILE:-/etc/caddy/Caddyfile}"
 ORIG_ARGS=("$@")
 FROM_SOURCE="${LENS_FROM_SOURCE:-0}"
-EXPLICIT_ARTIFACT=0
+REBUILD="${LENS_UPDATE_NO_PULL:-0}" # lens rebuild: the current release again
 RELEASE_TAG="${LENS_UPDATE_TAG:-${LENS_RELEASE_TAG:-}}"
 EXPLICIT_TAG=0
 [[ -n "$RELEASE_TAG" ]] && EXPLICIT_TAG=1
@@ -50,8 +62,8 @@ ALLOW_DOWNGRADE="${LENS_ALLOW_DOWNGRADE:-0}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --yes|-y) export LENS_UPDATE_YES=1; shift ;;
-    --from-source) FROM_SOURCE=1; EXPLICIT_ARTIFACT=0; export LENS_FROM_SOURCE=1; shift ;;
-    --artifact) FROM_SOURCE=0; EXPLICIT_ARTIFACT=1; export LENS_FROM_SOURCE=0; shift ;;
+    --from-source) FROM_SOURCE=1; shift ;; # refused below, with the reason
+    --artifact) FROM_SOURCE=0; shift ;; # the only way now; kept for scripts that pass it
     --allow-downgrade) ALLOW_DOWNGRADE=1; export LENS_ALLOW_DOWNGRADE=1; shift ;;
     --tag)
       [[ $# -ge 2 && -n "${2:-}" ]] || { echo "--tag requires a release tag (vYYYY.MM.DD.N)" >&2; exit 2; }
@@ -59,15 +71,17 @@ while [[ $# -gt 0 ]]; do
     --tag=*)
       RELEASE_TAG="${1#--tag=}"; EXPLICIT_TAG=1; export LENS_UPDATE_TAG="$RELEASE_TAG"; shift ;;
     --repo)
-      [[ $# -ge 2 && -n "${2:-}" ]] || { echo "--repo requires the source clone's path" >&2; exit 2; }
-      SRC_DIR="$2"; shift 2 ;;
-    --help|-h) echo 'Usage: lens update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade] [--from-source] (or lens rebuild [--from-source] to deploy the current checkout)'; exit 0 ;;
+      # What an update.sh from before binary-only releases passes: its clone.
+      [[ $# -ge 2 && -n "${2:-}" ]] || { echo "--repo requires a path" >&2; exit 2; }
+      OLD_SRC_DIR="$2"; shift 2 ;;
+    --help|-h) echo 'Usage: lens update [--yes] [--tag vYYYY.MM.DD.N] [--allow-downgrade] (or lens rebuild, to deploy the current release again)'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 set -- "${ORIG_ARGS[@]}"
-# The libraries beside this script: a release folder's (or, on an old-layout
-# box that fetched this release, the clone's, which only reaches the refusal).
+# The libraries beside this script: a release folder's, /usr/local/lib/lens's
+# (or, on an old-layout box that fetched this release, its clone's, which only
+# reaches the refusal).
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/deploy.sh
 . "$SCRIPT_DIR/lib/deploy.sh"
@@ -76,7 +90,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/layout2.sh
 . "$SCRIPT_DIR/lib/layout2.sh"
 # One spelling for root's own paths: no trailing slash (lens_clean_dir).
-SRC_DIR="$(lens_clean_dir "$SRC_DIR")"
+OLD_SRC_DIR="$(lens_clean_dir "$OLD_SRC_DIR")"
 APP_DIR="$(lens_clean_dir "$APP_DIR")"
 
 if [[ -t 1 && "${TERM:-}" != "dumb" ]]; then
@@ -92,26 +106,11 @@ warn() { printf '%s! %s%s\n' "$c_yellow" "$*" "$c_reset" >&2; }
 die()  { printf '%s✗ %s%s\n' "$c_red" "$*" "$c_reset" >&2; exit 1; }
 
 [[ $EUID -eq 0 || "${LENS_UPDATE_TEST_NONROOT:-0}" == 1 ]] || die "run as root: sudo lens update"
-# deployed_is SHA [ID]: the live install already runs SHA, so there is
-# nothing to update: .deployed-revision says so, current names a release
-# built from SHA, and bin goes through it (a current an operator pointed back
-# by hand, or a bin link that went missing, leaves .deployed-revision
-# behind, and the update repairs them). Given ID (a signed release's tag),
-# current must be releases/ID too: a source build of the same commit
-# (releases/src-<sha12>-<utc>) is not the signed release, and the update
-# switches to it.
-deployed_is() {
-  local cur
-  [[ "$(cat "$APP_DIR/.deployed-revision" 2>/dev/null || true)" == "$1" ]] || return 1
-  cur="$(lens_l2_target "$APP_DIR" current)"
-  [[ -n "$cur" && "$(readlink -- "$APP_DIR/bin" 2>/dev/null)" == current/bin ]] || return 1
-  [[ -z "${2:-}" || "$cur" == "$2" ]] || return 1
-  [[ "$(lens_l2_revision "$APP_DIR" "$cur" 2>/dev/null)" == "$1" ]]
-}
-
-[[ -d "$SRC_DIR/.git" ]] || die "no source checkout at $SRC_DIR"
-[[ -d "$APP_DIR" ]]      || die "no existing install at $APP_DIR"
+[[ -d "$APP_DIR" ]] || die "no existing install at $APP_DIR"
 lens_lock "$@"
+# After the lock, which runs $0 again (a relative one still resolves). An
+# older update.sh starts this from inside its clone, which can be deleted now.
+cd /
 
 # A box lens migrate-layout is part way through is finished by --resume
 # alone: an update could prune or replace the release its journal names.
@@ -120,8 +119,8 @@ if lens_migration_pending "$APP_DIR"; then
   die "not updating a box lens migrate-layout is part way through"
 fi
 # The layout (F-127 redesign): $APP_DIR must be root's (root-trusted) with
-# release folders. bash answers first (no verified binary yet); the current
-# release's binary checks the clone below.
+# release folders. bash answers first (no verified binary yet); the staged
+# release's binary confirms it below.
 NEW_LAYOUT=0
 layout_rc=0
 lens_layout2_home "$APP_DIR" || layout_rc=$?
@@ -138,185 +137,71 @@ if [[ "$NEW_LAYOUT" != 1 ]]; then
   lens_migrate_procedure >&2
   die "$APP_DIR is on the old layout; nothing changed. Migrate it as above."
 fi
-# Set only by this script, when the current release's copy hands the
-# install to the copy in the release it just staged.
+# Set only by this script (or the update.sh of the release before), when the
+# running copy hands the install to the copy in the release it just staged.
 STAGED_ID="${LENS_UPDATE_STAGED:-}"
-# Every release must say it is layout 2 (R4): one published before the
-# release folders is refused at its signed release.json.
-export LENS_RELEASE_NEED_LAYOUT2=1
+if [[ "$FROM_SOURCE" == 1 || "$STAGED_ID" == src-* ]]; then
+  die "Lens installs signed CI releases only: a box has no source checkout and builds nothing, so --from-source is gone. Merge to main, let CI publish the release, then run: lens update (or lens update --tag vYYYY.MM.DD.N). Live install untouched"
+fi
 # The current release's binary, root's: every directory to it passed the
 # root-trusted check, and so must the file itself.
 CUR_BIN="$(lens_l2_current_bin "$APP_DIR")" \
   || die "$APP_DIR/current/bin/lens is not root-trusted; stopping before anything changes"
-# Root runs git only in a clone nobody but root can write (R5).
-if [[ -z "$STAGED_ID" ]]; then
-  "$CUR_BIN" internal check-trusted-tree "$SRC_DIR" \
-    || die "the source clone $SRC_DIR is not root-only (see above); stopping before anything changes"
-fi
 
-if [[ -z "$STAGED_ID" ]]; then # the fetch: the staged release's copy skips it
-step "1/4  Fetching latest"
-cd "$SRC_DIR"
-git() { lens_git "$SRC_DIR" "$@"; }
-before_sha="$(git rev-parse HEAD)"
-[[ -z "$(git status --porcelain)" ]] || die "source checkout has local changes — commit or stash them first"
-if [[ "${LENS_UPDATE_NO_PULL:-0}" == "1" ]]; then
-  # lens rebuild rebuilds the current release's commit. The clone's HEAD is
-  # whatever the last update left, which after a switch back or lens
-  # rollback is the release that failed.
-  cur_rev="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)")" && [[ "$cur_rev" =~ ^[0-9a-f]{40}$ ]] \
-    || die "$APP_DIR/current has no REVISION to rebuild"
-  git checkout --quiet --detach "$cur_rev" || die "the current release's commit ${cur_rev:0:12} is not in $SRC_DIR"
-fi
-# What the box runs is the current release's commit, not the clone's HEAD:
-# a switch back or lens rollback leaves the clone on the release that was
-# left. "Nothing to update" and the incoming commits are asked of the live
-# commit (kept as the clone's HEAD when the clone lacks it).
-live_rev="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)" 2>/dev/null || true)"
-if [[ "$live_rev" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$live_rev^{commit}" 2>/dev/null; then
-  before_sha="$live_rev"
-fi
+# deployed_is TAG: the live install already runs TAG whole, so there is
+# nothing to update: current is releases/TAG, bin goes through it,
+# .deployed-revision names its commit, and /usr/local/lib/lens holds its
+# scripts. Anything short of that (a current an operator pointed back by hand,
+# a bin link or a script folder that went missing) is repaired by the update.
+deployed_is() {
+  local rev
+  [[ "$(lens_l2_target "$APP_DIR" current)" == "$1" ]] || return 1
+  [[ "$(readlink -- "$APP_DIR/bin" 2>/dev/null)" == current/bin ]] || return 1
+  rev="$(lens_l2_revision "$APP_DIR" "$1" 2>/dev/null)" && [[ -n "$rev" ]] || return 1
+  [[ "$(cat "$APP_DIR/.deployed-revision" 2>/dev/null || true)" == "$rev" ]] || return 1
+  lens_l2_lib_matches "$APP_DIR" "$1"
+}
 
-if [[ "$FROM_SOURCE" != "1" ]]; then
-  if [[ "${LENS_UPDATE_NO_PULL:-0}" == "1" ]]; then
-    after_sha="$before_sha"
-    if [[ -z "${RELEASE_TAG:-}" ]]; then
-      # Empty means HEAD carries no release tag; a failure stops here
-      # rather than reading as "no tag" and skipping the signed release.
-      RELEASE_TAG="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" released-at HEAD)" || die "could not read HEAD's release tag in $SRC_DIR"
-    fi
-    if [[ -z "$RELEASE_TAG" ]]; then
-      if [[ "$EXPLICIT_ARTIFACT" == "1" ]]; then
-        die "HEAD (${after_sha:0:12}) has no release tag — pass --from-source or run: lens update"
-      fi
-      FROM_SOURCE=1
-      export LENS_FROM_SOURCE=1
-      ok "rebuild-only mode — HEAD (${after_sha:0:12}) has no release tag; building current checkout from source"
-      say
-    else
-      tag_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null || true)"
-      [[ "$tag_sha" == "$after_sha" ]] || die "tag $RELEASE_TAG (${tag_sha:0:12}) does not match HEAD (${after_sha:0:12})"
-      lens_release_verify_manifest "$SRC_DIR" "$RELEASE_TAG" "$after_sha" "$LENS_COSIGN_CACHE" \
-        || die "release manifest verification failed for $RELEASE_TAG (if this release was pruned on GitHub, run: lens rebuild --from-source) — live install untouched"
-      ok "rebuild-only mode — skipping fetch, verifying signed release $RELEASE_TAG (${after_sha:0:12})"
-      say
-    fi
+if [[ -z "$STAGED_ID" ]]; then # the staged release's copy skips it
+  step "1/4  Finding the release"
+  cur_id="$(lens_l2_target "$APP_DIR" current)"
+  if [[ "$REBUILD" == 1 ]]; then
+    # lens rebuild deploys the current release again, from its signed files.
+    lens_release_valid_tag "$cur_id" \
+      || die "the current release (${cur_id:-none}) was built on this box, which Lens no longer does; run: lens update"
+    [[ -z "$RELEASE_TAG" || "$RELEASE_TAG" == "$cur_id" ]] \
+      || die "lens rebuild deploys the current release ($cur_id) again; for $RELEASE_TAG run: lens update --tag $RELEASE_TAG"
+    RELEASE_TAG="$cur_id"
+    ok "deploying the current release $RELEASE_TAG again"
   else
-    # A signed-release update: resolve the published release tag, fetch
-    # tags, verify the signed manifest, and check out the tag.
     if [[ -z "$RELEASE_TAG" ]]; then
-      RELEASE_TAG="$(lens_release_latest_tag)" || die "could not determine latest published release tag from GitHub"
+      RELEASE_TAG="$(lens_release_latest_tag)" || die "could not determine the latest published release from GitHub; live install untouched"
     fi
-    [[ "$RELEASE_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || die "invalid release tag: $RELEASE_TAG"
-    if [[ -x "$APP_DIR/bin/lens" ]]; then
-      current_ver="$("$APP_DIR/bin/lens" --version 2>/dev/null | awk '{print $2}' || true)"
-      if [[ -n "$current_ver" ]] && lens_release_older "$RELEASE_TAG" "$current_ver"; then
-        if [[ "$EXPLICIT_TAG" != "1" && "$ALLOW_DOWNGRADE" != "1" ]]; then
-          die "refusing automatic downgrade from $current_ver to older release $RELEASE_TAG (pass --tag $RELEASE_TAG or --allow-downgrade to roll back)"
-        fi
-        warn "rolling back from $current_ver to older release $RELEASE_TAG"
-      fi
+    lens_release_valid_tag "$RELEASE_TAG" || die "invalid release tag: $RELEASE_TAG; live install untouched"
+    # What the box runs: the current release's tag, or, for one built here
+    # before releases were binary-only, the version its binary reports.
+    cur_version="$cur_id"
+    lens_release_valid_tag "$cur_id" || cur_version="$("$CUR_BIN" --version 2>/dev/null | awk '{print $2}' || true)"
+    if [[ "$EXPLICIT_TAG" == 1 || "$ALLOW_DOWNGRADE" == 1 ]]; then
+      if lens_release_older "$RELEASE_TAG" "$cur_version"; then warn "going back from ${cur_version#v} to older release $RELEASE_TAG"; fi
+    else
+      lens_release_refuse_downgrade "$RELEASE_TAG" "$cur_version" || die "live install untouched"
     fi
-    git fetch --quiet --tags --force origin
-    after_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null)" \
-      || die "release tag $RELEASE_TAG not found in origin"
-    deployed_sha="$(tr -d '[:space:]' < "$APP_DIR/.deployed-revision" 2>/dev/null || true)"
-    if [[ -n "$deployed_sha" && "$deployed_sha" != "$after_sha" ]] && git merge-base --is-ancestor "$after_sha" "$deployed_sha" 2>/dev/null; then
-      if [[ "$EXPLICIT_TAG" != "1" && "$ALLOW_DOWNGRADE" != "1" ]]; then
-        die "refusing automatic downgrade from deployed commit ${deployed_sha:0:12} to ancestor release $RELEASE_TAG (${after_sha:0:12}) (pass --tag $RELEASE_TAG or --allow-downgrade to roll back)"
-      fi
-      warn "rolling back from deployed commit ${deployed_sha:0:12} to ancestor release $RELEASE_TAG (${after_sha:0:12})"
+    if deployed_is "$RELEASE_TAG"; then
+      ok "already on $RELEASE_TAG — nothing to update"
+      exit 0
     fi
-
-    if [[ "$before_sha" == "$after_sha" ]] && deployed_is "$after_sha" "$RELEASE_TAG"; then
-      ok "already on $RELEASE_TAG (${after_sha:0:12}) — nothing to update"; exit 0
-    fi
-    if [[ "$before_sha" != "$after_sha" ]]; then
-      say; printf '%s  incoming commits (%s):%s\n' "$c_dim" "$RELEASE_TAG" "$c_reset"
-      git --no-pager log --no-ext-diff --no-textconv --oneline --no-decorate "${before_sha}..${after_sha}" | sed 's/^/    /' || true; say
-    fi
-
+    say "  ${c_dim}current:${c_reset} ${cur_id:-none}"
+    say "  ${c_dim}release:${c_reset} $RELEASE_TAG  ${c_dim}https://github.com/${LENS_RELEASE_REPO}/releases/tag/${RELEASE_TAG}${c_reset}"
     if [[ "${LENS_UPDATE_YES:-0}" != "1" ]]; then
-      count="$(git rev-list --count "${before_sha}..${after_sha}" 2>/dev/null || echo 1)"
-      printf '%s?%s Deploy signed release %s%s%s (%s%d%s commits — %s..%s)? %s(y/N)%s ' \
-        "$c_cyan" "$c_reset" "$c_bold" "$RELEASE_TAG" "$c_reset" "$c_bold" "$count" "$c_reset" \
-        "${before_sha:0:12}" "${after_sha:0:12}" "$c_dim" "$c_reset"
-      read -r answer
+      printf '%s?%s Deploy signed release %s%s%s? %s(y/N)%s ' \
+        "$c_cyan" "$c_reset" "$c_bold" "$RELEASE_TAG" "$c_reset" "$c_dim" "$c_reset"
+      answer=""
+      read -r answer || true
       case "${answer,,}" in y|yes) ;; *) warn "cancelled"; exit 1 ;; esac
     fi
-
-    lens_release_verify_manifest "$SRC_DIR" "$RELEASE_TAG" "$after_sha" "$LENS_COSIGN_CACHE" \
-      || die "release manifest verification failed for $RELEASE_TAG — live install untouched"
-
-    git checkout --quiet --detach "refs/tags/$RELEASE_TAG"
-    ok "checked out verified release $RELEASE_TAG (${after_sha:0:12})"
-    # The staged release's own copy of this script takes over after staging.
-  fi
-elif [[ "${LENS_UPDATE_NO_PULL:-0}" == "1" ]]; then
-  after_sha="$before_sha"
-  ok "rebuild-only mode — skipping fetch, building ${after_sha:0:12}"
-  say
-else
-  git fetch --quiet --tags --force origin
-
-  # Resolve target branch.  If HEAD is attached we simply follow it.
-  # If detached, try to recover from a local branch at this commit;
-  # otherwise fall back to the repo's default branch (origin/HEAD).
-  current_branch="$(git rev-parse --abbrev-ref HEAD)"
-  if [[ -n "${LENS_UPDATE_BRANCH:-}" ]]; then
-    target_branch="$LENS_UPDATE_BRANCH"
-  elif [[ "$current_branch" != "HEAD" ]]; then
-    target_branch="$current_branch"
-  else
-    # Local branches only: `git branch --points-at` also lists the detached
-    # HEAD itself, as "(HEAD detached at …)".
-    mapfile -t matching < <(git for-each-ref --points-at HEAD --format='%(refname:short)' refs/heads/)
-    if [[ ${#matching[@]} -eq 1 ]]; then
-      target_branch="${matching[0]}"
-      warn "HEAD is detached — recovering tracked branch '$target_branch'"
-    elif [[ ${#matching[@]} -gt 1 ]]; then
-      target_branch="${matching[0]}"
-      warn "HEAD is detached — multiple local branches match; using '$target_branch'"
-    else
-      target_branch="$(git rev-parse --abbrev-ref origin/HEAD | sed 's|^origin/||')"
-      warn "HEAD is detached — defaulting to '$target_branch'"
-      warn "  (set LENS_UPDATE_BRANCH to override)"
-    fi
-  fi
-  target_ref="origin/$target_branch"
-  after_sha="$(git rev-parse "$target_ref")"
-  # On the release folders the target must know them, asked of the commit
-  # before the clone moves to it: a refused branch never becomes the one
-  # later updates follow, nor its bootstrap.sh the clone's.
-  if ! lens_l2_commit_layout "$SRC_DIR" "$after_sha"; then
-    die "$target_ref (${after_sha:0:12}) predates the layout-2 release folders (no deploy/layout saying 2); the clone is unchanged, live install untouched"
-  fi
-
-  if [[ "$before_sha" == "$after_sha" ]] && deployed_is "$after_sha"; then
-    ok "already on ${after_sha:0:12} — nothing to update"; exit 0
-  fi
-  say; printf '%s  incoming commits:%s\n' "$c_dim" "$c_reset"
-  git --no-pager log --no-ext-diff --no-textconv --oneline --no-decorate "${before_sha}..${after_sha}" | sed 's/^/    /'; say
-
-  if [[ "${LENS_UPDATE_YES:-0}" != "1" ]]; then
-    count="$(git rev-list --count "${before_sha}..${after_sha}")"
-    printf '%s?%s Apply %s%d%s commits — %s..%s? %s(y/N)%s ' \
-      "$c_cyan" "$c_reset" "$c_bold" "$count" "$c_reset" \
-      "${before_sha:0:12}" "${after_sha:0:12}" "$c_dim" "$c_reset"
-    read -r answer
-    case "${answer,,}" in y|yes) ;; *) warn "cancelled"; exit 1 ;; esac
-  fi
-
-  # Stay on a local branch — never detach HEAD.  If the branch already
-  # exists, fast-forward it; otherwise create it from the fetched ref.
-  if git show-ref --quiet --verify "refs/heads/$target_branch"; then
-    git checkout --quiet "$target_branch"
-    git merge --no-stat --ff-only "$target_ref" || die "$target_branch has diverged from $target_ref — resolve manually"
-  else
-    git checkout --quiet -b "$target_branch" "$target_ref"
   fi
 fi
-fi # end of the fetch
 
 # ── 1b. unified-auth key ─────────────────────────────────────────────────
 # Lens verifies the elcano_auth cookie with the auth service's PUBLIC key
@@ -456,8 +341,7 @@ ensure_caddy_global() {
     warn "$CADDYFILE is not a regular file — left alone; lens doctor shows what its global block needs"
     return 0
   fi
-  # The checked-out release's helper: sourced here, after the checkout (on
-  # the new layout, the staged release's own).
+  # The staged release's own helper.
   # shellcheck source=lib/caddy-site.sh
   . "$CADDY_SITE_LIB"
   local dir rc=0 out line before after state running
@@ -538,37 +422,27 @@ if [[ -z "$STAGED_ID" ]]; then
   step "2/4  Staging release"
   lens_l2_sweep "$APP_DIR"
   [[ -d "$APP_DIR/releases" && ! -L "$APP_DIR/releases" ]] || die "$APP_DIR/releases is missing"
-  # Root-only work space inside releases/ (0700): the signed download or
-  # the source build; never a path the service can reach.
+  # Root-only work space inside releases/ (0700) for the signed download;
+  # never a path the service can reach.
   WORK="$(mktemp -d "$APP_DIR/releases/.build-XXXXXX")"
   trap 'rm -rf "$WORK"' EXIT
-  if [[ "$FROM_SOURCE" == "1" ]]; then
-    lens_l2_src_layout "$SRC_DIR" \
-      || die "${after_sha:0:12} predates the layout-2 release folders (no deploy/layout saying 2); refusing to build it here; live install untouched"
-    lens_ensure_go || die "could not install the Go toolchain (dnf install golang make); live install untouched"
-    describe="$(bash "$SRC_DIR/scripts/version.sh" --repo "$SRC_DIR" describe 2>/dev/null || git describe --tags --always --dirty 2>/dev/null || printf '%s' "${after_sha:0:12}")"
-    rsync -a "${LENS_STATE_EXCLUDES[@]}" "$SRC_DIR/" "$WORK/tree/"
-    lens_build "$WORK/tree" "$after_sha" "$describe" || die "build failed; live install untouched"
-    staged_bin="$WORK/tree/bin/lens"
-    release_id="$(lens_l2_source_id "$after_sha")"
-  else
-    staged_bin="$(lens_release_fetch "$SRC_DIR" "$RELEASE_TAG" "$WORK/release" "$LENS_COSIGN_CACHE" "$after_sha")" \
-      || die "signed release verification failed for $RELEASE_TAG; live install untouched"
-    release_id="$RELEASE_TAG"
-  fi
-  # Both must hold: the binary exits 0 and names the commit.
+  gone=""
+  [[ "$REBUILD" != 1 ]] || gone=" (GitHub keeps the 20 newest releases; if $RELEASE_TAG is no longer there, run: lens update)"
+  staged_bin="$(lens_release_fetch "$RELEASE_TAG" "$WORK/release" "$LENS_COSIGN_CACHE")" \
+    || die "signed release verification failed for $RELEASE_TAG$gone; live install untouched"
+  after_sha="$(lens_release_commit "$WORK/release")" || die "release.json for $RELEASE_TAG names no commit; live install untouched"
+  # Both must hold: the binary exits 0 and names the signed commit.
   built="$("$staged_bin" --version 2>/dev/null)" || die "staged bin/lens --version failed (printed: ${built:-nothing}); live install untouched"
   [[ "$built" == *"$after_sha"* ]] || die "staged bin/lens does not report ${after_sha:0:12} (got: ${built:-nothing}); live install untouched"
-  lens_l2_stage "$staged_bin" "$APP_DIR" "$release_id" "$SRC_DIR" "$after_sha" "$staged_bin" \
-    || die "could not stage releases/$release_id (see above); live install untouched"
+  lens_l2_stage "$staged_bin" "$APP_DIR" "$RELEASE_TAG" "$after_sha" \
+    || die "could not stage releases/$RELEASE_TAG (see above); live install untouched"
   rm -rf "$WORK"
   trap - EXIT
-  ok "staged releases/$release_id: $built"
-  # The rest runs from the staged release's own, sealed copy. The summary
-  # starts from what is deployed, whatever the clone held before the fetch.
-  exec env LENS_UPDATE_STAGED="$release_id" \
-    LENS_UPDATE_BASE_SHA="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)" 2>/dev/null || printf '%s' "$before_sha")" \
-    bash "$APP_DIR/releases/$release_id/scripts/update.sh" --repo "$SRC_DIR"
+  ok "verified and staged releases/$RELEASE_TAG: $built"
+  # The rest runs from the staged release's own, sealed copy.
+  exec env LENS_UPDATE_STAGED="$RELEASE_TAG" \
+    LENS_UPDATE_BASE_SHA="$(lens_l2_revision "$APP_DIR" "$(lens_l2_target "$APP_DIR" current)" 2>/dev/null || true)" \
+    bash "$APP_DIR/releases/$RELEASE_TAG/scripts/update.sh"
 fi
 # ── 3. the staged release's own copy: switch, start, health ──────────────
 lens_l2_valid_id "$STAGED_ID" || die "not a release id: $STAGED_ID"
@@ -606,9 +480,9 @@ ok "lens /health → 200 on releases/$STAGED_ID"
 step "4/4  Pruning older releases and retired trees"
 lens_l2_prune "$NEW_BIN" "$APP_DIR" || warn "could not prune every older release"
 # Trees retired into the root-only .lens-retired folders (the legacy home
-# and data, the old clone, releases that no longer verified) are kept 14
+# and data, an old source checkout, releases that no longer verified) are kept 14
 # days for a look, then deleted by descriptor (R2's exception (b)).
-"$NEW_BIN" internal purge-retired --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --src-dir "$SRC_DIR" \
+"$NEW_BIN" internal purge-retired --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --src-dir "$OLD_SRC_DIR" \
   || warn "could not purge every retired tree (see above); the next update tries again"
 
 say
@@ -620,6 +494,11 @@ say "  Release:   ${c_dim}$APP_DIR/releases/$STAGED_ID${c_reset}"
 if [[ -n "$(lens_l2_target "$APP_DIR" previous)" ]]; then
   say "  Previous:  ${c_dim}$APP_DIR/releases/$(lens_l2_target "$APP_DIR" previous) (lens rollback)${c_reset}"
 fi
+say "  Scripts:   ${c_dim}$(lens_l2_lib_dir)${c_reset}"
 say "  Logs:      ${c_dim}lens logs${c_reset}"
 say "  Diagnose:  ${c_dim}lens doctor${c_reset}"
+if [[ -e "$OLD_SRC_DIR" || -L "$OLD_SRC_DIR" ]]; then
+  say
+  warn "$OLD_SRC_DIR is no longer used: Lens updates from signed releases alone. Delete it: sudo rm -rf $OLD_SRC_DIR"
+fi
 exit 0

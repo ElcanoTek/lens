@@ -112,13 +112,9 @@ func (h *harness) lastExec(t *testing.T) execCall {
 	return h.execs[len(h.execs)-1]
 }
 
-const sudoPrefix = "sudo --preserve-env=LENS_SRC_DIR,LENS_APP_DIR,LENS_UPDATE_YES,LENS_UPDATE_BRANCH,LENS_UPDATE_SKIP_DEEP,LENS_KEEP_ROLLBACKS,EDITOR,LENS_APP_USER,LENS_HOME,LENS_FROM_SOURCE,LENS_UPDATE_TAG,LENS_ALLOW_DOWNGRADE,LENS_UPDATE_SKIP_CADDY"
+const sudoPrefix = "sudo --preserve-env=LENS_SRC_DIR,LENS_APP_DIR,LENS_UPDATE_YES,LENS_UPDATE_SKIP_DEEP,LENS_KEEP_ROLLBACKS,EDITOR,LENS_APP_USER,LENS_HOME,LENS_FROM_SOURCE,LENS_UPDATE_TAG,LENS_ALLOW_DOWNGRADE,LENS_UPDATE_SKIP_CADDY,GITHUB_TOKEN,GH_TOKEN"
 
 func TestServiceCommandsUseSudoOnlyWhenNotRoot(t *testing.T) {
-	src := t.TempDir()
-	if err := os.Mkdir(filepath.Join(src, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	cases := []struct {
 		cmd  string
 		args []string
@@ -134,7 +130,7 @@ func TestServiceCommandsUseSudoOnlyWhenNotRoot(t *testing.T) {
 	}
 	for _, tc := range cases {
 		for _, euid := range []int{0, 1000} {
-			h := newHarness(t, euid, map[string]string{"LENS_SRC_DIR": src})
+			h := newHarness(t, euid, nil)
 			code := h.Main(tc.cmd, tc.args)
 			if code != 0 {
 				t.Fatalf("%s: exit %d, stderr=%s", tc.cmd, code, h.stderr.String())
@@ -165,14 +161,10 @@ func TestRootCommandsRefuseAHomeOffTheReleaseFolderLayout(t *testing.T) {
 	cases := [][]string{{"update", "--yes"}, {"rebuild"}, {"rollback"}, {"host", "update"}, {"env", "show"}, {"env", "edit"}}
 	for _, argv := range cases {
 		app := t.TempDir() // owned by the test user: an old-layout home
-		src := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(src, ".git"), 0o755); err != nil {
-			t.Fatal(err)
-		}
 		if err := os.WriteFile(filepath.Join(app, ".env"), []byte("OPENROUTER_API_KEY=x\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "LENS_SRC_DIR": src, "EDITOR": "false"})
+		h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": app, "EDITOR": "false"})
 		code := h.Main(argv[0], argv[1:])
 		if code != 1 || len(h.execs) != 0 || len(h.runs) != 0 {
 			t.Fatalf("%v: code=%d execs=%v runs=%v", argv, code, h.execs, h.runs)
@@ -540,12 +532,9 @@ func TestSetKeyRoundTripsBackslashesAndQuotes(t *testing.T) {
 // LENS_APP_DIR=/srv/lens/ names the same home as /srv/lens: the re-run as
 // the service user starts there and sees it without the trailing slash.
 func TestAppDirIsCleaned(t *testing.T) {
-	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": "/srv//lens/", "LENS_SRC_DIR": "/srv/lens-src/"})
+	h := newHarness(t, 0, map[string]string{"LENS_APP_DIR": "/srv//lens/"})
 	if got := h.appDir(); got != "/srv/lens" {
 		t.Fatalf("appDir = %q", got)
-	}
-	if got := h.srcDir(); got != "/srv/lens-src" {
-		t.Fatalf("srcDir = %q", got)
 	}
 	h.AsServiceUser([]string{"token", "list"})
 	if !strings.Contains(h.stderr.String(), " /srv/lens is not") {

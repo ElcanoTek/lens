@@ -34,7 +34,8 @@
 //
 // No remedy is a root command on a path in S, and no remedy names a path in
 // S at all: they name S files relative to the Lens home. On the old layout
-// no check names a path under the Lens home or the source checkout.
+// no check names a path under the Lens home or the old source checkout; on
+// the new one binary-only names a checkout left over, which is root's.
 //
 // Every host dependency (command runner, PATH lookup, euid, account lookup,
 // stat, the trust check, the service half, filesystem root for fixed host
@@ -101,6 +102,7 @@ func Diagnose(ctx context.Context, opts Options, h Host) []Check {
 
 	d.tools()
 	d.layout()
+	d.binaryOnly()
 	if d.newLayout {
 		d.binary()
 	} else {
@@ -134,7 +136,6 @@ func Diagnose(ctx context.Context, opts Options, h Host) []Check {
 	d.publicTLS()
 	d.fromService("managed-files", "jobs")
 	d.serviceHalfStatus()
-	d.optionalTools()
 	return d.checks
 }
 
@@ -181,19 +182,70 @@ func whenMigrated(newLayout bool, cmd string) string {
 }
 
 func (d *diagnosis) tools() {
-	// Signed release updates verify prebuilt binaries with cosign and do not
-	// need Go or make on the host; go is checked only when installed.
-	for _, name := range []string{"git", "curl", "rsync", "dnf", "systemctl"} {
+	// Updates download signed binaries and verify them with cosign: no git,
+	// rsync, Go or make (binaryOnly reports any toolchain left on the box).
+	for _, name := range []string{"curl", "dnf", "systemctl"} {
 		d.add(name, d.h.LookPath(name), "installed", "Run "+whenMigrated(d.newLayout, "bootstrap")+" to install "+name, false)
 	}
-	if !d.h.LookPath("go") {
-		d.add("go-toolchain", true, "not installed (signed release updates do not require Go)", "", false)
+}
+
+// oldCheckout and oldBuildCache are what releases before Lens was
+// binary-only kept on a box: the source checkout root fetched and built in,
+// and root's Go caches for those builds. Nothing reads either now.
+const (
+	oldCheckout   = "/opt/lens-src"
+	oldBuildCache = "/var/cache/lens-build"
+)
+
+// toolchainFiles are where a Go or Node toolchain sits when it is not on
+// root's PATH: sudo's secure_path often leaves out /usr/local.
+var toolchainFiles = [][2]string{
+	{"go", "/usr/bin/go"}, {"go", "/usr/local/go/bin/go"}, {"go", "/usr/local/bin/go"},
+	{"node", "/usr/bin/node"}, {"node", "/usr/local/bin/node"},
+}
+
+// binaryOnly checks the box holds signed releases and nothing to build one
+// with: no source checkout, no build cache, no Go or Node. A leftover does
+// not stop Lens, so it is a warning, with the command that removes it. Only
+// asked on the release-folder layout: on the old one the checkout is still
+// what updates it, doctor names no path of it, and migration retires it.
+func (d *diagnosis) binaryOnly() {
+	if !d.newLayout {
 		return
 	}
-	// Run outside any module so GOTOOLCHAIN cannot trigger a download.
-	code, out := d.h.Run(d.ctx, RunOptions{Timeout: defaultCommandTimeout, Dir: "/"}, "go", "version")
-	d.add("go-toolchain", code == 0, out,
-		"Optional Go toolchain is broken; "+whenMigrated(d.newLayout, "lens host tools")+" reinstalls golang", true)
+	var found, remedies []string
+	for _, p := range []struct{ what, path string }{{"the old source checkout", oldCheckout}, {"the old build cache", oldBuildCache}} {
+		if _, err := d.h.Lstat(d.h.path(p.path)); !errors.Is(err, fs.ErrNotExist) {
+			found = append(found, p.what+" "+p.path)
+			remedies = append(remedies, "sudo rm -rf "+p.path)
+		}
+	}
+	tools := map[string]bool{}
+	for _, name := range []string{"go", "node", "npm"} {
+		tools[name] = d.h.LookPath(name)
+	}
+	unpacked := false
+	for _, f := range toolchainFiles {
+		if _, err := d.h.Stat(d.h.path(f[1])); err == nil {
+			tools[f[0]] = true
+			unpacked = unpacked || f[1] == "/usr/local/go/bin/go"
+		}
+	}
+	var names []string
+	for _, name := range []string{"go", "node", "npm"} {
+		if tools[name] {
+			names = append(names, name)
+		}
+	}
+	if len(names) > 0 {
+		found = append(found, "a build toolchain ("+strings.Join(names, ", ")+")")
+		remedies = append(remedies, "sudo dnf remove golang nodejs npm")
+	}
+	if unpacked {
+		remedies = append(remedies, "sudo rm -rf /usr/local/go")
+	}
+	d.add("binary-only", len(found) == 0, "no source checkout, Go or Node on this box; it runs signed releases only",
+		"Lens installs signed releases only and no longer uses "+strings.Join(found, " or ")+"; remove with: "+strings.Join(remedies, " && "), true)
 }
 
 // layout says which side of the F-127 redesign the box is on. On the old
@@ -615,15 +667,6 @@ func (d *diagnosis) publicTLS() {
 	d.add("public-tls", code == 0 && status == "200", "HTTPS readiness and certificate valid", "Check DNS, Caddy and public TLS", false)
 }
 
-func (d *diagnosis) optionalTools() {
-	for _, name := range []string{"node", "npm"} {
-		if d.h.LookPath(name) {
-			code, out := d.run(name, "--version")
-			d.add(name, code == 0, out, "Optional "+name+" is broken; "+whenMigrated(d.newLayout, "lens host tools"), true)
-		}
-	}
-}
-
 // Main is `lens doctor`. It returns 1 when any check fails (or warns, with
 // --strict), 2 on a usage error.
 func Main(args []string) int {
@@ -660,8 +703,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		return 2
 	}
 	opts := Options{
-		// Cleaned as opscli and the deploy scripts do. Doctor no longer
-		// reads LENS_SRC_DIR: it never runs git or names the checkout.
+		// Cleaned as opscli and the deploy scripts do.
 		App:       filepath.Clean(firstNonEmpty(getenv("LENS_APP_DIR"), "/opt/lens")),
 		User:      firstNonEmpty(getenv("APP_USER"), getenv("LENS_APP_USER"), "lens"),
 		PublicURL: *publicURL,

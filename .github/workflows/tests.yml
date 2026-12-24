@@ -54,8 +54,8 @@ jobs:
       - name: go build (every package)
         run: go build ./...
 
-      # The deployable artifact, built exactly as update.sh builds it
-      # (make build → bin/lens, version-stamped), and proof it runs.
+      # The binary (bin/lens, version-stamped with the same flags as
+      # release.yml's), and proof it runs.
       - name: make build
         run: |
           make build
@@ -69,7 +69,7 @@ jobs:
       # The race detector is the gate for the dashboard's job queue and the
       # per-run cost meters, which the Python release serialised on asyncio's
       # single thread. internal/deploytest exercises the bash deploy scripts
-      # with stub tools, so it needs rsync and jq (both on the runner image).
+      # with stub tools, so it needs git, curl and jq (all on the runner image).
       - name: go test -race
         run: go test -race -count=1 ./...
 
@@ -110,7 +110,7 @@ jobs:
             (cd "internal/$pkg" && sudo LENS_TEST_REQUIRE_MOUNT=1 "$RUNNER_TEMP/${pkg//\//-}.test" -test.count=1 -test.v)
           done
           (cd cmd/lens && sudo "$RUNNER_TEMP/lens.test" -test.count=1 -test.v)
-          # The release-folder cases (layout2_test.go) drive bootstrap,
+          # The release-folder cases (layout2_test.go, binary_only_test.go) drive bootstrap,
           # update and rollback end to end with the real binary built above.
           # Every root-only deploytest test must be named here:
           # TestEveryRootOnlyTestRunsInCI fails on one that is not.
@@ -119,7 +119,7 @@ jobs:
           # LENS_TEST_REQUIRE_PODMAN=1 makes a missing or broken rootless
           # podman fail it here rather than skip.
           (cd internal/deploytest && sudo LENS_TEST_LENS_BIN="$RUNNER_TEMP/lens-bin" LENS_TEST_REQUIRE_MOUNT=1 LENS_TEST_REQUIRE_PODMAN=1 "$RUNNER_TEMP/deploytest.test" -test.count=1 -test.v \
-            -test.run 'TestUpdateHonoursLensAppUser|TestARootHomeWithFilesButNoReleaseStopsTheDeploy|TestAnEmptyRootOwnedHomeTakesTheOldPath|TestAHomeBehindARootSymlinkIsTheNewLayout|TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy|TestLensPrebinaryTrusted|TestBootstrapInstallsReleaseFolders|TestUpdatesAndRollbackSwitchReleaseFolders|TestUpdateRefusesACloneThatIsNotRootOnly|TestStagingReusesAValidReleaseAndRetiresACorruptOne|TestASetuidBuildFailsTheUpdate|TestUpdateRefusesATagThatPredatesLayout2|TestRollbackVerifiesPreviousWithTheCurrentBinary|TestUpdateMakesTheServiceFoldersBeforePodman|TestUpdateWarnsOnAFirecrawlCleanupItCouldNotFinish|TestBootstrapRefusesACloneWithoutTheLayoutMarker|TestBootstrapRerunTakesTheLatestReleaseNotTheClonesTag|TestABrokenReleaseHomeStopsTheDeploy|TestUpdateRefusesABranchThatPredatesLayout2|TestBootstrapReclonesACloneWithoutTheLayoutMarker|TestRetireOnAHomeThatIsItsOwnMount|TestBootstrapFromSourceRefusesAPreLayout2MainBeforeTheCloneMoves|TestBootstrapRefusesAFreshHomeThatIsAMountPoint|TestBootstrapReclonesADirtyClone|TestBootstrapRerunSwitchesBackWhenHealthFails|TestASwitchBackVerifiesTheReleaseItReturnsTo|TestBootstrapRerunStopsTheServiceOnlyAfterPreflight|TestAFailedRollbackSwitchesBack|TestBootstrapRerunRunsTheNewestBootstrap|TestSubmitOnAClosedHomeReRunsUnderSudo|TestUpdateComparesWithTheLiveReleaseNotTheClone|TestActivationStopsWhenSystemdCannotSayTheServiceStopped|TestAStagedBinaryWhoseVersionFailsIsRefused|TestUpdateStopsWhenTheStagedReleaseDistrustsTheHome|TestASwitchBackWaitsForTheServiceToStop|TestAnInterruptedReleaseSwitchNeverReadsAsTheOldLayout|TestUpdateWithATrailingSlashStagesInTheHome|TestUpdateUnderAGroupWritableUmaskInstallsNoGroupWritableRelease|TestUpdateTurnsCaddysAdminAPIOffOnce|TestUpdateKeepsAnAdminOptionAlreadyInTheCaddyfile|TestUpdateRestoresACaddyfileThatDoesNotValidate|TestUpdateRestoresTheCaddyfileWhenCaddyWillNotRestart|TestUpdateLeavesAStoppedCaddyStopped|TestUpdateWithoutACaddyfileOrSkippedLeavesCaddyAlone|TestUpdateInterruptedInTheCaddyStepPutsTheCaddyfileBack|TestUpdateStopsWhenItCannotAskWhetherCaddyRuns|TestUpdateStopsWhenItCannotChecksumTheCaddyfile|TestUpdateStopsWhenTheCaddyfilesLabelCannotBeRestored|TestUpdateInterruptedAfterAFailedCaddyRestartBringsCaddyBack|TestAReleaseStagedFromAUmask0002TreeIsClosed|TestASwitchRefusesAMaskedUnitBeforeAnythingChanges|TestUpdateToTheTagOfASourceBuiltCommitSwitchesToTheSignedRelease|TestASignedReleaseUpdateNeedsNoGoAndRefusesAnAutomaticDowngrade|TestRebuildOfAnUntaggedReleaseFallsBackToSource|TestUpdateBuildFailureLeavesTheLiveInstallUntouched|TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner')
+            -test.run 'TestUpdateHonoursLensAppUser|TestARootHomeWithFilesButNoReleaseStopsTheDeploy|TestAnEmptyRootOwnedHomeTakesTheOldPath|TestAHomeBehindARootSymlinkIsTheNewLayout|TestAnInstalledRootHomeOnAnUntrustedPathStopsTheDeploy|TestLensPrebinaryTrusted|TestBootstrapInstallsReleaseFolders|TestUpdatesAndRollbackSwitchReleaseFolders|TestStagingReusesAValidReleaseAndRetiresACorruptOne|TestRollbackVerifiesPreviousWithTheCurrentBinary|TestUpdateMakesTheServiceFoldersBeforePodman|TestUpdateWarnsOnAFirecrawlCleanupItCouldNotFinish|TestABrokenReleaseHomeStopsTheDeploy|TestRetireOnAHomeThatIsItsOwnMount|TestBootstrapRefusesAFreshHomeThatIsAMountPoint|TestBootstrapRerunSwitchesBackWhenHealthFails|TestASwitchBackVerifiesTheReleaseItReturnsTo|TestBootstrapRerunStopsTheServiceOnlyAfterPreflight|TestAFailedRollbackSwitchesBack|TestSubmitOnAClosedHomeReRunsUnderSudo|TestActivationStopsWhenSystemdCannotSayTheServiceStopped|TestAStagedBinaryWhoseVersionFailsIsRefused|TestUpdateStopsWhenTheStagedReleaseDistrustsTheHome|TestASwitchBackWaitsForTheServiceToStop|TestAnInterruptedReleaseSwitchNeverReadsAsTheOldLayout|TestUpdateWithATrailingSlashStagesInTheHome|TestUpdateUnderAGroupWritableUmaskInstallsNoGroupWritableRelease|TestUpdateTurnsCaddysAdminAPIOffOnce|TestUpdateKeepsAnAdminOptionAlreadyInTheCaddyfile|TestUpdateRestoresACaddyfileThatDoesNotValidate|TestUpdateRestoresTheCaddyfileWhenCaddyWillNotRestart|TestUpdateLeavesAStoppedCaddyStopped|TestUpdateWithoutACaddyfileOrSkippedLeavesCaddyAlone|TestUpdateInterruptedInTheCaddyStepPutsTheCaddyfileBack|TestUpdateStopsWhenItCannotAskWhetherCaddyRuns|TestUpdateStopsWhenItCannotChecksumTheCaddyfile|TestUpdateStopsWhenTheCaddyfilesLabelCannotBeRestored|TestUpdateInterruptedAfterAFailedCaddyRestartBringsCaddyBack|TestAReleaseStagedFromAUmask0002TreeIsClosed|TestASwitchRefusesAMaskedUnitBeforeAnythingChanges|TestASourceBuiltBoxMovesToTheSignedRelease|TestASwitchKeepsSomeoneElsesLibFolder|TestBootstrapDoesNotTakeAHandoverItCannotVerify|TestInstallScriptInstallsTheLatestSignedRelease|TestOneUpdateFromACloneMakesTheBoxBinaryOnly|TestOnlyANamedReleaseGoesBack|TestUpdateIsNothingToDoOnlyOnAWholeInstall|TestUpdateRefusesAReleaseItCannotVerify|TestDeepScrapePodmanRunsAsTheServiceThroughTheRunner')
 
       # The T check's cases that need files another uid owns (a non-root
       # symlink or directory, a root:<group> 0775 parent) can only be built
@@ -193,11 +193,12 @@ jobs:
         run: make root-gate
 
   deploy-build:
-    # The deploy path builds with whatever Go the box's dnf provides and lets
-    # GOTOOLCHAIN=auto fetch go.mod's pinned release. Prove both ends: a
-    # distro Go older than the pin (must download the toolchain into the
-    # build cache), and the pinned release itself.
-    name: deployment build with Go ${{ matrix.go }}
+    # A box builds nothing: it takes its binary, and from that binary every
+    # script and unit it uses. Prove the binary is enough: extract its deploy
+    # files, seal a release folder from them alone, and run it from there. Go
+    # 1.24 as well as the pinned release, because contributors build with
+    # whatever Go their distro has (GOTOOLCHAIN=auto must fetch go.mod's pin).
+    name: release folder from the binary alone (Go ${{ matrix.go }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -211,41 +212,33 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache: false
-      - name: Build and seal a release folder, as update.sh stages one
+      - name: Stage and seal a release folder, as update.sh does
         shell: bash
         run: |
           set -euo pipefail
-          source scripts/lib/deploy.sh
-          APP_DIR="$(mktemp -d "$RUNNER_TEMP/lens-go.XXXXXX")"
-          mkdir "$APP_DIR/releases"
-          # Unprivileged stand-in for /var/cache/lens-build.
-          export LENS_BUILD_CACHE="$APP_DIR/cache"
           # Whatever GOTOOLCHAIN the runner image or setup-go left in the
-          # environment, the deploy path must not depend on it: drop it and
-          # let lens_build / the Makefile choose (auto), as on a Fedora box.
+          # environment: the Makefile chooses (auto).
           unset GOTOOLCHAIN
           sha="$(git rev-parse HEAD)"
-          # update.sh's source build: release files only (no .git) in a
-          # work tree under releases/, built there.
-          WORK="$(mktemp -d "$APP_DIR/releases/.build-XXXXXX")"
-          rsync -a "${LENS_STATE_EXCLUDES[@]}" ./ "$WORK/tree/"
-          lens_build "$WORK/tree" "$sha" "$(git describe --tags --always)"
-          # A bootstrap re-run rebuilds over an existing tree; that must succeed too.
-          lens_build "$WORK/tree" "$sha" "$(git describe --tags --always)"
-          "$WORK/tree/bin/lens" --version | grep -F "$sha"
-          # lens_l2_stage's folder: bin/lens, scripts/, deploy/, REVISION,
-          # sealed by the binary just built (modes normalised, MANIFEST last).
+          make build
+          bin/lens --version | grep -F "$sha"
+          # lens_l2_stage's folder: the binary, the files it carries and
+          # REVISION, sealed by itself (modes normalised, MANIFEST last).
           # Verifying it needs a root-trusted path, which deploytest's root
           # cases cover; here the seal and the relocated binary are checked.
-          rel="$APP_DIR/releases/.incoming-ci"
-          mkdir -p "$rel/bin"
-          cp --preserve=mode "$WORK/tree/bin/lens" "$rel/bin/lens"
-          cp -R --preserve=mode scripts "$rel/scripts"
-          cp -R --preserve=mode deploy "$rel/deploy"
+          app="$(mktemp -d "$RUNNER_TEMP/lens.XXXXXX")"
+          rel="$app/releases/.incoming-ci"
+          mkdir -p "$app/releases"
+          bin/lens extract-deploy "$rel"
+          diff -r deploy "$rel/deploy"
+          diff -r scripts/lib "$rel/scripts/lib"
+          diff scripts/update.sh "$rel/scripts/update.sh"
+          mkdir "$rel/bin"
+          cp --preserve=mode bin/lens "$rel/bin/lens"
           printf '%s\n' "$sha" > "$rel/REVISION"
-          "$WORK/tree/bin/lens" internal release-seal "$rel"
+          bin/lens internal release-seal "$rel"
           grep -q ' bin/lens$' "$rel/MANIFEST"
-          rm -rf "$WORK"
-          mv -T "$rel" "$APP_DIR/releases/src-${sha:0:12}-ci"
+          grep -q ' scripts/update.sh$' "$rel/MANIFEST"
+          mv -T "$rel" "$app/releases/ci"
           # The binary carries its assets; it runs from anywhere.
-          (cd / && "$APP_DIR/releases/src-${sha:0:12}-ci/bin/lens" --version) | grep -F "$sha"
+          (cd / && "$app/releases/ci/bin/lens" --version) | grep -F "$sha"

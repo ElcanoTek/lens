@@ -201,7 +201,7 @@ func TestPickServiceUserSkipsOnlyAbsentAccounts(t *testing.T) {
 
 func newUpdateBoxIn(t *testing.T, dir string) updateBox {
 	t.Helper()
-	requireTools(t, "git", "rsync", "make", "sed")
+	requireTools(t, "git", "sed")
 	b := updateBox{dir: dir, src: filepath.Join(dir, "lens-src"), app: filepath.Join(dir, "lens"),
 		unit: filepath.Join(dir, "units"), cli: filepath.Join(dir, "cli"), stubs: filepath.Join(dir, "stubs"),
 		systemctlLog: filepath.Join(dir, "systemctl.log"), migrateLog: filepath.Join(dir, "migrate.log"),
@@ -310,8 +310,8 @@ func (b updateBox) env(t *testing.T, kv ...string) []string {
 		"PATH=" + b.stubs + ":" + os.Getenv("PATH"),
 		// What the Python-era update.sh passes when it re-execs this one,
 		// inside the deploy lock it holds (its own, in /run/lock: this script
-		// still takes its lock in LENS_DEPLOY_TMP). Existing source-build tests run with
-		// LENS_FROM_SOURCE=1; signed-release tests override with LENS_FROM_SOURCE=0.
+		// still takes its lock in LENS_DEPLOY_TMP). LENS_FROM_SOURCE is read by
+		// the old releases' scripts; this release's refuses the old layout first.
 		"LENS_UPDATE_NO_PULL=1", "LENS_UPDATE_YES=1", "LENS_UPDATE_BASE_SHA=0123456789ab", "LENS_DEPLOY_LOCKED=1",
 		"LENS_FROM_SOURCE=1",
 		"SRC_DIR=" + b.src, "APP_DIR=" + b.app, "APP_USER=" + serviceUser(t), "LENS_BIN_OWNER=" + u.Username,

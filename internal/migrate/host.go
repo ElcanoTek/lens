@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/ElcanoTek/lens/internal/deployfiles"
 	"github.com/ElcanoTek/lens/internal/release"
 	"github.com/ElcanoTek/lens/internal/runner"
 	"github.com/ElcanoTek/lens/internal/trust"
@@ -40,17 +41,9 @@ type Host interface {
 	// Systemctl and Loginctl run those tools and return their output.
 	Systemctl(args ...string) (string, error)
 	Loginctl(args ...string) (string, error)
-	// Git runs git with root's fixed settings (no hooks, no fsmonitor, no
-	// protocol but https, and file in tests), in dir unless dir is empty.
-	Git(dir string, args ...string) (string, error)
-	// Describe is the build identity the root-only clone's own
-	// scripts/version.sh gives its HEAD (version.sh describe: 2026.12.21.1,
-	// or 2026.12.21.1+3.g<sha> past it), the stamp bootstrap and update give
-	// a source build.
-	Describe(clone string) (string, error)
-	// Build builds bin/lens for commit from the root-only clone into tree,
-	// with the clone's own build helper (lens_build).
-	Build(clone, tree, commit, describe string) error
+	// ExtractDeploy writes the deploy files this binary carries into dir
+	// (internal/deployfiles).
+	ExtractDeploy(dir string) error
 	// Restorecon relabels paths (recursively when asked); a host without
 	// SELinux tools succeeds doing nothing.
 	Restorecon(recursive bool, paths ...string) error
@@ -99,9 +92,7 @@ func (r IDRange) has(id uint32) bool {
 
 // realHost is the machine.
 type realHost struct {
-	stdout, stderr io.Writer
-	// fileProtocol lets git fetch a local origin (LENS_GIT_TEST_FILE_PROTOCOL=1).
-	fileProtocol bool
+	stderr io.Writer
 }
 
 // systemPath is the PATH root's tools are found in and run with, whatever
@@ -149,8 +140,7 @@ var errNoTool = errors.New("not installed")
 var toolDirs = filepath.SplitList(systemPath)
 
 // systemCommand is name from systemPath with args, run from / with
-// systemEnv (a caller replaces Env when the tool needs more, such as git's
-// hardening).
+// systemEnv.
 func systemCommand(name string, args ...string) (*exec.Cmd, error) {
 	path, err := systemTool(name)
 	if err != nil {
@@ -179,86 +169,7 @@ func (h realHost) command(name string, args ...string) (string, error) {
 func (h realHost) Systemctl(args ...string) (string, error) { return h.command("systemctl", args...) }
 func (h realHost) Loginctl(args ...string) (string, error)  { return h.command("loginctl", args...) }
 
-// gitConfig is lens_git_harden's settings (scripts/lib/deploy.sh), passed
-// through GIT_CONFIG_COUNT so they override every config file.
-func (h realHost) gitEnv() []string {
-	kv := [][2]string{
-		{"core.hooksPath", "/dev/null"}, {"core.fsmonitor", "false"},
-		{"gc.auto", "0"}, {"maintenance.auto", "false"}, {"merge.stat", "false"},
-		{"protocol.allow", "never"}, {"protocol.https.allow", "always"},
-	}
-	allow := "https"
-	if h.fileProtocol {
-		kv = append(kv, [2]string{"protocol.file.allow", "always"})
-		allow = "https:file"
-	}
-	env := make([]string, 0, 7+2*len(kv))
-	env = append(env, "PATH="+systemPath, "HOME=/", "GIT_ALLOW_PROTOCOL="+allow,
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_COUNT="+strconv.Itoa(len(kv)))
-	for i, p := range kv {
-		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, p[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, p[1]))
-	}
-	return env
-}
-
-func (h realHost) Git(dir string, args ...string) (string, error) {
-	full := args
-	if dir != "" {
-		resolved, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			return "", err
-		}
-		full = append([]string{"-c", "safe.directory=" + resolved, "-C", resolved}, args...)
-	}
-	cmd, err := systemCommand("git", full...)
-	if err != nil {
-		return "", err
-	}
-	cmd.Env = h.gitEnv()
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, runner.Sanitize(strings.TrimSpace(errb.String())))
-	}
-	return strings.TrimSpace(out.String()), nil
-}
-
-func (h realHost) Describe(clone string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(clone)
-	if err != nil {
-		return "", err
-	}
-	cmd, err := systemCommand("bash", filepath.Join(resolved, "scripts", "version.sh"), "--repo", resolved, "describe")
-	if err != nil {
-		return "", err
-	}
-	cmd.Env = h.gitEnv()
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("scripts/version.sh describe: %w: %s", err, runner.Sanitize(strings.TrimSpace(errb.String())))
-	}
-	return strings.TrimSpace(out.String()), nil
-}
-
-// buildScript runs the clone's own build helper: copy the clone without its
-// state (LENS_STATE_EXCLUDES), make sure Go is there, and lens_build.
-const buildScript = `set -euo pipefail
-. "$1/scripts/lib/deploy.sh"
-mkdir -p -- "$2"
-rsync -a "${LENS_STATE_EXCLUDES[@]}" "$1/" "$2/"
-lens_ensure_go
-lens_build "$2" "$3" "$4"`
-
-func (h realHost) Build(clone, tree, commit, describe string) error {
-	cmd, err := systemCommand("bash", "-c", buildScript, "lens-build", clone, tree, commit, describe)
-	if err != nil {
-		return err
-	}
-	cmd.Stdout, cmd.Stderr = h.stderr, h.stderr
-	return cmd.Run()
-}
+func (h realHost) ExtractDeploy(dir string) error { return deployfiles.Extract(dir) }
 
 func (h realHost) Restorecon(recursive bool, paths ...string) error {
 	switch _, err := systemTool("restorecon"); {

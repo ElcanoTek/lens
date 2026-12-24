@@ -116,13 +116,13 @@ curl -fsSL https://raw.githubusercontent.com/ElcanoTek/lens/main/install.sh | su
 ```
 
 The installer asks for your OpenRouter key, auth configuration and an optional
-TLS hostname. It builds the `lens` binary, installs the service and pulls the
-browser container.
+TLS hostname. It downloads and verifies the latest signed release (nothing is
+built on the server), installs the service and pulls the browser container.
 Then manage everything with:
 
 ```bash
 lens doctor                     # diagnose configuration, service and runtime
-lens update --yes               # deploy main; restore previous release on failure
+lens update --yes               # latest signed release; switch back on failure
 lens submit sites.csv --categories cats.json   # queue a dashboard run from the host
 lens host check                 # available OS/package updates
 lens host update --yes          # update all packages in enabled DNF repositories
@@ -130,7 +130,7 @@ lens host upgrade --dry-run     # plan the latest stable Fedora upgrade
 ```
 
 See the [deployment guide](docs/DEPLOYMENT.md) for unattended installs, JSON
-diagnostics, optional Node/npm/Go tooling and the Fedora upgrade workflow.
+diagnostics and the Fedora upgrade workflow.
 
 ### Run the CLI locally
 
@@ -388,12 +388,13 @@ Running Lens as a service on Fedora/RHEL is a single bootstrap script:
 curl -fsSL https://raw.githubusercontent.com/ElcanoTek/lens/main/install.sh | sudo bash
 ```
 
-It creates the `lens` system user and `/opt/lens`, builds `bin/lens` with the
-distro's Go (`make build`; `GOTOOLCHAIN=auto` fetches the pinned release),
-installs the systemd unit, installs a root-owned copy of the binary as the
-`/usr/local/bin/lens` operator CLI, and optionally sets up Caddy with automatic TLS. Updates are
-staged and health-checked, with automatic rollback to the previous release;
-a host still on the Python release moves to Go with a normal `lens update`.
+It downloads the latest signed release and verifies it, creates the `lens`
+system user and `/opt/lens`, installs the systemd unit and a root-owned copy
+of the binary as the `/usr/local/bin/lens` operator CLI, and optionally sets up
+Caddy with automatic TLS. A server holds no source checkout and no Go or Node.
+Updates are staged and health-checked, with automatic rollback to the previous
+release; a host still on the Python release moves once with
+`lens migrate-layout`.
 `lens doctor` diagnoses the installation; `lens host` handles package
 maintenance and Fedora upgrade preparation.
 

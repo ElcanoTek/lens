@@ -38,7 +38,7 @@ func assertNotRan(t *testing.T, ran string) {
 }
 
 // TestRootToolsComeFromTheSystemPathWithAFixedEnvironment: what migration
-// runs as root (systemctl, loginctl, restorecon, git, the clone's helpers)
+// runs as root (systemctl, loginctl, restorecon)
 // is found in systemPath and runs with systemEnv only, whatever PATH and
 // environment it was started with.
 func TestRootToolsComeFromTheSystemPathWithAFixedEnvironment(t *testing.T) {
@@ -53,37 +53,6 @@ func TestRootToolsComeFromTheSystemPathWithAFixedEnvironment(t *testing.T) {
 		t.Errorf("a system tool's environment is %q, want %q", got, systemEnv())
 	}
 
-	if _, err := h.Git("", "--version"); err != nil {
-		t.Fatal(err)
-	}
-
-	clone := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(clone, "scripts", "lib"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(clone, "scripts", "version.sh"), []byte("echo v2099.12.31.1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := h.Describe(clone); err != nil || got != "v2099.12.31.1" {
-		t.Errorf("Describe = %q, %v", got, err)
-	}
-
-	// The build helper sources the clone's deploy.sh: here, one that
-	// records its environment and stops.
-	envOut := filepath.Join(t.TempDir(), "build-env")
-	if err := os.WriteFile(filepath.Join(clone, "scripts", "lib", "deploy.sh"), []byte("env > "+envOut+"\nexit 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Build(clone, filepath.Join(t.TempDir(), "tree"), strings.Repeat("a", 40), "v2099.12.31.1"); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(envOut)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "LENS_PLANTED") || !strings.Contains(string(raw), "PATH="+systemPath+"\n") {
-		t.Errorf("the build ran with the caller's environment:\n%s", raw)
-	}
 	assertNotRan(t, ran)
 }
 

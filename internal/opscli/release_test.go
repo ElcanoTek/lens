@@ -18,32 +18,11 @@ import (
 	"github.com/ElcanoTek/lens/internal/trust"
 )
 
-// unreadableClone is a source clone the caller cannot look into, as root's
-// 0700 /opt/lens-src is to an operator.
-func unreadableClone(t *testing.T) string {
-	t.Helper()
-	parent := filepath.Join(t.TempDir(), "closed")
-	src := filepath.Join(parent, "lens-src")
-	if err := os.MkdirAll(filepath.Join(src, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(parent, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
-	if _, err := os.Stat(filepath.Join(src, ".git")); err == nil {
-		t.Skip("the test user can read any directory (root)")
-	}
-	return src
-}
-
 // On the new layout an operator's `lens update` re-runs itself as root
-// before it touches anything: the clone is root's 0700 /opt/lens-src, which
-// the operator cannot even stat.
+// before it touches anything.
 func TestNewLayoutUpdateAsAnOperatorReexecsAsRootFirst(t *testing.T) {
-	src := unreadableClone(t)
 	for _, cmd := range []string{"update", "rebuild", "rollback", "host"} {
-		h := newHarness(t, 1000, map[string]string{"LENS_SRC_DIR": src})
+		h := newHarness(t, 1000, nil)
 		h.trusted["/opt/lens"] = true
 		if code := h.Main(cmd, []string{"--yes"}); code != 0 {
 			t.Fatalf("%s: exit %d: %s", cmd, code, h.stderr.String())
@@ -55,15 +34,15 @@ func TestNewLayoutUpdateAsAnOperatorReexecsAsRootFirst(t *testing.T) {
 }
 
 // As root on the new layout, update, rebuild, host and rollback run the
-// current release's own script from its verified releases/<id> folder, told
-// the clone with --repo for update; never a script from the clone.
+// current release's own script from its verified releases/<id> folder,
+// told nothing of a source checkout: a box has none.
 func TestNewLayoutRootRunsTheCurrentReleasesScripts(t *testing.T) {
 	cur := "/opt/lens/releases/v2026.12.20.1/scripts/"
 	for _, tc := range []struct {
 		cmd, script, want string
 	}{
-		{"update", "update.sh", "env bash " + cur + "update.sh --repo /opt/lens-src --yes"},
-		{"rebuild", "update.sh", "env LENS_UPDATE_NO_PULL=1 LENS_UPDATE_YES=1 bash " + cur + "update.sh --repo /opt/lens-src --yes"},
+		{"update", "update.sh", "env bash " + cur + "update.sh --yes"},
+		{"rebuild", "update.sh", "env LENS_UPDATE_NO_PULL=1 LENS_UPDATE_YES=1 bash " + cur + "update.sh --yes"},
 		{"host", "host.sh", "env bash " + cur + "host.sh --yes"},
 		{"rollback", "rollback.sh", "env bash " + cur + "rollback.sh --yes"},
 	} {
@@ -197,11 +176,7 @@ func TestATrustedHomeWithoutReleasesIsTheOldLayout(t *testing.T) {
 	if h.newLayout() {
 		t.Fatal("a home without release folders is on the new layout")
 	}
-	src := filepath.Join(t.TempDir(), "lens-src")
-	if err := os.MkdirAll(filepath.Join(src, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	h = newHarness(t, 0, map[string]string{"LENS_SRC_DIR": src})
+	h = newHarness(t, 0, nil)
 	h.trusted["/opt/lens"] = true
 	h.bare["/opt/lens"] = true
 	if code := h.Main("update", nil); code != 1 || len(h.execs) != 0 {

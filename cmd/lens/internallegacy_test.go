@@ -18,7 +18,7 @@ import (
 func TestMigrateLayoutRefusesMisuseAndNonRoot(t *testing.T) {
 	for _, args := range [][]string{
 		{"migrate-layout", "--resume", "--tag", "v2026.12.21.1"},
-		{"migrate-layout", "--resume", "--from-source"},
+		{"migrate-layout", "--from-source"},
 		{"migrate-layout", "--tag", "v2026.12.21.1", "extra"},
 		{"migrate-layout", "--bogus"},
 	} {

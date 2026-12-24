@@ -375,7 +375,7 @@ func RetireData(app, state string, rootUID uint32, now time.Time, stdout io.Writ
 // absolute path at or below state. Values are compared as written, never
 // resolved (R7).
 func dataStillNamed(envFile, state string) (string, error) {
-	raw, err := readNoFollow(envFile, maxConfig)
+	raw, err := readNoFollow(envFile)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return "", nil
@@ -461,8 +461,8 @@ func retiredFolder(dir string, rootUID uint32, now time.Time) (string, error) {
 }
 
 // PurgeMain is `lens internal purge-retired --app-dir DIR --state-dir DIR
-// [--src-dir DIR]` (the root clone, whose parent holds the trees bootstrap
-// and migration retire an old clone into),
+// [--src-dir DIR]` (the old source checkout, whose parent holds the folder
+// migration, and bootstrap before Lens was binary-only, retired one into),
 // which update.sh and bootstrap run as root from the release they just made
 // current, once that release is healthy: Purge over RetiredDirs. Whose
 // entries are inside does not matter: every retired tree is in root's 0700
@@ -473,7 +473,7 @@ func PurgeMain(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	appDir := fs.String("app-dir", "", "the Lens home (root-trusted)")
 	stateDir := fs.String("state-dir", "", "the service's state directory (/var/lib/lens)")
-	srcDir := fs.String("src-dir", "", "the root clone (/opt/lens-src)")
+	srcDir := fs.String("src-dir", "", "the old source checkout (/opt/lens-src), to purge what was retired beside it")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *appDir == "" || *stateDir == "" {
 		fmt.Fprintln(stderr, "usage: lens internal purge-retired --app-dir DIR --state-dir DIR [--src-dir DIR]")
 		return 2
@@ -527,7 +527,7 @@ func DataInUse(app string, defaults map[string]string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	raw, err := readNoFollow(filepath.Join(app, ".env"), maxConfig)
+	raw, err := readNoFollow(filepath.Join(app, ".env"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}

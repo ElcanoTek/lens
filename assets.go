@@ -2,9 +2,10 @@
 // Copyright (c) 2026 ElcanoTek, Inc.
 
 // Package lens holds the files every Lens binary carries with it: the
-// dashboard's static assets and templates, the IAB content taxonomy and the
-// IANA TLD list. Embedding them means a deployed binary can never run against
-// a taxonomy or a main.js from a different release.
+// dashboard's static assets and templates, the IAB content taxonomy, the
+// IANA TLD list, and the deploy files a box is installed and updated with.
+// Embedding them means a deployed binary can never run against a taxonomy, a
+// main.js or an update script from a different release.
 package lens
 
 import "embed"
@@ -28,3 +29,13 @@ var ContentTaxonomy []byte
 //
 //go:embed iana_tlds.txt
 var IANATLDs []byte
+
+// DeployFiles is what a production box needs beside the binary: the systemd
+// unit, proxy configs, motd and layout marker (deploy/), and the operator
+// scripts with the cosign pin they verify releases against (scripts/). A box
+// has no source checkout, so `lens extract-deploy` (internal/deployfiles)
+// writes them out of the signed binary. The scripts only CI runs
+// (scripts/version.sh and the like) are not here.
+//
+//go:embed deploy scripts/bootstrap.sh scripts/update.sh scripts/rollback.sh scripts/host.sh scripts/cosign.lock scripts/lib
+var DeployFiles embed.FS
