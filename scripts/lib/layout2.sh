@@ -12,7 +12,11 @@
 #   $APP_DIR/previous         the same, for the release before (optional)
 #   $APP_DIR/bin              root's symlink to current/bin, made once
 #
-# <id> is the release tag, or src-<sha12>-<utc> for a source build. Nothing
+# <id> is the release tag. (A box may still hold src-<sha12>-<utc>, built on
+# it before releases were binary-only: it can be left or rolled back to, never
+# made.) A release is one signed binary: its scripts/ and deploy/ are written
+# out of it (lens extract-deploy). Its scripts are also installed as
+# /usr/local/lib/lens, so root has them whatever release is current. Nothing
 # writes into an existing release folder: a release is assembled in
 # releases/.incoming-XXXXXX (0700), sealed, and renamed into place; one that
 # exists is reused only when it verifies, and is otherwise retired (moved
@@ -20,69 +24,12 @@
 # it is layout 2 (deploy/layout); no other is staged, switched to or
 # installed. Callers provide say/ok/warn.
 
-# lens_l2_tag_layout RELEASE_JSON: a signed release.json says "layout": 2.
-lens_l2_tag_layout() {
-  grep -Eq '"layout"[[:space:]]*:[[:space:]]*2([^0-9]|$)' "$1"
-}
-
-# lens_l2_src_layout TREE: a checkout says it is layout 2 (deploy/layout).
-lens_l2_src_layout() {
-  [[ -f "$1/deploy/layout" && ! -L "$1/deploy/layout" && "$(tr -d '[:space:]' < "$1/deploy/layout")" == 2 ]]
-}
-
-# lens_l2_commit_layout REPO SHA: commit SHA of the root-only clone REPO
-# says it is layout 2 (deploy/layout, a regular file), read from git's
-# objects without checking anything out.
-lens_l2_commit_layout() {
-  local entry
-  entry="$(lens_git "$1" ls-tree "$2" -- deploy/layout 2>/dev/null)" || return 1
-  [[ "$entry" =~ ^100(644|755)\ blob\  ]] || return 1
-  [[ "$(lens_git "$1" cat-file blob "$2:deploy/layout" 2>/dev/null | tr -d '[:space:]')" == 2 ]]
-}
-
-# lens_l2_follow_default SRC: fetch origin into the root-only clone SRC and
-# check out the tip of origin's default branch (a local branch of that name),
-# as a fresh clone is; the SHA on stdout. The commit must say layout 2, asked
-# of git's objects before the clone moves, so a refused one never becomes the
-# clone's checkout nor its bootstrap.sh the one root runs next.
-lens_l2_follow_default() {
-  local src="$1" branch sha
-  lens_git "$src" fetch --quiet --force origin || { echo "could not fetch origin into $src" >&2; return 1; }
-  branch="$(lens_git "$src" rev-parse --abbrev-ref refs/remotes/origin/HEAD)" &&
-    branch="${branch#origin/}" && [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] ||
-    { echo "could not tell origin's default branch in $src" >&2; return 1; }
-  sha="$(lens_git "$src" rev-parse --verify "refs/remotes/origin/$branch^{commit}")" ||
-    { echo "origin's $branch is missing in $src" >&2; return 1; }
-  lens_l2_commit_layout "$src" "$sha" || {
-    echo "origin's $branch (${sha:0:12}) predates the layout-2 release folders (no deploy/layout saying 2); the clone is unchanged" >&2
-    return 1
-  }
-  lens_git "$src" checkout --quiet -B "$branch" "$sha" || { echo "could not check out origin's $branch in $src" >&2; return 1; }
-  lens_l2_src_layout "$src" || { echo "$src predates the layout-2 release folders (no deploy/layout saying 2)" >&2; return 1; }
-  printf '%s' "$sha"
-}
-
-# lens_l2_clean_clone SRC: the clone has no change git can see (modified,
-# staged or untracked files), the same test update.sh makes: a release is
-# staged from the clone's scripts/ and deploy/ as they are on disk, so only a
-# clean checkout is the commit it names. An error reads as not clean.
-lens_l2_clean_clone() {
-  local out
-  out="$(lens_git "$1" status --porcelain --untracked-files=all 2>/dev/null)" || return 1
-  [[ -z "$out" ]]
-}
-
-# lens_l2_source_id SHA: the id of a source build of SHA.
-lens_l2_source_id() {
-  printf 'src-%s-%s' "${1:0:12}" "$(date -u +%Y%m%dT%H%M%SZ)"
-}
-
 # lens_l2_retire DIR PATH: move PATH into a fresh root-only folder under
 # DIR/.lens-retired, never deleting it: what failed to verify is kept for a
 # look, and nothing below it is read. DIR is a directory the caller has
 # already found root-trusted, on PATH's filesystem: the Lens home itself for
 # a release (so a home that is its own mount, or a root link to one, keeps
-# the move inside it), the clone's parent for the clone. Nothing is resolved
+# the move inside it). Nothing is resolved
 # here: a link at PATH is moved as the link. The move must be a rename: mv
 # across filesystems would copy, reading everything below PATH as root.
 lens_l2_retire() {
@@ -148,16 +95,16 @@ lens_l2_verify() {
   "$1" internal release-verify "$2/releases/$3"
 }
 
-# lens_l2_stage BIN APP ID SRC COMMIT BINARY: make releases/ID from the
-# verified or freshly built BINARY plus scripts/ and deploy/ from the
-# root-only clone SRC, checked out at COMMIT. BIN seals it (it refuses a
-# setuid or setgid file, a symlink, a release not marked layout 2). An
-# existing releases/ID that verifies is reused as it is; one that does not
-# is retired once its replacement is sealed, just before the rename, so a
-# failed restage leaves it (and a current or previous link to it) in place.
-# Prints nothing; fails with the reason on stderr.
+# lens_l2_stage BINARY APP ID COMMIT: make releases/ID from BINARY, a
+# verified release binary of COMMIT, which writes its own scripts/ and
+# deploy/ (extract-deploy) and seals the folder (it refuses a setuid or
+# setgid file, a symlink, a release not marked layout 2). An existing
+# releases/ID that verifies is reused as it is; one that does not is retired
+# once its replacement is sealed, just before the rename, so a failed restage
+# leaves it (and a current or previous link to it) in place. Prints nothing;
+# fails with the reason on stderr.
 lens_l2_stage() {
-  local bin="$1" app="$2" id="$3" src="$4" commit="$5" binary="$6" rel incoming replace=0
+  local bin="$1" app="$2" id="$3" commit="$4" rel incoming replace=0
   lens_l2_valid_id "$id" || { echo "not a release id: $id" >&2; return 1; }
   rel="$app/releases/$id"
   if [[ -e "$rel" || -L "$rel" ]]; then
@@ -168,13 +115,16 @@ lens_l2_stage() {
     replace=1
   fi
   incoming="$(mktemp -d "$app/releases/.incoming-XXXXXX")" || return
-  # Copies keep their mode bits (cp --preserve=mode), so a setuid or setgid
-  # file in the clone or the build reaches the seal and fails it, rather
-  # than being quietly cleared on the way.
+  if ! "$bin" extract-deploy "$incoming"; then
+    rm -rf -- "$incoming"
+    echo "release $id could not write its deploy files: a release from before Lens was binary-only does not carry them, and cannot be installed without a source checkout (lens rollback returns to one that is still on the box)" >&2
+    return 1
+  fi
+  # The copy keeps its mode bits (cp --preserve=mode), so a setuid or setgid
+  # binary reaches the seal and fails it, rather than being quietly cleared
+  # on the way.
   if ! { mkdir -- "$incoming/bin" &&
-    cp --preserve=mode -- "$binary" "$incoming/bin/lens" &&
-    cp -R --preserve=mode -- "$src/scripts" "$incoming/scripts" &&
-    cp -R --preserve=mode -- "$src/deploy" "$incoming/deploy" &&
+    cp --preserve=mode -- "$bin" "$incoming/bin/lens" &&
     printf '%s\n' "$commit" > "$incoming/REVISION" &&
     "$bin" internal release-seal "$incoming"; }; then
     rm -rf -- "$incoming"
@@ -234,16 +184,87 @@ lens_l2_write_revision() {
   rm -f -- "$tmp" && printf '%s\n' "$2" > "$tmp" && chmod 0644 -- "$tmp" && mv -T -- "$tmp" "$1/.deployed-revision"
 }
 
+# lens_l2_lib_dir: where a release's scripts are installed for root.
+lens_l2_lib_dir() { printf '%s' "${LENS_LIB_DIR:-/usr/local/lib/lens}"; }
+
+# lens_l2_lib_ours: the installed scripts' folder is missing, a link, empty,
+# or one lens_l2_install_lib made (it holds lib/deploy.sh). Anything else is
+# someone's own folder, which an install would replace: refused, not deleted.
+lens_l2_lib_ours() {
+  local dir
+  dir="$(lens_l2_lib_dir)"
+  [[ -L "$dir" || ! -e "$dir" || -f "$dir/lib/deploy.sh" ]] && return 0
+  [[ -d "$dir" && -z "$(ls -A -- "$dir")" ]] && return 0
+  echo "$dir holds files that are not Lens's scripts; move them away and run this again" >&2
+  return 1
+}
+
+# lens_l2_binary_only APP ID: releases/ID is a binary-only release (its
+# scripts/lib/deploy.sh says so).
+lens_l2_binary_only() {
+  grep -qx 'LENS_BINARY_ONLY=1' "$1/releases/$2/scripts/lib/deploy.sh" 2>/dev/null
+}
+
+# lens_l2_lib_matches APP ID: the installed scripts are releases/ID's.
+lens_l2_lib_matches() {
+  local src="$1/releases/$2/scripts" dir f
+  dir="$(lens_l2_lib_dir)"
+  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  while IFS= read -r -d '' f; do
+    lens_same_bytes "$src/$f" "$dir/$f" || return 1
+  done < <(cd -- "$src" && find . -type f -print0)
+}
+
+# lens_l2_install_lib APP ID: install releases/ID's scripts/ (update.sh,
+# rollback.sh, bootstrap.sh, host.sh, lib/ and the cosign pin) as
+# /usr/local/lib/lens, root's: a copy built beside it, then renamed into its
+# place. A release from before Lens was binary-only is left out: its update.sh
+# needs the source checkout, so after a rollback to one the newer scripts
+# stay, and `sudo bash /usr/local/lib/lens/update.sh` is the way forward.
+lens_l2_install_lib() {
+  local app="$1" id="$2" dir parent new old=""
+  lens_l2_binary_only "$app" "$id" || return 0
+  lens_l2_lib_ours || return
+  dir="$(lens_l2_lib_dir)"
+  parent="$(dirname -- "$dir")"
+  install -d -m 0755 -- "$parent" || return
+  lens_prebinary_trusted "$parent" || { echo "$parent is not root-trusted; not installing Lens's scripts there" >&2; return 1; }
+  # What a run that died here left: root's own names in root's folder.
+  rm -rf -- "$parent"/.lens-lib-*
+  new="$(mktemp -d "$parent/.lens-lib-new-XXXXXX")" || return
+  # The sealed release's modes, whatever the caller's umask.
+  if ! { cp -R --preserve=mode -- "$app/releases/$id/scripts/." "$new/" && chmod 0755 -- "$new"; }; then
+    rm -rf -- "$new"
+    return 1
+  fi
+  if command -v restorecon >/dev/null 2>&1 && ! restorecon -RF -- "$new"; then
+    rm -rf -- "$new"
+    return 1
+  fi
+  if [[ -e "$dir" || -L "$dir" ]]; then
+    old="$parent/.lens-lib-old-$$"
+    mv -T -- "$dir" "$old" || { rm -rf -- "$new"; return 1; }
+  fi
+  if ! mv -T -- "$new" "$dir"; then
+    [[ -z "$old" ]] || mv -T -- "$old" "$dir"
+    rm -rf -- "$new"
+    return 1
+  fi
+  [[ -z "$old" ]] || rm -rf -- "$old"
+}
+
 # lens_l2_install_system APP ID UNIT_FILE CLI MOTD: install release ID's unit
 # (deploy/lens-layout2.service, as lens.service), CLI (a root-owned copy of
-# its bin/lens) and motd, relabel them, and reload systemd. Each is copied to
-# a temp name beside its target and renamed into place.
+# its bin/lens), scripts (lens_l2_install_lib) and motd, relabel them, and
+# reload systemd. Each is copied to a temp name beside its target and renamed
+# into place.
 lens_l2_install_system() {
   local app="$1" id="$2" unit="$3" cli="$4" motd="$5" rel
   rel="$app/releases/$id"
   install -d -m 0755 -- "$(dirname -- "$unit")" || return
   install -m 0644 -- "$rel/deploy/lens-layout2.service" "$unit.new" && mv -f -- "$unit.new" "$unit" || return
   lens_install_cli "$rel/bin/lens" "$cli" root:root || return
+  lens_l2_install_lib "$app" "$id" || return
   if [[ -f "$rel/deploy/motd" ]] && ! lens_same_bytes "$rel/deploy/motd" "$motd"; then
     install -m 0644 -- "$rel/deploy/motd" "$motd.new" && mv -f -- "$motd.new" "$motd" || return
   fi
@@ -261,8 +282,8 @@ lens_l2_install_system() {
 #   1. Preflight, changing nothing: BIN, a binary root already trusts,
 #      verifies releases/ID; lens.service is not masked (it could not be
 #      started); no unit file in /etc/systemd/system shadows the one
-#      installed; in rollback mode ID must be previous. A failure leaves
-#      the service running as it was.
+#      installed; /usr/local/lib/lens is Lens's to replace; in rollback mode
+#      ID must be previous. A failure leaves the service running as it was.
 #   2. Only then stop lens.service and run HOOK (the access database step,
 #      which needs the service stopped). If HOOK fails, nothing has switched:
 #      the release that was current starts again.
@@ -307,6 +328,7 @@ lens_l2_activate() {
     echo "${LENS_ETC_UNIT_DIR:-/etc/systemd/system}/lens.service would override $L2_UNIT; remove it and run this again; nothing changed" >&2
     return 1
   fi
+  if ! lens_l2_lib_ours; then echo "nothing changed" >&2; return 1; fi
   old_cur="$(lens_l2_target "$app" current)"
   old_prev="$(lens_l2_target "$app" previous)"
   if [[ "$mode" == rollback ]] && [[ -z "$old_cur" || "$old_prev" != "$id" || "$old_cur" == "$id" ]]; then
@@ -418,7 +440,7 @@ _lens_l2_activate_undo() {
       fi
       warn "switching back to releases/$old"
       if ! lens_l2_verify "$L2A_BIN" "$app" "$old"; then
-        warn "releases/$old does not verify; not switching back to it. current is releases/$L2A_ID and lens.service is stopped: lens logs, then lens update --tag <a release> or lens rebuild"
+        warn "releases/$old does not verify; not switching back to it. current is releases/$L2A_ID and lens.service is stopped: lens logs, then lens update --tag <a release>"
         return 0
       fi
       if lens_l2_link "$app" current "releases/$old" && lens_l2_set_previous "$app" "$L2A_OLD_PREV" &&

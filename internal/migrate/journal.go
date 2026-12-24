@@ -87,10 +87,11 @@ type Journal struct {
 	Release string `json:"release"`
 	Commit  string `json:"commit"`
 
-	// Names in the Lens home's parent: the home and clone built in
-	// preflight, and the legacy home after the swap.
+	// Names in the Lens home's parent: the home built in preflight, and the
+	// legacy home after the swap. NewSrc is the fresh clone an earlier
+	// release's preflight made; none is made now, but its journal resumes.
 	NewHome string `json:"new_home"`
-	NewSrc  string `json:"new_src"`
+	NewSrc  string `json:"new_src,omitempty"`
 	Legacy  string `json:"legacy"`
 	// LegacyID is the legacy home as preflight found it.
 	LegacyID FileID `json:"legacy_id"`

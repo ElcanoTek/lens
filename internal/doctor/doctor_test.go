@@ -678,21 +678,67 @@ func TestOSSupportAndFirecrawlAndCockpit(t *testing.T) {
 	}
 }
 
-func TestDoctorDoesNotRequireGoOrMake(t *testing.T) {
-	app := t.TempDir()
-	f := &fakeHost{look: map[string]bool{
-		"git":       true,
-		"curl":      true,
-		"rsync":     true,
-		"dnf":       true,
-		"systemctl": true,
-	}}
-	checks := diagnose(f, app, app)
-	if _, hasMake := checks["make"]; hasMake {
-		t.Fatalf("doctor must not require make on a signed-release box: %+v", checks["make"])
+// A box runs signed releases only: doctor asks for no build tool, and says
+// what is left of the days it built its own, with the command that removes it.
+func TestDoctorReportsWhatABinaryOnlyBoxDoesNotNeed(t *testing.T) {
+	diagnoseBox := func(t *testing.T, look map[string]bool, files ...string) map[string]Check {
+		t.Helper()
+		root := t.TempDir()
+		app := filepath.Join(root, "opt", "lens")
+		if err := os.MkdirAll(app, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			writeFile(t, filepath.Join(root, f), "x", 0o755)
+		}
+		f := &fakeHost{look: map[string]bool{"curl": true, "dnf": true, "systemctl": true}, trusted: trustUnder(app)}
+		for k, v := range look {
+			f.look[k] = v
+		}
+		return diagnose(f, app, root)
 	}
-	if checks["go-toolchain"].Status != StatusOK {
-		t.Fatalf("go-toolchain without go installed = %+v, want StatusOK", checks["go-toolchain"])
+	clean := diagnoseBox(t, nil)
+	if c := clean["binary-only"]; c.Status != StatusOK {
+		t.Fatalf("binary-only on a clean box = %+v", c)
+	}
+	for _, name := range []string{"make", "git", "rsync", "go-toolchain"} {
+		if c, ok := clean[name]; ok {
+			t.Errorf("doctor still checks %s: %+v", name, c)
+		}
+	}
+	for name, tc := range map[string]struct {
+		look  map[string]bool
+		files []string
+		want  []string
+		not   string
+	}{
+		"checkout":      {nil, []string{"opt/lens-src/.git/HEAD"}, []string{"sudo rm -rf /opt/lens-src"}, "dnf remove"},
+		"build cache":   {nil, []string{"var/cache/lens-build/x"}, []string{"sudo rm -rf /var/cache/lens-build"}, "dnf remove"},
+		"go on PATH":    {map[string]bool{"go": true}, nil, []string{"toolchain (go)", "dnf remove golang nodejs npm"}, "rm -rf"},
+		"node":          {nil, []string{"usr/bin/node"}, []string{"toolchain (node)"}, "rm -rf"},
+		"go in its own": {nil, []string{"usr/local/go/bin/go"}, []string{"toolchain (go)", "sudo rm -rf /usr/local/go"}, "lens-src"},
+		"all": {map[string]bool{"go": true, "node": true, "npm": true}, []string{"opt/lens-src/x"},
+			[]string{"sudo rm -rf /opt/lens-src", "toolchain (go, node, npm)"}, "/usr/local/go"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := diagnoseBox(t, tc.look, tc.files...)["binary-only"]
+			if c.Status != StatusWarn {
+				t.Fatalf("binary-only = %+v, want a warning", c)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(c.Detail, want) {
+					t.Errorf("%q lacks %q", c.Detail, want)
+				}
+			}
+			if strings.Contains(c.Detail, tc.not) {
+				t.Errorf("%q names %q", c.Detail, tc.not)
+			}
+		})
+	}
+	// An old-layout box is told to migrate, not to delete what it runs from.
+	app := t.TempDir()
+	if c, ok := diagnose(&fakeHost{}, app, app)["binary-only"]; ok {
+		t.Errorf("on the old layout: %+v", c)
 	}
 }
 

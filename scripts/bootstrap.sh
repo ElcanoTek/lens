@@ -4,40 +4,38 @@
 # scripts/bootstrap.sh — interactive installer for Elcano Lens.
 #
 # What this does:
-#   1. Installs system deps via dnf (golang + make, git, rsync, podman,
-#      chromium runtime libs), then removes Cockpit when cockpit-ws is installed
-#      (LENS_KEEP_COCKPIT=1 keeps it), and makes SSH key-only when a key
-#      is installed (LENS_KEEP_SSH_PASSWORDS=1 keeps passwords)
+#   0. Downloads the signed release (the latest, or --tag), verifies it, and
+#      re-runs that release's own copy of this script
+#   1. Installs system deps via dnf (podman, chromium runtime libs, ...), then
+#      removes Cockpit when cockpit-ws is installed (LENS_KEEP_COCKPIT=1 keeps
+#      it), and makes SSH key-only when a key is installed
+#      (LENS_KEEP_SSH_PASSWORDS=1 keeps passwords)
 #   2. Creates the 'lens' system user
-#   3. Stages the signed release (or a build from the root-only clone) as a
-#      sealed /opt/lens/releases/<id>
+#   3. Stages the signed release as a sealed /opt/lens/releases/<tag>
 #   4. Writes /opt/lens/.env (root:lens 0640) and the service's folders
 #   5. Sets up rootless podman as the service
-#   6. Switches to the release (unit, CLI, access database migrated to
-#      /var/lib/lens as the service), starts and health-checks /health
+#   6. Switches to the release (unit, CLI, scripts in /usr/local/lib/lens,
+#      access database migrated to /var/lib/lens as the service), starts and
+#      health-checks /health
 #   7. Optionally sets up Caddy TLS
 #
 # Given a public hostname, it also names the box after it when the current
 # hostname is an unset cloud default (vultr.guest, localhost,
 # localhost.localdomain). LENS_SET_HOSTNAME=1 forces, =0 skips.
 #
-# Usage:
-#   sudo bash scripts/bootstrap.sh
+# A fresh box starts from install.sh, which downloads and verifies the release
+# itself and runs this script from it. To change an installed box's setup:
+#   sudo bash /usr/local/lib/lens/bootstrap.sh
 #
 # Re-run safe. Scripted: LENS_BOOTSTRAP_NON_INTERACTIVE=1
 # plus AUTH_SIGNING_PUBKEY (from `auth pubkey`).
 #
-# It installs only the release-folder layout (F-127 redesign,
-# scripts/lib/layout2.sh): a box whose /opt/lens already holds release
-# folders, or a fresh box (no install in /opt/lens) bootstrapped from a
-# checkout marked layout 2 (deploy/layout), is installed as root's home with
-# release folders. Such a bootstrap first makes its root-only clone
-# (/opt/lens-src, 0700, made by git clone as root: an existing one is reused
-# only when a trusted release binary finds it root-only all the way down, and
-# is otherwise retired) and re-executes the clone's own bootstrap.sh; the
-# release it installs must say it is layout 2. A box on the old layout (the
-# home the service's) is refused with the migration procedure (lens
-# migrate-layout).
+# Lens boxes install signed CI releases and nothing else: no source checkout,
+# no git, no Go or Node. It installs only the release-folder layout (F-127
+# redesign, scripts/lib/layout2.sh): a box whose /opt/lens already holds
+# release folders, or a fresh one (no install in /opt/lens), which becomes
+# root's home with release folders. A box on the old layout (the home the
+# service's) is refused with the migration procedure (lens migrate-layout).
 
 set -euo pipefail
 # Every root step starts from umask 022, whatever the caller's shell had:
@@ -50,58 +48,53 @@ if [[ ! -t 0 && -t 1 ]]; then exec </dev/tty; fi
 APP_DIR="${APP_DIR:-/opt/lens}"
 # The service account: APP_USER, else LENS_APP_USER, else lens (as update.sh).
 APP_USER="${APP_USER:-${LENS_APP_USER:-lens}}"
-SRC_DIR="${SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
-INSTALL_SRC_DIR="${LENS_SRC_DIR:-/opt/lens-src}"
+# The source checkout boxes had before releases were binary-only. Never read:
+# named only to say it can be deleted, and to purge what was retired beside it.
+OLD_SRC_DIR="${LENS_SRC_DIR:-/opt/lens-src}"
 ORIG_ARGS=("$@")
 FROM_SOURCE="${LENS_FROM_SOURCE:-0}"
 RELEASE_TAG="${LENS_UPDATE_TAG:-${LENS_RELEASE_TAG:-}}"
+ALLOW_DOWNGRADE="${LENS_ALLOW_DOWNGRADE:-0}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --from-source) FROM_SOURCE=1; export LENS_FROM_SOURCE=1; shift ;;
-    --artifact) FROM_SOURCE=0; export LENS_FROM_SOURCE=0; shift ;;
+    --from-source) FROM_SOURCE=1; shift ;; # refused below, with the reason
+    --artifact) FROM_SOURCE=0; shift ;; # the only way now; kept for scripts that pass it
+    --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
     --tag)
       [[ $# -ge 2 && -n "${2:-}" ]] || { echo "--tag requires a release tag (vYYYY.MM.DD.N)" >&2; exit 2; }
       RELEASE_TAG="$2"; export LENS_UPDATE_TAG="$2"; shift 2 ;;
     --tag=*)
       RELEASE_TAG="${1#--tag=}"; export LENS_UPDATE_TAG="$RELEASE_TAG"; shift ;;
-    --help|-h) echo 'Usage: sudo bash scripts/bootstrap.sh [--tag vYYYY.MM.DD.N] [--from-source]'; exit 0 ;;
+    --help|-h) echo 'Usage: sudo bash scripts/bootstrap.sh [--tag vYYYY.MM.DD.N] [--allow-downgrade]'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 set -- "${ORIG_ARGS[@]}"
+# Every helper is sourced now, from beside this script, not at the step that
+# uses it.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/deploy.sh
-. "$SRC_DIR/scripts/lib/deploy.sh"
+. "$SCRIPT_DIR/lib/deploy.sh"
 # shellcheck source=lib/release.sh
-. "$SRC_DIR/scripts/lib/release.sh"
+. "$SCRIPT_DIR/lib/release.sh"
 # shellcheck source=lib/layout2.sh
-. "$SRC_DIR/scripts/lib/layout2.sh"
+. "$SCRIPT_DIR/lib/layout2.sh"
 # shellcheck source=lib/hostname.sh
-. "$SRC_DIR/scripts/lib/hostname.sh"
-# Every helper is sourced now, not at the step that uses it: run from
-# $INSTALL_SRC_DIR, step 3 moves this checkout to the release it installs,
-# which may predate them, and this script must not mix its own helpers with
-# another release's.
+. "$SCRIPT_DIR/lib/hostname.sh"
 # shellcheck source=lib/caddy-site.sh
-. "$SRC_DIR/scripts/lib/caddy-site.sh"
+. "$SCRIPT_DIR/lib/caddy-site.sh"
 # shellcheck source=lib/dnscheck.sh
-. "$SRC_DIR/scripts/lib/dnscheck.sh"
-# runuser keeps the caller's working directory. Started from /root, the service
-# user's podman fails on the unreadable cwd (and so did uv on the Python
-# release: "failed to open file /root/uv.toml: Permission denied"). update.sh
-# does the same. Resolve paths first so an environment override keeps its
-# meaning after the cd.
-SRC_DIR="$(cd "$SRC_DIR" && pwd)"
+. "$SCRIPT_DIR/lib/dnscheck.sh"
 # One spelling for root's own paths: no trailing slash (lens_clean_dir).
 APP_DIR="$(lens_clean_dir "$APP_DIR")"
-INSTALL_SRC_DIR="$(lens_clean_dir "$INSTALL_SRC_DIR")"
-for dir in "$APP_DIR" "$INSTALL_SRC_DIR"; do
+OLD_SRC_DIR="$(lens_clean_dir "$OLD_SRC_DIR")"
+for dir in "$APP_DIR" "$OLD_SRC_DIR"; do
   [[ "$dir" == /* ]] || { echo "APP_DIR and LENS_SRC_DIR must be absolute paths: $dir" >&2; exit 1; }
 done
 if lens_migration_pending "$APP_DIR"; then
   lens_migration_refusal "$APP_DIR" >&2
   exit 1
 fi
-cd "$SRC_DIR"
 ENV_FILE="$APP_DIR/.env"
 CLI_TARGET="/usr/local/bin/lens"
 
@@ -158,13 +151,15 @@ signin_target() {
 }
 
 [[ $EUID -eq 0 || "${LENS_UPDATE_TEST_NONROOT:-0}" == 1 ]] || die "run as root: sudo bash scripts/bootstrap.sh"
-[[ -f "$SRC_DIR/go.mod" && -d "$SRC_DIR/cmd/lens" ]] || die "not a Lens checkout at $SRC_DIR"
 lens_lock "$@"
+# After the lock, which runs $0 again (a relative one still resolves): the
+# service's podman must not inherit a folder it cannot read, such as /root.
+cd /
 
 # The layout: an installed $APP_DIR that is root's (root-trusted, with
-# release folders) stays root's, and a fresh box takes it when this checkout
-# says layout 2. Nothing in it is handed to the service; root reaches the
-# service's files only by running a process as the service.
+# release folders) stays root's, and a fresh box takes it. Nothing in it is
+# handed to the service; root reaches the service's files only by running a
+# process as the service.
 NEW_LAYOUT=0
 layout_rc=0
 lens_layout2_home "$APP_DIR" || layout_rc=$?
@@ -174,7 +169,7 @@ case "$layout_rc" in
   *) die "stopping before $APP_DIR changes" ;;
 esac
 L2_FRESH=0
-if [[ "$NEW_LAYOUT" != 1 ]] && ! lens_home_installed "$APP_DIR" && lens_l2_src_layout "$SRC_DIR"; then
+if [[ "$NEW_LAYOUT" != 1 ]] && ! lens_home_installed "$APP_DIR"; then
   # A release-folder home is built beside $APP_DIR and renamed into place,
   # which a mount point cannot take (and a fresh ext4 holds lost+found):
   # stop with what to do instead.
@@ -196,15 +191,14 @@ if [[ "$NEW_LAYOUT" != 1 ]] && ! lens_home_installed "$APP_DIR" && lens_l2_src_l
   NEW_LAYOUT=1
   L2_FRESH=1
 fi
-# This release installs only the new layout. A box already installed on the
-# old one is moved by lens migrate-layout, out of band; a checkout that does
-# not say layout 2 (deploy/layout) is not this release's.
+# A box already installed on the old layout is moved by lens migrate-layout,
+# out of band.
 if [[ "$NEW_LAYOUT" != 1 ]]; then
-  if lens_home_installed "$APP_DIR"; then
-    lens_migrate_procedure >&2
-    die "$APP_DIR is on the old layout; nothing changed. Migrate it as above."
-  fi
-  die "$SRC_DIR/deploy/layout does not say 2: this checkout installs only release folders; nothing changed"
+  lens_migrate_procedure >&2
+  die "$APP_DIR is on the old layout; nothing changed. Migrate it as above."
+fi
+if [[ "$FROM_SOURCE" == 1 ]]; then
+  die "Lens installs signed CI releases only: a box has no source checkout and builds nothing, so --from-source is gone. Merge to main, let CI publish the release, then install that. Nothing changed"
 fi
 CLI_TARGET="${LENS_CLI_TARGET:-$CLI_TARGET}"
 # shellcheck disable=SC2034  # read by lens_l2_activate (lib/layout2.sh)
@@ -212,86 +206,67 @@ L2_UNIT="${LENS_L2_UNIT_DIR:-/usr/local/lib/systemd/system}/lens.service"
 # shellcheck disable=SC2034  # read by lens_l2_activate (lib/layout2.sh)
 MOTD_FILE="${LENS_MOTD_FILE:-/etc/motd}"
 STATE_DIR="${LENS_STATE_DIR:-/var/lib/lens}"
-if [[ "${LENS_BOOTSTRAP_IN_CLONE:-0}" != 1 ]]; then
-  # Clone first: root runs only the root-only clone's bootstrap.sh.
-  step "0/7  Root-only clone at $INSTALL_SRC_DIR"
-  lens_ensure_git || die "git is missing and dnf could not install it"
-  lens_prebinary_trusted "$(dirname -- "$INSTALL_SRC_DIR")" \
-    || die "$(dirname -- "$INSTALL_SRC_DIR") is not root-trusted; stopping before anything changes"
-  reuse=0
-  if [[ "$L2_FRESH" != 1 && -d "$INSTALL_SRC_DIR/.git" && ! -L "$INSTALL_SRC_DIR" ]] &&
-    [[ "$(stat -c '%u %a' -- "$INSTALL_SRC_DIR")" == "0 700" ]] && cur_bin="$(lens_l2_current_bin "$APP_DIR")" &&
-    "$cur_bin" internal check-trusted-tree "$INSTALL_SRC_DIR" >/dev/null && lens_l2_src_layout "$INSTALL_SRC_DIR" &&
-    lens_l2_clean_clone "$INSTALL_SRC_DIR"; then
-    reuse=1
-  fi
-  if [[ "$reuse" == 1 ]]; then
-    # Its HEAD is whatever the last install or update left (often an older
-    # tag): bring it to origin's default branch, as a fresh clone is, so
-    # root runs the newest bootstrap.sh, never a stale one.
-    head_sha="$(lens_l2_follow_default "$INSTALL_SRC_DIR")" || die "nothing changed"
-    ok "reusing the root-only clone $INSTALL_SRC_DIR, now at origin's default branch (${head_sha:0:12})"
-  else
-    new_src="$(mktemp -d "$(dirname -- "$INSTALL_SRC_DIR")/.lens-src-new-XXXXXX")"
-    trap 'rm -rf "$new_src"' EXIT
-    command git clone --quiet -- "${LENS_REPO_URL:-https://github.com/ElcanoTek/lens.git}" "$new_src" \
-      || die "could not clone ${LENS_REPO_URL:-https://github.com/ElcanoTek/lens.git}"
-    chmod 0700 "$new_src"
-    # Root runs the clone's bootstrap.sh only when it knows release
-    # folders: an older one would sync a tree over the home (or hand it to
-    # the service), on a re-run as on a fresh box. Checked before the
-    # clone takes the old one's place.
-    lens_l2_src_layout "$new_src" \
-      || die "the clone of ${LENS_REPO_URL:-https://github.com/ElcanoTek/lens.git} does not say layout 2 (deploy/layout); nothing changed"
-    if [[ -e "$INSTALL_SRC_DIR" || -L "$INSTALL_SRC_DIR" ]]; then
-      lens_l2_retire "$(dirname -- "$INSTALL_SRC_DIR")" "$INSTALL_SRC_DIR" || die "could not retire the old $INSTALL_SRC_DIR"
-      info "retired the old $INSTALL_SRC_DIR to $(dirname -- "$INSTALL_SRC_DIR")/.lens-retired"
+# The signed release this run installs, in a root-only folder: release/ holds
+# the downloaded files, tree/ the scripts its binary carries. Step 0 makes it
+# (install.sh makes the same one on a fresh box) and runs tree's copy of this
+# script, so root runs the release's own bootstrap, never an older one.
+WORK="${LENS_BOOTSTRAP_WORK:-}"
+if [[ -z "$WORK" ]]; then
+  step "0/7  Signed release"
+  command -v curl >/dev/null 2>&1 || dnf install -y curl ca-certificates >/dev/null || die "curl is missing and dnf could not install it"
+  if [[ -z "$RELEASE_TAG" ]]; then
+    RELEASE_TAG="$(lens_release_latest_tag)" || die "could not determine the latest published release from GitHub; nothing changed"
+    # A re-run never takes the box back on its own (as lens update).
+    if [[ "$L2_FRESH" != 1 && "$ALLOW_DOWNGRADE" != 1 ]]; then
+      cur_version="$(lens_l2_target "$APP_DIR" current)"
+      if ! lens_release_valid_tag "$cur_version" && cur_bin="$(lens_l2_current_bin "$APP_DIR")"; then
+        cur_version="$("$cur_bin" --version 2>/dev/null | awk '{print $2}' || true)"
+      fi
+      lens_release_refuse_downgrade "$RELEASE_TAG" "$cur_version" || die "nothing changed"
     fi
-    mv -T -- "$new_src" "$INSTALL_SRC_DIR" || die "could not move the new clone into $INSTALL_SRC_DIR"
-    trap - EXIT
-    ok "cloned $INSTALL_SRC_DIR (root-only)"
   fi
-  lens_l2_src_layout "$INSTALL_SRC_DIR" \
-    || die "$INSTALL_SRC_DIR does not say layout 2 (deploy/layout); nothing changed"
-  exec env -u SRC_DIR LENS_BOOTSTRAP_IN_CLONE=1 bash "$INSTALL_SRC_DIR/scripts/bootstrap.sh" "$@"
+  lens_release_valid_tag "$RELEASE_TAG" || die "invalid release tag: $RELEASE_TAG"
+  WORK="$(lens_mktemp -d)" || die "could not make a root-only work folder"
+  trap 'rm -rf "$WORK"' EXIT
+  release_bin="$(lens_release_fetch "$RELEASE_TAG" "$WORK/release" "$LENS_COSIGN_CACHE")" \
+    || die "signed release verification failed for $RELEASE_TAG; nothing changed"
+  "$release_bin" extract-deploy "$WORK/tree" \
+    || die "release $RELEASE_TAG does not carry its deploy files: it is from before Lens was binary-only and cannot be installed without a source checkout; nothing changed"
+  ok "verified $RELEASE_TAG"
+  # A child, not exec: this shell removes the work folder when it ends.
+  rc=0
+  env LENS_BOOTSTRAP_WORK="$WORK" LENS_UPDATE_TAG="$RELEASE_TAG" bash "$WORK/tree/scripts/bootstrap.sh" || rc=$?
+  exit "$rc"
 fi
-[[ "$SRC_DIR" -ef "$INSTALL_SRC_DIR" && "$(stat -c '%u %a' -- "$INSTALL_SRC_DIR")" == "0 700" ]] \
-  || die "the release-folder install runs only from the root-only clone $INSTALL_SRC_DIR"
-# Every release this box takes must say it is layout 2 (R4).
-export LENS_RELEASE_NEED_LAYOUT2=1
+# Handed over: this must be that folder's own copy, and the release in it must
+# verify here too, whoever set the variable.
+[[ "$SCRIPT_DIR" -ef "$WORK/tree/scripts" ]] || die "LENS_BOOTSTRAP_WORK is set, but this is not the bootstrap.sh in it; unset it and run this again"
+lens_release_private_dir "$WORK" || die "$WORK is not root-only; nothing changed"
+lens_release_verify_dir "$RELEASE_TAG" "$WORK/release" "$LENS_COSIGN_CACHE" \
+  || die "signed release verification failed for ${RELEASE_TAG:-no tag}; nothing changed"
+release_bin="$WORK/release/lens-linux-$(lens_release_arch)"
+deploy_sha="$(lens_release_commit "$WORK/release")"
 
 cat <<EOF
 ${c_bold}Elcano Lens — bootstrap${c_reset}
-${c_dim}Fedora / RHEL 9+  •  systemd  •  single Go binary${c_reset}
+${c_dim}Fedora / RHEL 9+  •  systemd  •  one signed binary${c_reset}
 
 Safe to re-run: existing .env is preserved; only missing values are prompted.
 
 EOF
 
 step "1/7  Installing system dependencies via dnf"
-# SRC_DIR is root's clone, whose HEAD is whatever the last install, update
-# or failed update left, not the operator's choice: the target is --tag,
-# else the latest release, or with --from-source the tip of origin's default
-# branch (step 3).
 # chromium + chromedriver are host packages; the deep scrape itself drives
 # the containerised Chrome over WebDriver.
 # If the operator runs scrapers headless-only, they can skip those
 # packages by exporting LENS_BOOTSTRAP_SKIP_CHROME=1.
-# golang + make build bin/lens; any Go >= 1.21 will do because the Makefile
-# sets GOTOOLCHAIN=auto and Go fetches go.mod's pinned release itself.
 # bind-utils: dig, for the public-DNS check before Let's Encrypt (step 7).
-PKGS=(git curl jq rsync openssl util-linux ca-certificates bind-utils)
-if [[ "$FROM_SOURCE" == "1" ]]; then
-  PKGS+=(golang make)
-fi
+PKGS=(curl jq openssl util-linux ca-certificates bind-utils)
 [[ "${LENS_BOOTSTRAP_SKIP_CHROME:-0}" == "1" ]] || PKGS+=(chromium chromedriver)
 # podman drives the deep-scrape headless-Chrome container (auto mode's
 # fallback for sites that block the fast crawler).
 [[ "${LENS_BOOTSTRAP_SKIP_DEEP:-0}" == "1" ]] || PKGS+=(podman)
 dnf install -y "${PKGS[@]}" >/dev/null
-if [[ "$FROM_SOURCE" == "1" ]]; then
-  command -v go >/dev/null 2>&1 || die "go missing after dnf install"
-fi
 ok "installed: ${PKGS[*]}"
 
 # The Vultr Fedora image ships Cockpit's root-capable web login on :9090; our boxes are administered over ssh only.
@@ -308,7 +283,7 @@ fi
 # The home is made in step 3, root's, from release folders; podman is set
 # up after staging, as the service (step 5).
 
-step "3/7  Building bin/lens"
+step "3/7  Staging the release"
 # Release folders: the release is staged as a new, sealed
 # releases/<id> (scripts/lib/layout2.sh), on a fresh box inside a root-only
 # /opt/.lens-new-XXXXXX that becomes $APP_DIR by rename once it holds a
@@ -322,39 +297,13 @@ else
   HOME_DIR="$APP_DIR"
   lens_l2_sweep "$APP_DIR"
 fi
-WORK="$(mktemp -d "$HOME_DIR/releases/.build-XXXXXX")"
-trap 'rm -rf "$WORK"; if [[ "$L2_FRESH" == 1 ]]; then rm -rf "$HOME_DIR"; fi' EXIT
-if [[ "$FROM_SOURCE" == "1" ]]; then
-  deploy_sha="$(lens_l2_follow_default "$INSTALL_SRC_DIR")" || die "nothing installed"
-  deploy_describe="$(bash "$INSTALL_SRC_DIR/scripts/version.sh" --repo "$INSTALL_SRC_DIR" describe 2>/dev/null || printf '%s' "${deploy_sha:0:12}")"
-  rsync -a "${LENS_STATE_EXCLUDES[@]}" "$INSTALL_SRC_DIR/" "$WORK/tree/"
-  lens_build "$WORK/tree" "$deploy_sha" "$deploy_describe" || die "build failed"
-  staged_bin="$WORK/tree/bin/lens"
-  release_id="$(lens_l2_source_id "$deploy_sha")"
-else
-  if [[ -z "$RELEASE_TAG" ]]; then
-    RELEASE_TAG="$(lens_release_latest_tag)" || die "could not determine latest published release tag from GitHub"
-  fi
-  [[ "$RELEASE_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || die "invalid release tag: $RELEASE_TAG"
-  lens_git "$INSTALL_SRC_DIR" fetch --quiet --tags --force origin || true
-  deploy_sha="$(lens_git "$INSTALL_SRC_DIR" rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null)" \
-    || die "release tag $RELEASE_TAG not found in $INSTALL_SRC_DIR"
-  lens_release_verify_manifest "$INSTALL_SRC_DIR" "$RELEASE_TAG" "$deploy_sha" "$LENS_COSIGN_CACHE" \
-    || die "release manifest verification failed for $RELEASE_TAG"
-  lens_git "$INSTALL_SRC_DIR" checkout --quiet --detach "refs/tags/$RELEASE_TAG"
-  staged_bin="$(lens_release_fetch "$INSTALL_SRC_DIR" "$RELEASE_TAG" "$WORK/release" "$LENS_COSIGN_CACHE" "$deploy_sha")" \
-    || die "signed release verification failed for $RELEASE_TAG"
-  release_id="$RELEASE_TAG"
-fi
-# Both must hold: the binary exits 0 and names the commit.
-built="$("$staged_bin" --version 2>/dev/null)" || die "the staged bin/lens --version failed (printed: ${built:-nothing})"
-[[ "$built" == *"$deploy_sha"* ]] || die "the staged bin/lens does not report ${deploy_sha:0:12} (got: ${built:-nothing})"
-# The binary root just verified or built re-checks what bash checked
-# before one existed.
-"$staged_bin" internal check-trusted-tree "$INSTALL_SRC_DIR" || die "$INSTALL_SRC_DIR is not root-only (see above)"
-lens_l2_stage "$staged_bin" "$HOME_DIR" "$release_id" "$INSTALL_SRC_DIR" "$deploy_sha" "$staged_bin" \
+trap 'if [[ "$L2_FRESH" == 1 ]]; then rm -rf "$HOME_DIR"; fi' EXIT
+release_id="$RELEASE_TAG"
+# Both must hold: the binary exits 0 and names the signed commit.
+built="$("$release_bin" --version 2>/dev/null)" || die "the release's binary --version failed (printed: ${built:-nothing})"
+[[ "$built" == *"$deploy_sha"* ]] || die "the release's binary does not report ${deploy_sha:0:12} (got: ${built:-nothing})"
+lens_l2_stage "$release_bin" "$HOME_DIR" "$release_id" "$deploy_sha" \
   || die "could not stage releases/$release_id (see above)"
-rm -rf "$WORK"
 if [[ "$L2_FRESH" == 1 ]]; then
   lens_l2_switch "$HOME_DIR" "$release_id" || die "could not make releases/$release_id current"
   chmod 0755 "$HOME_DIR"
@@ -461,7 +410,7 @@ ok "health check /health → 200 on releases/$release_id"
 lens_l2_prune "$LENS_BIN" "$APP_DIR" || warn "could not prune every older release"
 # Retired trees older than 14 days, by descriptor (lens internal
 # purge-retired; docs/DEPLOYMENT.md, "Retired trees").
-"$LENS_BIN" internal purge-retired --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --src-dir "$INSTALL_SRC_DIR" \
+"$LENS_BIN" internal purge-retired --app-dir "$APP_DIR" --state-dir "$STATE_DIR" --src-dir "$OLD_SRC_DIR" \
   || warn "could not purge every retired tree (see above); the next update tries again"
 
 # ── step 7: Caddy / TLS ─────────────────────────────────────────────────
@@ -577,4 +526,7 @@ if [[ -z "$AUTH_SIGNING_PUBKEY" ]]; then
   printf '  %s! AUTH_SIGNING_PUBKEY is unset — every request will redirect to auth.%s\n' "$c_yellow" "$c_reset"
   printf '  %s  Set it with: lens env edit  (paste the output of `auth pubkey`), then: lens restart%s\n' "$c_yellow" "$c_reset"
   say
+fi
+if [[ -e "$OLD_SRC_DIR" || -L "$OLD_SRC_DIR" ]]; then
+  warn "$OLD_SRC_DIR is no longer used: Lens installs signed releases alone. Delete it: sudo rm -rf $OLD_SRC_DIR"
 fi

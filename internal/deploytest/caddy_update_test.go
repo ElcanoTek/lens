@@ -17,13 +17,13 @@ import (
 // (root, like every new-layout test).
 
 // newL2CaddyBox is a release-folder box bootstrapped on release 1, with
-// release 2 committed for the update to install and the bootstrap's
+// release 2 published for the update to install and the bootstrap's
 // systemctl and caddy calls forgotten.
 func newL2CaddyBox(t *testing.T) *l2Box {
 	t.Helper()
 	b := newL2Box(t)
-	b.sha1 = b.git(t, b.origin, "rev-parse", "HEAD")
-	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	b.sha1 = b.head
+	mustOK(t, "bootstrap", b.bootstrap(t))
 	b.r1 = b.link(t, "current")
 	b.commit(t, "release 2")
 	for _, log := range []string{b.systemctlLog, b.caddyLog} {

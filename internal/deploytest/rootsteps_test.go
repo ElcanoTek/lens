@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -20,33 +19,26 @@ func TestUpdateWithATrailingSlashStagesInTheHome(t *testing.T) {
 	for _, suffix := range []string{"/", "/.", "/./", "//."} {
 		t.Run(suffix, func(t *testing.T) {
 			b := newL2Box(t)
-			mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+			mustOK(t, "bootstrap", b.bootstrap(t))
 			sha2 := b.commit(t, "release 2")
-			// The clone is told by --repo as lens update tells it, spelled
-			// with the suffix too (an unsuffixed --repo would override
-			// LENS_SRC_DIR and leave its spelling untested).
-			trustLog := filepath.Join(t.TempDir(), "trust.log")
-			mustOK(t, "update", runCmd(t, []string{bashPath(t), filepath.Join(b.app, "current/scripts/update.sh"), "--repo", b.src + suffix},
-				env(b.env("APP_DIR="+b.app+suffix, "LENS_SRC_DIR="+b.src+suffix, "TRUST_LOG="+trustLog)...)))
+			// Spelled with the suffix as an older update.sh's --repo, too: the
+			// leftover checkout is named as filepath.Clean spells it.
+			write(t, filepath.Join(b.src, "x"), "", 0o644)
+			r := runCmd(t, []string{bashPath(t), filepath.Join(b.app, "current/scripts/update.sh"), "--repo", b.src + suffix},
+				env(b.env("APP_DIR="+b.app+suffix, "LENS_SRC_DIR="+b.src+suffix)...))
+			mustOK(t, "update", r)
 			b.assertOn(t, b.link(t, "current"), sha2)
-			// Root checks the clone, and names it, as filepath.Clean spells
-			// it (lens_clean_dir), not as it was given.
-			if got := readFile(t, trustLog); !strings.Contains(got, "check-trusted-tree "+b.src+"\n") || strings.Contains(got, b.src+suffix) {
-				t.Errorf("root's check of the clone:\n%s", got)
+			if !strings.HasSuffix(strings.TrimSpace(r.stderr), "sudo rm -rf "+b.src) {
+				t.Errorf("the leftover checkout's hint:\n%s", r.stderr)
 			}
-			if got := b.git(t, b.src, "rev-parse", "HEAD"); got != sha2 {
-				t.Errorf("the clone is at %s, want %s", got, sha2)
-			}
-			// Nothing named from the home's or the clone's spelling beside
-			// them (lens.*, .lens*, lens-src.*: staging, snapshots,
-			// binaries) or inside their parent.
+			// Nothing named from the home's spelling beside it (lens.*,
+			// .lens*: staging, snapshots, binaries) or inside its parent.
 			ents, err := os.ReadDir(b.dir)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, e := range ents {
-				if strings.HasPrefix(e.Name(), "lens.") || strings.HasPrefix(e.Name(), ".lens") ||
-					strings.HasPrefix(e.Name(), filepath.Base(b.src)+".") {
+				if strings.HasPrefix(e.Name(), "lens.") || strings.HasPrefix(e.Name(), ".lens") {
 					t.Errorf("beside the home: %s", e.Name())
 				}
 			}
@@ -59,7 +51,7 @@ func TestUpdateWithATrailingSlashStagesInTheHome(t *testing.T) {
 // service's steps as that account, not as "lens".
 func TestUpdateHonoursLensAppUser(t *testing.T) {
 	b := newL2Box(t)
-	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	mustOK(t, "bootstrap", b.bootstrap(t))
 	b.commit(t, "release 2")
 	if err := os.Remove(b.migrateLog); err != nil {
 		t.Fatal(err)
@@ -74,10 +66,10 @@ func TestUpdateHonoursLensAppUser(t *testing.T) {
 // Fedora's 0002 the release it stages would be group-writable.
 func TestUpdateUnderAGroupWritableUmaskInstallsNoGroupWritableRelease(t *testing.T) {
 	b := newL2Box(t)
-	mustOK(t, "bootstrap", b.bootstrap(t, b.origin))
+	mustOK(t, "bootstrap", b.bootstrap(t))
 	b.commit(t, "release 2")
 	mustOK(t, "update", runCmd(t, []string{bashPath(t), "-c", `umask 0002; exec bash "$@"`, "test",
-		filepath.Join(b.app, "current/scripts/update.sh"), "--repo", b.src}, env(b.env()...)))
+		filepath.Join(b.app, "current/scripts/update.sh")}, env(b.env()...)))
 	rel := filepath.Join(b.app, "releases", b.link(t, "current"))
 	err := filepath.Walk(b.app, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
@@ -121,21 +113,16 @@ func TestRootScriptsSetUmask022First(t *testing.T) {
 }
 
 // bootstrap.sh takes the same service account and the same path spelling as
-// update.sh, and asks version.sh about the checkout it names.
+// update.sh.
 func TestBootstrapSharesUpdatesRootPathRules(t *testing.T) {
 	src := read(t, "scripts/bootstrap.sh")
 	for _, want := range []string{
 		`APP_USER="${APP_USER:-${LENS_APP_USER:-lens}}"`,
 		`APP_DIR="$(lens_clean_dir "$APP_DIR")"`,
-		`INSTALL_SRC_DIR="$(lens_clean_dir "$INSTALL_SRC_DIR")"`,
-		`scripts/version.sh" --repo "$INSTALL_SRC_DIR" describe`,
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("bootstrap.sh lost %q", want)
 		}
-	}
-	if regexp.MustCompile(`version\.sh"? (released-at|describe|current)`).MatchString(src) {
-		t.Error("bootstrap.sh asks version.sh without --repo")
 	}
 }
 
@@ -317,10 +304,9 @@ func TestVersionScriptRepoOption(t *testing.T) {
 		}
 	}
 
-	// Root reads a checkout another account owns (a legacy service-owned
-	// /opt/lens-src, an operator's clone under sudo) as lens_git does, with
-	// safe.directory scoped to it, instead of taking git's refusal for "no
-	// tag" and building from source. GIT_TEST_ASSUME_DIFFERENT_OWNER makes
+	// A checkout another account owns (an operator's clone under sudo) is
+	// read with safe.directory scoped to it, instead of taking git's refusal
+	// for "no tag". GIT_TEST_ASSUME_DIFFERENT_OWNER makes
 	// git treat the test's own repository as someone else's.
 	otherOwner := func(cwd string, args ...string) result {
 		return runCmd(t, append([]string{bashPath(t), script}, args...), func(c *exec.Cmd) {
@@ -348,15 +334,6 @@ func TestVersionScriptRepoOption(t *testing.T) {
 			t.Errorf("another owner's checkout: version.sh %v = (%d, %q, %q), want %q", tc.args, r.code, r.stdout, r.stderr, tc.want)
 		}
 	}
-	// lens_git, which the deploy runs root's own git through, the same way.
-	for _, src := range []string{dir, filepath.Join(link, "lens-src"), "lens-src"} {
-		r := bash(t, `. "$1"; cd "$2" && lens_git "$3" rev-parse --show-toplevel`, []string{lib(t), filepath.Dir(dir), src},
-			extend("GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"))
-		if r.code != 0 {
-			t.Errorf("another owner's checkout: lens_git %q = (%d, %q)", src, r.code, r.stderr)
-		}
-	}
-
 	// With --repo the caller names the checkout, so one git cannot read
 	// as a lens checkout is an error, not "dev" or "no tag". DIR must be
 	// the repository's top level.
@@ -377,93 +354,9 @@ func TestVersionScriptRepoOption(t *testing.T) {
 	}
 }
 
-// update.sh and bootstrap.sh decide between the signed release and a source
-// build on version.sh's released-at, which already answers "no tag" with
-// success and an empty line. Any failure of it must stop the deploy, never
-// read as "no tag": that would build from source and skip the release's
-// signature check.
-func TestReleasedAtFailuresStopTheDeploy(t *testing.T) {
-	// bootstrap.sh no longer reads it: its target is --tag, the latest
-	// release, or with --from-source origin's default branch, never what the
-	// root-only clone's HEAD happens to be.
-	if strings.Contains(read(t, "scripts/bootstrap.sh"), "released-at") {
-		t.Error("bootstrap.sh reads released-at again: check it stops on failure, as update.sh does")
-	}
-	for _, script := range []string{"scripts/update.sh"} {
-		n := 0
-		for i, line := range strings.Split(read(t, script), "\n") {
-			code := strings.TrimSpace(line)
-			if strings.HasPrefix(code, "#") || !strings.Contains(code, "released-at") {
-				continue
-			}
-			n++
-			if strings.Contains(code, "|| true") || strings.Contains(code, "2>/dev/null") || !strings.Contains(code, "|| die ") {
-				t.Errorf("%s:%d swallows a released-at failure: %s", script, i+1, code)
-			}
-		}
-		if n == 0 {
-			t.Errorf("%s: no released-at call found", script)
-		}
-	}
-}
-
-// Bootstrap clones before its dnf step, so on a host without git it installs
-// git first rather than failing there.
-func TestLensEnsureGit(t *testing.T) {
-	realGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := exec.LookPath("ln")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name     string
-		hasGit   bool
-		dnfOK    bool
-		wantCode int
-		wantDnf  string
-	}{
-		{"git present: nothing installed", true, true, 0, ""},
-		{"git missing: dnf installs it", false, true, 0, "install -y git\n"},
-		{"git missing and dnf fails", false, false, 1, "install -y git\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stubs := t.TempDir()
-			log := filepath.Join(stubs, "dnf.log")
-			if tc.hasGit {
-				if err := os.Symlink(realGit, filepath.Join(stubs, "git")); err != nil {
-					t.Fatal(err)
-				}
-			}
-			dnf := "#!" + bashPath(t) + "\necho \"$*\" >> " + log + "\n"
-			if tc.dnfOK {
-				dnf += ln + " -s " + realGit + " " + filepath.Join(stubs, "git") + "\n"
-			} else {
-				dnf += "exit 1\n"
-			}
-			write(t, filepath.Join(stubs, "dnf"), dnf, 0o755)
-			r := bash(t, `. "$1"; PATH="$2"; rc=0; lens_ensure_git || rc=$?; echo "rc=$rc"`, []string{lib(t), stubs})
-			if r.stdout != "rc="+strconv.Itoa(tc.wantCode)+"\n" {
-				t.Fatalf("%+v", r)
-			}
-			got, _ := os.ReadFile(log)
-			if string(got) != tc.wantDnf {
-				t.Fatalf("dnf calls %q, want %q", got, tc.wantDnf)
-			}
-		})
-	}
-	src := read(t, "scripts/bootstrap.sh")
-	ensure, clone := strings.Index(src, "lens_ensure_git || die"), strings.Index(src, "command git clone")
-	if ensure < 0 || clone < 0 || ensure > clone {
-		t.Fatal("bootstrap.sh must run lens_ensure_git before it clones")
-	}
-}
-
 // version.sh --repo reads a checkout another account may own (it sets
 // safe.directory), so it turns off the checkout's programs itself instead
-// of relying on the caller's lens_git_harden: run on its own, as root, its
+// of relying on its caller: run on its own, as root, its
 // `git status` must not run a core.fsmonitor the checkout names.
 func TestVersionScriptRepoRunsNoCheckoutPrograms(t *testing.T) {
 	requireTools(t, "git")

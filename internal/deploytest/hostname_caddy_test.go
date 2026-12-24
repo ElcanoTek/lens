@@ -441,11 +441,7 @@ func TestBootstrapWritesTheGlobalBlockThroughTheHelper(t *testing.T) {
 	if strings.Index(text, "lens_caddy_ensure_global") > strings.Index(text, "caddy validate --config") {
 		t.Error("the global block must be written before Caddy validates")
 	}
-	// Run from /opt/lens-src, bootstrap moves that checkout to the release it
-	// installs; the helpers must already be loaded by then.
-	src := strings.Index(text, `. "$SRC_DIR/scripts/lib/caddy-site.sh"`)
-	checkout := strings.Index(text, `checkout --quiet --detach "refs/tags/$RELEASE_TAG"`)
-	if src < 0 || checkout < 0 || src > checkout {
-		t.Errorf("caddy-site.sh must be sourced before the release checkout (at %d, checkout at %d)", src, checkout)
+	if src := strings.Index(text, `. "$SCRIPT_DIR/lib/caddy-site.sh"`); src < 0 || src > strings.Index(text, "lens_caddy_ensure_global") {
+		t.Error("bootstrap calls the Caddy helpers before it sources them")
 	}
 }

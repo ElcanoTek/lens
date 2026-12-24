@@ -23,16 +23,18 @@ case "$cmd" in
     cat <<'EOF'
 lens host check                     refresh DNF metadata; list package updates
 lens host update [--yes] [--dry-run] upgrade all packages in enabled repositories
-lens host tools [--yes] [--dry-run]  install/upgrade distro Node + npm + Go
 lens host upgrade [--yes] [--dry-run] download latest stable Fedora (max two releases)
 
 Updates never reboot automatically. After an OS upgrade: lens rebuild; lens doctor.
-tools is optional: lens update installs golang itself (GOTOOLCHAIN=auto fetches
-the pinned Go), and browsers run in Podman.
+A Lens box needs no Go or Node: it installs signed release binaries, and
+browsers run in Podman.
 --dry-run prints the plan; upgrade also reads Fedora's release feed.
 EOF
     exit 0 ;;
-  check|update|tools|upgrade) ;;
+  check|update|upgrade) ;;
+  tools)
+    echo 'lens host tools is gone: a Lens box installs signed release binaries and carries no Go or Node (lens doctor names any left over)' >&2
+    exit 2 ;;
   *) echo "Unknown host command: $cmd" >&2; exit 2 ;;
 esac
 command -v dnf >/dev/null || { echo 'This command requires dnf' >&2; exit 1; }
@@ -54,11 +56,6 @@ case "$cmd" in
   update)
     do_run dnf --refresh upgrade "${YES[@]}"
     echo 'Packages refreshed. Reboot for kernel/runtime changes, then: lens rebuild; lens doctor'
-    ;;
-  tools)
-    do_run dnf --refresh install "${YES[@]}" nodejs npm golang
-    do_run dnf --refresh upgrade "${YES[@]}" nodejs npm golang
-    if [[ "$DRY_RUN" == 0 ]]; then node --version; npm --version; go version; fi
     ;;
   upgrade)
     # /etc/os-release is OS-owned, not application configuration.

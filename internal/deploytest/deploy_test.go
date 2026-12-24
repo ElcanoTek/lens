@@ -102,46 +102,6 @@ func tree(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
-func TestLensBuildUsesRootOwnedCachesAndStampsTheRevision(t *testing.T) {
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "bin")
-	log := filepath.Join(dir, "make.log")
-	stub(t, bin, "make", `{
-  printf 'args=%s\n' "$*"
-  for v in GOTOOLCHAIN GOENV GOPATH GOMODCACHE GOCACHE HOME; do eval "printf '%s=%s\n' $v \"\$$v\""; done
-} > "`+log+`"
-[ "${STUB_FAIL:-0}" = 1 ] && exit 2
-mkdir -p "$2/bin" && printf '#!/bin/sh\n' > "$2/bin/lens" && chmod 755 "$2/bin/lens"`)
-	stage := filepath.Join(dir, "stage")
-	if err := os.MkdirAll(stage, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cache := filepath.Join(dir, "cache")
-	script := `source "$1"; lens_build "$2" 0123abc v1.2.3`
-	r := bash(t, script, []string{lib(t), stage}, extend("PATH="+bin+":"+os.Getenv("PATH"), "LENS_BUILD_CACHE="+cache, "GOTOOLCHAIN="))
-	if r.code != 0 {
-		t.Fatalf("lens_build: %s", r.stderr)
-	}
-	got := readFile(t, log)
-	for _, want := range []string{
-		"args=-C " + stage + " --no-print-directory build COMMIT=0123abc VERSION=v1.2.3",
-		"GOTOOLCHAIN=auto", "GOENV=off", "GOPATH=" + cache + "/gopath", "GOMODCACHE=" + cache + "/gomod",
-		"GOCACHE=" + cache + "/gocache", "HOME=" + cache,
-	} {
-		if !strings.Contains(got, want+"\n") {
-			t.Errorf("make saw:\n%s\nmissing %q", got, want)
-		}
-	}
-	if fi, err := os.Stat(cache); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("cache dir: %v %v", fi, err)
-	}
-	r = bash(t, script, []string{lib(t), filepath.Join(dir, "stage2")},
-		extend("PATH="+bin+":"+os.Getenv("PATH"), "LENS_BUILD_CACHE="+cache, "STUB_FAIL=1"))
-	if r.code == 0 {
-		t.Fatal("a failed make must fail lens_build")
-	}
-}
-
 func TestFedoraLatestExcludesBetaRawhideAndFailsClosed(t *testing.T) {
 	requireTools(t, "jq")
 	feed, _ := json.Marshal([]map[string]string{{"version": "43"}, {"version": "44"}, {"version": "45 Beta"}, {"version": "rawhide"}})
@@ -158,12 +118,16 @@ func TestFedoraLatestExcludesBetaRawhideAndFailsClosed(t *testing.T) {
 func TestHostDryRunNeverInvokesPackageManager(t *testing.T) {
 	bin := t.TempDir()
 	stub(t, bin, "dnf", "echo MUTATED >&2\nexit 99")
-	for _, cmd := range []string{"update", "tools"} {
-		r := runCmd(t, []string{bashPath(t), filepath.Join(repo(t), "scripts/host.sh"), cmd, "--dry-run", "--yes"},
+	host := func(args ...string) result {
+		return runCmd(t, append([]string{bashPath(t), filepath.Join(repo(t), "scripts/host.sh")}, args...),
 			extend("PATH="+bin+":"+os.Getenv("PATH")))
-		if r.code != 0 || strings.Contains(r.stderr, "MUTATED") || !strings.Contains(r.stdout, "dnf --refresh") {
-			t.Fatalf("%s: %+v", cmd, r)
-		}
+	}
+	if r := host("update", "--dry-run", "--yes"); r.code != 0 || strings.Contains(r.stderr, "MUTATED") || !strings.Contains(r.stdout, "dnf --refresh") {
+		t.Fatalf("update: %+v", r)
+	}
+	// lens host tools installed Node and Go; a box needs neither now.
+	if r := host("tools", "--yes"); r.code != 2 || strings.Contains(r.stderr, "MUTATED") || !strings.Contains(r.stderr, "is gone") {
+		t.Fatalf("tools: %+v", r)
 	}
 }
 
@@ -176,30 +140,6 @@ func TestHostCheckDistinguishesUpdatesFromDNFFailure(t *testing.T) {
 		if r.code != want {
 			t.Fatalf("dnf exit %d: host check exit %d", code, r.code)
 		}
-	}
-}
-
-func TestDeployGitNeedsNoHomeOrGlobalTrustConfig(t *testing.T) {
-	requireTools(t, "git")
-	src := filepath.Join(t.TempDir(), "source")
-	if r := runCmd(t, []string{"git", "init", "-q", src}); r.code != 0 {
-		t.Fatal(r.stderr)
-	}
-	var base []string
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "HOME=") && !strings.HasPrefix(kv, "XDG_CONFIG_HOME=") {
-			base = append(base, kv)
-		}
-	}
-	base = append(base, "GIT_TEST_ASSUME_DIFFERENT_OWNER=1", "GIT_CONFIG_NOSYSTEM=1")
-	if r := runCmd(t, []string{"git", "-C", src, "status", "--porcelain"}, env(base...)); r.code == 0 {
-		t.Skip("this git does not honour GIT_TEST_ASSUME_DIFFERENT_OWNER")
-	}
-	if r := bash(t, `source "$1"; lens_git "$2" status --porcelain`, []string{lib(t), src}, env(base...)); r.code != 0 {
-		t.Fatal(r.stderr)
-	}
-	if exists(filepath.Join(src, ".gitconfig")) {
-		t.Fatal("lens_git wrote a config file")
 	}
 }
 
@@ -381,15 +321,15 @@ func TestUpdateScriptMigrationContract(t *testing.T) {
 	src := read(t, "scripts/update.sh")
 	for _, want := range []string{
 		`LENS_UPDATE_NO_PULL:-0`, `LENS_UPDATE_BASE_SHA:-$after_sha`, `LENS_UPDATE_YES:-0`, `--yes|-y) export LENS_UPDATE_YES=1`,
-		`lens_lock "$@"`, `lens_ensure_go`, `lens_migration_pending "$APP_DIR"`, `lens_migrate_procedure >&2`,
-		`lens_l2_stage "$staged_bin"`, `lens_l2_activate "$CUR_BIN"`, `internal purge-retired --app-dir "$APP_DIR"`,
+		`lens_lock "$@"`, `lens_migration_pending "$APP_DIR"`, `lens_migrate_procedure >&2`,
+		`lens_l2_stage "$staged_bin" "$APP_DIR" "$RELEASE_TAG" "$after_sha"`, `lens_l2_activate "$CUR_BIN"`, `internal purge-retired --app-dir "$APP_DIR"`,
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("update.sh lost %q", want)
 		}
 	}
 	gate := strings.Index(src, `lens_migrate_procedure >&2`)
-	for _, step := range []string{`lens_ensure_go`, `lens_build `, `lens_l2_stage "`, `lens_l2_activate "`, `mktemp`, `git fetch`, `fetch --quiet`} {
+	for _, step := range []string{`lens_release_fetch "`, `lens_release_latest_tag)`, `lens_l2_stage "`, `lens_l2_activate "`, `mktemp`} {
 		if i := strings.Index(src, step); i >= 0 && i < gate {
 			t.Errorf("update.sh runs %q before an old-layout box is refused", step)
 		}
@@ -405,12 +345,6 @@ func TestUpdateScriptMigrationContract(t *testing.T) {
 			if code := strings.TrimSpace(line); !strings.HasPrefix(code, "#") && strings.Contains(code, old) {
 				t.Errorf("update.sh:%d keeps the old layout's %q: %s", i+1, old, code)
 			}
-		}
-	}
-	excl := read(t, "scripts/lib/deploy.sh")
-	for _, want := range []string{"'/.venv'", "'/.env*'", "'/config.json'", "'/managed-files'", "'/data'", "'/.local'", "'/.config'", "'/.cache'"} {
-		if !strings.Contains(excl, want) {
-			t.Errorf("LENS_STATE_EXCLUDES lost %s", want)
 		}
 	}
 }

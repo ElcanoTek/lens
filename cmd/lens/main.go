@@ -16,6 +16,7 @@ import (
 	"github.com/ElcanoTek/lens/internal/apitoken"
 	"github.com/ElcanoTek/lens/internal/auth"
 	"github.com/ElcanoTek/lens/internal/config"
+	"github.com/ElcanoTek/lens/internal/deployfiles"
 	"github.com/ElcanoTek/lens/internal/doctor"
 	"github.com/ElcanoTek/lens/internal/dotenv"
 	"github.com/ElcanoTek/lens/internal/migrate"
@@ -117,6 +118,11 @@ func run(args []string) int {
 
 	case "internal":
 		return internalMain(rest)
+
+	case "extract-deploy":
+		// The unit, proxy configs and operator scripts this binary carries,
+		// for a release folder or a fresh box (internal/deployfiles).
+		return deployfiles.Main(rest, os.Stdout, os.Stderr)
 
 	case "migrate-layout":
 		// The one-time move of an old-layout box to the new layout

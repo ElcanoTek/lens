@@ -45,9 +45,8 @@ type fakeUnit struct {
 }
 
 type fakeHost struct {
-	t   *testing.T
-	fx  *fixture
-	git realHost
+	t  *testing.T
+	fx *fixture
 
 	units  map[string]*fakeUnit
 	linger string // the linger flag file
@@ -186,7 +185,7 @@ func (h *fakeHost) Systemctl(args ...string) (string, error) {
 			if _, err := os.Lstat(filepath.Join(h.fx.o.EtcUnitDir, lensUnit)); err == nil {
 				h.t.Errorf("lens.service started with a unit in %s", h.fx.o.EtcUnitDir)
 			}
-			want, _ := os.ReadFile(filepath.Join(h.fx.origin, "deploy", "lens-layout2.service"))
+			want, _ := os.ReadFile(filepath.Join(h.fx.payload, "deploy", "lens-layout2.service"))
 			got, err := os.ReadFile(filepath.Join(h.fx.o.UnitDir, lensUnit))
 			if err != nil || !bytes.Equal(got, want) {
 				h.t.Errorf("lens.service started without the release's unit installed (%v)", err)
@@ -212,16 +211,15 @@ func (h *fakeHost) Loginctl(args ...string) (string, error) {
 	return "", nil
 }
 
-func (h *fakeHost) Git(dir string, args ...string) (string, error) { return h.git.Git(dir, args...) }
-
-func (h *fakeHost) Describe(clone string) (string, error) { return h.git.Describe(clone) }
-
-func (h *fakeHost) Build(_, tree, commit, describe string) error {
-	h.record("build %s %s", commit, describe)
-	if err := os.MkdirAll(filepath.Join(tree, "bin"), 0o755); err != nil {
-		return err
+// ExtractDeploy writes the fixture release's scripts/ and deploy/.
+func (h *fakeHost) ExtractDeploy(dir string) error {
+	h.record("extract-deploy")
+	for _, top := range []string{"deploy", "scripts"} {
+		if err := copyTree(filepath.Join(h.fx.payload, top), filepath.Join(dir, top)); err != nil {
+			return err
+		}
 	}
-	return os.WriteFile(filepath.Join(tree, "bin", "lens"), []byte("#!/bin/sh\necho built "+commit+"\n"), 0o755)
+	return nil
 }
 
 func (h *fakeHost) Restorecon(recursive bool, paths ...string) error {
@@ -375,9 +373,9 @@ type fixture struct {
 	root     string
 	o        Options
 	acct     runner.Account
-	origin   string // the release's source repository
+	payload  string // the deploy files the release binary carries
 	download string // the operator's verified release binary
-	commit   string // the tag's commit
+	commit   string // the commit the release binary was built from
 	host     *fakeHost
 	out, err bytes.Buffer
 	// ids of what was there before, to check it was moved, not copied.
@@ -408,20 +406,6 @@ func (fx *fixture) mkdir(path string) {
 	}
 }
 
-func gitIn(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
-		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t",
-		"GIT_COMMITTER_EMAIL=t@example.invalid", "GIT_AUTHOR_DATE=2026-12-20T00:00:00Z",
-		"GIT_COMMITTER_DATE=2026-12-20T00:00:00Z")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
-
 // canary is a planted program: run by anyone, it leaves a file saying who.
 func (fx *fixture) canary() string {
 	return "#!/bin/sh\nid -u > " + fx.path("ran-as-$(id -u)") + "\n"
@@ -430,12 +414,9 @@ func (fx *fixture) canary() string {
 // newFixture builds the old box: a Lens home the service owns, full of what
 // the reviews planted, an old clone with a hook, an old rollback tree, the
 // legacy unit, a crontab and an at job, linger on and lens processes
-// running; and the origin repository with the release tag.
+// running; and the release binary the operator verified.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
 	fx := &fixture{t: t, root: t.TempDir(), asRoot: os.Geteuid() == 0, before: map[string]FileID{}}
 	if fx.asRoot {
 		// Root: the scratch tree must be enterable by the service account.
@@ -459,6 +440,7 @@ func newFixture(t *testing.T) *fixture {
 	fx.o = Options{
 		App: fx.path("opt", "lens"), Src: fx.path("opt", "lens-src"), StateDir: fx.path("var", "lib", "lens"),
 		User: "lens", CLI: fx.path("usr", "local", "bin", "lens"), Motd: fx.path("etc", "motd"),
+		LibDir:  fx.path("usr", "local", "lib", "lens"),
 		UnitDir: fx.path("usr", "local", "lib", "systemd", "system"), EtcUnitDir: fx.path("etc", "systemd", "system"),
 		LingerDir: fx.path("var", "lib", "systemd", "linger"), CronSpool: fx.path("var", "spool", "cron"),
 		AtSpool: fx.path("var", "spool", "at"), DeployTmp: fx.path("run", "lens-deploy"),
@@ -469,24 +451,14 @@ func newFixture(t *testing.T) *fixture {
 		fx.mkdir(d)
 	}
 
-	// The release's source: layout 2, its unit, motd and scripts, tagged.
-	fx.origin = fx.path("origin")
-	fx.write(filepath.Join(fx.origin, "deploy", "layout"), "2\n", 0o644)
-	fx.write(filepath.Join(fx.origin, "deploy", "lens-layout2.service"), fx.unit(fx.o.User), 0o644)
-	fx.write(filepath.Join(fx.origin, "deploy", "motd"), "Lens box (new layout)\n", 0o644)
-	fx.write(filepath.Join(fx.origin, "scripts", "update.sh"), "#!/bin/sh\necho update\n", 0o755)
-	fx.write(filepath.Join(fx.origin, "scripts", "lib", "deploy.sh"), "# lib\n", 0o644)
-	versionSh, err := os.ReadFile(filepath.Join("..", "..", "scripts", "version.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.write(filepath.Join(fx.origin, "scripts", "version.sh"), string(versionSh), 0o755)
-	gitIn(t, fx.origin, "init", "--quiet", "-b", "main")
-	gitIn(t, fx.origin, "add", "-A")
-	gitIn(t, fx.origin, "commit", "--quiet", "-m", "release")
-	gitIn(t, fx.origin, "tag", "-a", testTag, "-m", "lens "+testTag)
-	fx.commit = gitIn(t, fx.origin, "rev-parse", "HEAD")
-	fx.o.RepoURL = "file://" + fx.origin
+	// What the release binary carries: layout 2, its unit, motd and scripts.
+	fx.payload = fx.path("payload")
+	fx.write(filepath.Join(fx.payload, "deploy", "layout"), "2\n", 0o644)
+	fx.write(filepath.Join(fx.payload, "deploy", "lens-layout2.service"), fx.unit(fx.o.User), 0o644)
+	fx.write(filepath.Join(fx.payload, "deploy", "motd"), "Lens box (new layout)\n", 0o644)
+	fx.write(filepath.Join(fx.payload, "scripts", "update.sh"), "#!/bin/sh\necho update\n", 0o755)
+	fx.write(filepath.Join(fx.payload, "scripts", "lib", "deploy.sh"), "# lib\n"+binaryOnlyLine+"\n", 0o644)
+	fx.commit = strings.Repeat("c0ffee12", 5)
 
 	// The operator's verified download.
 	fx.download = fx.path("root", "lens-migrate", "lens-linux-amd64")
@@ -554,7 +526,7 @@ func newFixture(t *testing.T) *fixture {
 
 	uid := strconv.Itoa(int(fx.acct.UID))
 	fx.host = &fakeHost{
-		t: t, fx: fx, git: realHost{fileProtocol: true}, healthy: true, selfVer: strings.TrimPrefix(testTag, "v"),
+		t: t, fx: fx, healthy: true, selfVer: strings.TrimPrefix(testTag, "v"),
 		selfCommit: fx.commit, linger: filepath.Join(fx.o.LingerDir, "lens"),
 		units: map[string]*fakeUnit{
 			lensUnit:                   {loaded: true, active: true, enabled: true},
@@ -963,11 +935,19 @@ func (fx *fixture) checkMigrated() {
 			t.Errorf("%s not retired: %v", p, err)
 		}
 	}
-	if head := gitIn(t, fx.o.Src, "rev-parse", "HEAD"); head != fx.commit {
-		t.Errorf("new clone HEAD = %s", head)
+	if _, err := os.Lstat(fx.o.Src); err == nil {
+		t.Errorf("%s is still there: a box has no source checkout", fx.o.Src)
 	}
-	if fi, _ := os.Stat(fx.o.Src); fi == nil || fi.Mode().Perm() != 0o700 {
-		t.Errorf("clone mode %v", fi)
+	for _, f := range []string{"update.sh", filepath.Join("lib", "deploy.sh")} {
+		if readString(t, filepath.Join(fx.o.LibDir, f)) != readString(t, filepath.Join(fx.payload, "scripts", f)) {
+			t.Errorf("%s/%s is not the release's", fx.o.LibDir, f)
+		}
+	}
+	if fi, err := os.Stat(fx.o.LibDir); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Errorf("%s: %v %v", fx.o.LibDir, fi, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(fx.o.LibDir), ".lens-lib-*")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 	for _, p := range []string{".lens-migrate", ".lens-new-", ".lens-src-new-"} {
 		matches, _ := filepath.Glob(fx.path("opt", p+"*"))
@@ -1093,7 +1073,7 @@ func crashPoints(t *testing.T) []string {
 func TestMigrateResumesAfterACrashAtEveryPoint(t *testing.T) {
 	points := crashPoints(t)
 	// Every rename is covered on both sides.
-	for _, label := range []string{"swap", "legacy", "retire:old-clone", "retire:lens.rollback.", "clone", "carry:managed-files", "carry:data",
+	for _, label := range []string{"swap", "legacy", "retire:old-clone", "retire:lens.rollback.", "carry:managed-files", "carry:data",
 		"carry:.local", "carry:.config", "carry:.cache", "retire:legacy"} {
 		var before, after bool
 		for _, p := range points {
@@ -1252,19 +1232,18 @@ func TestMigratePreflightRefusesAndChangesNothing(t *testing.T) {
 		}, "mount"},
 		{"home is root's", func(fx *fixture) { fx.host.rootUID = int(fx.acct.UID) }, "root's"},
 		{"no such account", func(fx *fixture) { fx.o.User = "nolens" }, "nolens"},
-		{"binary is another release", func(fx *fixture) { fx.host.selfVer = "2026.11.12.2" }, "not " + testTag},
-		{"binary is another commit", func(fx *fixture) { fx.host.selfCommit = strings.Repeat("a", 40) }, "not " + testTag},
+		{"binary is another release", func(fx *fixture) { fx.host.selfVer = "2026.11.12.2" }, "not the release " + testTag},
+		{"binary names no commit", func(fx *fixture) { fx.host.selfCommit = "unknown" }, "not the release " + testTag},
 		{"tag is not layout 2", func(fx *fixture) {
-			gitIn(fx.t, fx.origin, "rm", "--quiet", "deploy/layout")
-			gitIn(fx.t, fx.origin, "commit", "--quiet", "-m", "old")
-			gitIn(fx.t, fx.origin, "tag", "-a", "v2026.12.21.2", "-m", "old")
-			fx.o.Tag = "v2026.12.21.2"
-			fx.host.selfVer = "2026.12.21.2"
-			fx.host.selfCommit = gitIn(fx.t, fx.origin, "rev-parse", "HEAD")
-		}, "not a layout-2 release"},
-		{"tag missing", func(fx *fixture) { fx.o.Tag = "v2026.12.21.9" }, "not in"},
+			if err := os.Remove(filepath.Join(fx.payload, "deploy", "layout")); err != nil {
+				fx.t.Fatal(err)
+			}
+		}, "layout"},
+		{"someone else's files where the scripts go", func(fx *fixture) {
+			fx.write(filepath.Join(fx.o.LibDir, "theirs"), "x", 0o644)
+		}, "not Lens's scripts"},
 		{"not a tag", func(fx *fixture) { fx.o.Tag = "main" }, "not a release tag"},
-		{"no target", func(fx *fixture) { fx.o.Tag = "" }, "exactly one"},
+		{"no target", func(fx *fixture) { fx.o.Tag = "" }, "give --tag"},
 		{"home is a symlink", func(fx *fixture) {
 			if err := os.Rename(fx.o.App, fx.path("opt", "real")); err != nil {
 				fx.t.Fatal(err)
@@ -1548,38 +1527,45 @@ func TestMigrateRetiresAForeignStateDirectory(t *testing.T) {
 	}
 }
 
-// TestMigrateFromSourceBuildsInTheFreshClone: --from-source builds origin's
-// default branch in the fresh root-only clone, never in the old one, stamped
-// as scripts/version.sh stamps a source build: the tag's version without its
-// v on a tagged commit, and <version>+<n>.g<sha> past it, which
-// lens_release_older reads (git describe's v2026.12.21.1-1-g<sha> it reads
-// as unstamped, skipping a later update's downgrade check).
-func TestMigrateFromSourceBuildsInTheFreshClone(t *testing.T) {
-	for _, ahead := range []bool{false, true} {
-		t.Run(map[bool]string{false: "tagged", true: "past the tag"}[ahead], func(t *testing.T) {
-			fx := newFixture(t)
-			fx.o.Tag, fx.o.FromSource = "", true
-			want := strings.TrimPrefix(testTag, "v")
-			if ahead {
-				fx.write(filepath.Join(fx.origin, "NOTES"), "after the release\n", 0o644)
-				gitIn(t, fx.origin, "add", "-A")
-				gitIn(t, fx.origin, "commit", "--quiet", "-m", "after")
-				fx.commit = gitIn(t, fx.origin, "rev-parse", "HEAD")
-				fx.host.selfCommit = fx.commit
-				want += "+1.g" + fx.commit[:12]
-			}
-			fx.mustRun(false)
-			id := "src-" + fx.commit[:12] + "-20261221T100000Z"
-			if got, err := os.Readlink(filepath.Join(fx.o.App, "current")); err != nil || got != "releases/"+id {
-				t.Fatalf("current -> %q (%v)", got, err)
-			}
-			if got := readString(t, filepath.Join(fx.o.App, "releases", id, "bin", "lens")); !strings.Contains(got, "built "+fx.commit) {
-				t.Errorf("release binary = %q", got)
-			}
-			if !fx.logged("build " + fx.commit + " " + want) {
-				t.Errorf("want build %s %s; build log:\n%s", fx.commit[:12], want, strings.Join(fx.host.log, "\n"))
-			}
-		})
+// TestMigrateResumesAnEarlierReleasesJournal: a migration begun by a release
+// that still cloned the source has its clone in the journal (new_src). Its
+// release updates from that clone, so --resume ends as it would have: the
+// clone moved to /opt/lens-src, the old one retired.
+func TestMigrateResumesAnEarlierReleasesJournal(t *testing.T) {
+	fx := newFixture(t)
+	// That release's scripts are not binary-only, so they are not installed.
+	fx.write(filepath.Join(fx.payload, "scripts", "lib", "deploy.sh"), "# lib\n", 0o644)
+	fx.host.crashAt = "step 3 done"
+	if err := fx.run(false); err == nil || !strings.Contains(err.Error(), "crashed at") {
+		t.Fatalf("did not crash: %v", err)
+	}
+	clone := fx.path("opt", ".lens-src-new-abc123")
+	fx.write(filepath.Join(clone, "HEAD"), "fresh\n", 0o644)
+	state := fx.path("opt", ".lens-migrate", JournalName)
+	var j map[string]any
+	if err := json.Unmarshal([]byte(readString(t, state)), &j); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := j["new_src"]; ok {
+		t.Fatal("this release's journal names a clone")
+	}
+	j["new_src"] = clone
+	raw, err := json.Marshal(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx.mustRun(true)
+	if got := readString(t, filepath.Join(fx.o.Src, "HEAD")); got != "fresh\n" {
+		t.Errorf("the clone is not in place: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(fx.retired(), "lens-src", "scripts", "update.sh")); err != nil {
+		t.Errorf("the old clone was not retired: %v", err)
+	}
+	if _, err := os.Lstat(fx.o.LibDir); err == nil {
+		t.Error("scripts that need a clone were installed as the binary-only ones")
 	}
 }
 
@@ -1954,11 +1940,7 @@ func (fx *fixture) unit(user string) string {
 // after the legacy home is retired.
 func TestMigratePreflightRefusesAHomeOrAccountTheUnitDoesNotName(t *testing.T) {
 	fx := newFixture(t)
-	fx.write(filepath.Join(fx.origin, "deploy", "lens-layout2.service"), fx.unit("someone-else"), 0o644)
-	gitIn(t, fx.origin, "commit", "--quiet", "-am", "a unit for another account")
-	gitIn(t, fx.origin, "tag", "-f", "-a", testTag, "-m", "lens "+testTag)
-	fx.commit = gitIn(t, fx.origin, "rev-parse", "HEAD")
-	fx.host.selfCommit = fx.commit
+	fx.write(filepath.Join(fx.payload, "deploy", "lens-layout2.service"), fx.unit("someone-else"), 0o644)
 	err := fx.run(false)
 	if err == nil || !strings.Contains(err.Error(), "User=someone-else, not "+fx.o.User) || !strings.Contains(err.Error(), "nothing changed") {
 		t.Fatalf("err = %v", err)

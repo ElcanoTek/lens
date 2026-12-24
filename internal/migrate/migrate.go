@@ -14,8 +14,9 @@
 //  1. Preflight, changing nothing the box runs: the paths are root-trusted,
 //     no mount but the service's own FUSE mounts sits where things move, the
 //     service account exists, and the new home is built beside the old one
-//     (/opt/.lens-new-XXXXXX: one sealed layout-2 release, current, bin) with
-//     a fresh root-only clone beside the old clone. Then the journal.
+//     (/opt/.lens-new-XXXXXX: one sealed layout-2 release, made of this
+//     binary and the deploy files it carries, current, bin). Then the
+//     journal.
 //  2. Stop and clear: the legacy unit is saved and removed, lens.service,
 //     the service's user manager, crond, atd (and an old firecrawl.service)
 //     are masked and stopped, lens.service's boot links removed by name,
@@ -25,9 +26,10 @@
 //     survive a reboot; resume does all of it again first.
 //  3. Swap: the new home and the old one trade places (RENAME_EXCHANGE),
 //     and the old one becomes <home>.legacy-<stamp>, pinned by descriptor.
-//  4. Root's side final: the CLI and motd from the release; the old clone
-//     and every <home>.rollback.*, .staging.* and .deploybin.* retired; the
-//     new clone renamed into place. From here every root command is new code.
+//  4. Root's side final: the CLI, the scripts in /usr/local/lib/lens and the
+//     motd from the release; the old source checkout (/opt/lens-src, which
+//     nothing uses any more) and every <home>.rollback.*, .staging.* and
+//     .deploybin.* retired. From here every root command is new code.
 //  5. Carry: each of managed-files, data, .local, .config and .cache that is
 //     a directory the service owns is renamed into the new home; anything
 //     else stays behind and an empty one is made.
@@ -87,11 +89,12 @@ import (
 // own, from the operator's environment (R7), absolute and clean.
 type Options struct {
 	App      string // the Lens home, /opt/lens
-	Src      string // the root-only clone, /opt/lens-src
+	Src      string // the old source checkout to retire, /opt/lens-src
 	StateDir string // /var/lib/lens
 	User     string // the service account, lens
 
 	CLI        string // /usr/local/bin/lens
+	LibDir     string // /usr/local/lib/lens: root's copy of the release's scripts
 	Motd       string // /etc/motd
 	UnitDir    string // /usr/local/lib/systemd/system
 	EtcUnitDir string // /etc/systemd/system
@@ -100,10 +103,8 @@ type Options struct {
 	AtSpool    string // /var/spool/at
 	DeployTmp  string // /run/lens-deploy: the deploy lock
 
-	RepoURL    string
-	Tag        string
-	FromSource bool
-	Resume     bool
+	Tag    string
+	Resume bool
 
 	Stdout, Stderr io.Writer
 }
@@ -237,7 +238,7 @@ func (m *Migrator) continueFrom() error {
 		{"Preflight", m.preflight},
 		{"Stopping and clearing everything of the service account", m.stopAndClear},
 		{"Swapping the new home into place", m.swap},
-		{"Installing the CLI and motd, retiring the old clone", m.rootFinal},
+		{"Installing the CLI, scripts and motd, retiring the old source checkout", m.rootFinal},
 		{"Carrying the service's folders", m.carry},
 		{"Carrying the configuration", m.configure},
 		{"Copying the legacy CLI files", m.cliFiles},
@@ -329,10 +330,10 @@ func (m *Migrator) retiredDir(dir string) (string, error) {
 
 func (m *Migrator) preflight() error {
 	o := m.o
-	if (o.Tag == "") == !o.FromSource {
-		return errors.New("give exactly one of --tag vYYYY.MM.DD.N and --from-source")
+	if o.Tag == "" {
+		return errors.New("give --tag vYYYY.MM.DD.N, the release this binary is")
 	}
-	if o.Tag != "" && !tagPattern.MatchString(o.Tag) {
+	if !tagPattern.MatchString(o.Tag) {
 		return fmt.Errorf("not a release tag: %q", o.Tag)
 	}
 	for _, p := range []string{o.App, o.Src, o.StateDir} {
@@ -340,10 +341,13 @@ func (m *Migrator) preflight() error {
 			return fmt.Errorf("%q is not a clean absolute path", p)
 		}
 	}
-	for _, d := range []string{m.opt(), filepath.Dir(o.Src), filepath.Dir(o.StateDir)} {
+	for _, d := range []string{m.opt(), filepath.Dir(o.Src), filepath.Dir(o.StateDir), existingParent(o.LibDir)} {
 		if err := m.h.Trusted(d); err != nil {
 			return fmt.Errorf("%s is not root-trusted: %w", d, err)
 		}
+	}
+	if err := libDirOurs(o.LibDir); err != nil {
+		return fmt.Errorf("%w; nothing changed", err)
 	}
 	if err := m.account(); err != nil {
 		return err
@@ -388,26 +392,19 @@ func (m *Migrator) preflight() error {
 		App: o.App, Src: o.Src, StateDir: o.StateDir, User: o.User, LegacyID: legacyID}
 	m.j.Legacy = filepath.Base(o.App) + ".legacy-" + m.j.Stamp
 
-	newSrc, sha, err := m.clone()
+	newHome, id, sha, err := m.buildHome()
 	if err != nil {
-		return err
-	}
-	newHome, id, err := m.buildHome(newSrc, sha)
-	if err != nil {
-		_ = os.RemoveAll(newSrc)
 		return err
 	}
 	if err := m.checkUnit(filepath.Join(newHome, "releases", id, "deploy", "lens-layout2.service")); err != nil {
 		_ = os.RemoveAll(newHome)
-		_ = os.RemoveAll(newSrc)
 		return err
 	}
 	if err := m.checkCarriedEnv(newHome, id); err != nil {
 		_ = os.RemoveAll(newHome)
-		_ = os.RemoveAll(newSrc)
 		return err
 	}
-	m.j.NewSrc, m.j.NewHome, m.j.Release, m.j.Commit, m.j.Step = newSrc, newHome, id, sha, 1
+	m.j.NewHome, m.j.Release, m.j.Commit, m.j.Step = newHome, id, sha, 1
 	if err := m.store.ensureDir(); err != nil {
 		return err
 	}
@@ -434,7 +431,7 @@ func (m *Migrator) envFilter() envFilter {
 // LENS_APP_DIR or LENS_APP_USER differs from it would be moved, then left with
 // a Lens that cannot start, its legacy home already retired.
 func (m *Migrator) checkUnit(path string) error {
-	raw, err := readNoFollow(path, maxConfig)
+	raw, err := readNoFollow(path)
 	if err != nil {
 		return err
 	}
@@ -549,8 +546,9 @@ func (m *Migrator) legacyHome() (FileID, error) {
 }
 
 // sweep removes what a migration that died before writing its journal left:
-// root's own .lens-new-* and .lens-src-new-* folders, which only root could
-// make or enter. One that is not root-trusted all the way down stops here.
+// root's own .lens-new-* folders (and an earlier release's .lens-src-new-*
+// clones), which only root could make or enter. One that is not root-trusted
+// all the way down stops here.
 func (m *Migrator) sweep() error {
 	for _, p := range []struct{ dir, prefix string }{{m.opt(), ".lens-new-"}, {filepath.Dir(m.o.Src), ".lens-src-new-"}} {
 		entries, err := os.ReadDir(p.dir)
@@ -573,65 +571,9 @@ func (m *Migrator) sweep() error {
 	return nil
 }
 
-// clone makes the fresh root-only clone beside the old one and checks out
-// the target: the tag, or with --from-source origin's default branch.
-func (m *Migrator) clone() (dir, sha string, err error) {
-	dir, err = os.MkdirTemp(filepath.Dir(m.o.Src), ".lens-src-new-")
-	if err != nil {
-		return "", "", err
-	}
-	fail := func(e error) (string, string, error) { _ = os.RemoveAll(dir); return "", "", e }
-	if _, err := m.h.Git("", "clone", "--quiet", "--", m.o.RepoURL, dir); err != nil {
-		return fail(fmt.Errorf("could not clone %s: %w", m.o.RepoURL, err))
-	}
-	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // the root-only clone
-		return fail(err)
-	}
-	if err := m.h.TrustedTree(dir); err != nil {
-		return fail(fmt.Errorf("the fresh clone %s is not root-only: %w", dir, err))
-	}
-	if m.o.Tag != "" {
-		sha, err = m.h.Git(dir, "rev-parse", "--verify", "refs/tags/"+m.o.Tag+"^{commit}")
-		if err != nil {
-			return fail(fmt.Errorf("release tag %s is not in %s: %w", m.o.Tag, m.o.RepoURL, err))
-		}
-		if _, err := m.h.Git(dir, "checkout", "--quiet", "--detach", "refs/tags/"+m.o.Tag); err != nil {
-			return fail(err)
-		}
-	} else if sha, err = m.h.Git(dir, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
-		return fail(err)
-	}
-	if !shaPattern.MatchString(sha) {
-		return fail(fmt.Errorf("not a commit: %q", sha))
-	}
-	if err := layoutMarker(dir); err != nil {
-		return fail(fmt.Errorf("%s (%s) is not a layout-%s release: %w; nothing changed", m.target(), sha[:12], release.Layout, err))
-	}
-	return dir, sha, nil
-}
-
-func (m *Migrator) target() string {
-	if m.o.Tag != "" {
-		return m.o.Tag
-	}
-	return "origin's default branch"
-}
-
-// layoutMarker requires dir/deploy/layout to be a regular file saying 2.
-func layoutMarker(dir string) error {
-	raw, err := readNoFollow(filepath.Join(dir, release.LayoutFile), 64)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(string(raw)) != release.Layout {
-		return fmt.Errorf("%s says %q", release.LayoutFile, strings.TrimSpace(string(raw)))
-	}
-	return nil
-}
-
-// readNoFollow reads a regular file of at most limit bytes without
+// readNoFollow reads a regular file of at most maxConfig bytes without
 // following a link or blocking on a FIFO.
-func readNoFollow(path string, limit int64) ([]byte, error) {
+func readNoFollow(path string) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0) //nolint:gosec // root's own tree
 	if err != nil {
 		return nil, err
@@ -644,77 +586,40 @@ func readNoFollow(path string, limit int64) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err == nil && int64(len(raw)) > limit {
-		err = fmt.Errorf("%s is larger than %d bytes", path, limit)
+	raw, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
+	if err == nil && len(raw) > maxConfig {
+		err = fmt.Errorf("%s is larger than %d bytes", path, maxConfig)
 	}
 	return raw, err
 }
 
 // buildHome builds the new home beside the old one: a root-only
 // .lens-new-XXXXXX holding one sealed release, current, bin and
-// .deployed-revision, then made 0755. With --tag the release's binary is
-// this one (the operator verified it), which must say it is that tag's
-// commit; with --from-source it is built in the clone.
-func (m *Migrator) buildHome(clone, sha string) (home, id string, err error) {
+// .deployed-revision, then made 0755. The release's binary is this one (the
+// operator verified it), which must say it is --tag's; its commit is the one
+// it was built from.
+func (m *Migrator) buildHome() (home, id, sha string, err error) {
+	id = m.o.Tag
+	self, ver, sha, err := m.h.Self()
+	if err != nil {
+		return "", "", "", err
+	}
+	if "v"+ver != id || !shaPattern.MatchString(sha) {
+		return "", "", "", fmt.Errorf("this binary is %s (%s), not the release %s: run the binary of the release you are migrating to; nothing changed",
+			ver, shortSHA(sha), id)
+	}
+	if err := m.h.Trusted(self); err != nil {
+		return "", "", "", fmt.Errorf("this binary (%s) is not root-trusted: keep it in a folder only root can write: %w", self, err)
+	}
 	home, err = os.MkdirTemp(m.opt(), ".lens-new-")
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	fail := func(e error) (string, string, error) { _ = os.RemoveAll(home); return "", "", e }
-	rels := filepath.Join(home, "releases")
-	if err := os.Mkdir(rels, 0o755); err != nil { //nolint:gosec // a release-folder home: root's, read by all
+	fail := func(e error) (string, string, string, error) { _ = os.RemoveAll(home); return "", "", "", e }
+	if err := os.Mkdir(filepath.Join(home, "releases"), 0o755); err != nil { //nolint:gosec // a release-folder home: root's, read by all
 		return fail(err)
 	}
-	work, err := os.MkdirTemp(rels, ".build-")
-	if err != nil {
-		return fail(err)
-	}
-	var binary string
-	if m.o.Tag != "" {
-		self, ver, commit, err := m.h.Self()
-		if err != nil {
-			return fail(err)
-		}
-		if "v"+ver != m.o.Tag || commit != sha {
-			return fail(fmt.Errorf("this binary is %s (%s), not %s (%s): run the binary of the release you are migrating to; nothing changed",
-				ver, shortSHA(commit), m.o.Tag, sha[:12]))
-		}
-		if err := m.h.Trusted(self); err != nil {
-			return fail(fmt.Errorf("this binary (%s) is not root-trusted: keep it in a folder only root can write: %w", self, err))
-		}
-		binary, id = self, m.o.Tag
-	} else {
-		// The stamp is version.sh's, as bootstrap and update stamp a source
-		// build: git describe's own form (v2026.12.21.1, or -3-g<sha> past
-		// it) is one lens_release_older does not read as a version, so a
-		// later update would skip its downgrade check.
-		describe, err := m.h.Describe(clone)
-		if err != nil {
-			return fail(fmt.Errorf("could not read the clone's build identity; nothing changed: %w", err))
-		}
-		tree := filepath.Join(work, "tree")
-		if err := m.h.Build(clone, tree, sha, describe); err != nil {
-			return fail(fmt.Errorf("build failed: %w", err))
-		}
-		binary, id = filepath.Join(tree, "bin", "lens"), "src-"+sha[:12]+"-"+m.j.Stamp
-	}
-	if !release.ValidID(id) {
-		return fail(fmt.Errorf("not a release id: %q", id))
-	}
-	if err := m.stage(home, id, clone, sha, binary); err != nil {
-		return fail(err)
-	}
-	if m.o.Tag == "" {
-		// Root runs the build only once it is a sealed release that
-		// verifies (RunRoot refuses anything else), never from the tree.
-		var out bytes.Buffer
-		staged := filepath.Join(home, "releases", id, "bin", "lens")
-		if err := m.h.RunRoot(&out, io.Discard, staged, "--version"); err != nil || !strings.Contains(out.String(), sha) {
-			return fail(fmt.Errorf("the built bin/lens does not report %s (got %q): %w", sha[:12], runner.Sanitize(out.String()), err))
-		}
-	}
-	if err := os.RemoveAll(work); err != nil {
+	if err := m.stage(home, id, sha, self); err != nil {
 		return fail(err)
 	}
 	for _, l := range [][2]string{{"releases/" + id, "current"}, {"current/bin", "bin"}} {
@@ -728,7 +633,7 @@ func (m *Migrator) buildHome(clone, sha string) (home, id string, err error) {
 	if err := os.Chmod(home, 0o755); err != nil { //nolint:gosec // the Lens home: root's, traversed by the service
 		return fail(err)
 	}
-	return home, id, syncDir(m.opt())
+	return home, id, sha, syncDir(m.opt())
 }
 
 func shortSHA(s string) string {
@@ -738,11 +643,11 @@ func shortSHA(s string) string {
 	return s
 }
 
-// stage makes releases/<id> in home: the binary, the clone's scripts/ and
-// deploy/ and REVISION in a root-only .incoming-XXXXXX, sealed (internal/
+// stage makes releases/<id> in home: the binary, the scripts/ and deploy/ it
+// carries and REVISION in a root-only .incoming-XXXXXX, sealed (internal/
 // release refuses setuid files, links, specials and a release not marked
 // layout 2), relabelled, renamed into place and verified.
-func (m *Migrator) stage(home, id, clone, sha, binary string) error {
+func (m *Migrator) stage(home, id, sha, binary string) error {
 	rels := filepath.Join(home, "releases")
 	in, err := os.MkdirTemp(rels, ".incoming-")
 	if err != nil {
@@ -754,10 +659,8 @@ func (m *Migrator) stage(home, id, clone, sha, binary string) error {
 	if err := copyFile(binary, filepath.Join(in, "bin", "lens"), 0o755); err != nil {
 		return err
 	}
-	for _, d := range []string{"scripts", "deploy"} {
-		if err := copyTree(filepath.Join(clone, d), filepath.Join(in, d)); err != nil {
-			return err
-		}
+	if err := m.h.ExtractDeploy(in); err != nil {
+		return err
 	}
 	if err := writeFile(filepath.Join(in, "REVISION"), []byte(sha+"\n"), 0o644); err != nil {
 		return err
@@ -1092,7 +995,7 @@ func (m *Migrator) saveEtcUnit(name string) error {
 			u.LinkTarget = target
 		}
 	case fi.Mode().IsRegular():
-		raw, err := readNoFollow(path, maxConfig)
+		raw, err := readNoFollow(path)
 		if err != nil {
 			return err
 		}
@@ -1332,6 +1235,9 @@ func (m *Migrator) rootFinal() error {
 	if err := m.installCopy(m.releaseBin(), m.o.CLI, 0o755); err != nil {
 		return fmt.Errorf("installing the CLI: %w", err)
 	}
+	if err := m.installLib(); err != nil {
+		return fmt.Errorf("installing the scripts in %s: %w", m.o.LibDir, err)
+	}
 	relabel := []string{m.o.CLI}
 	if _, err := os.Stat(filepath.Join(m.releaseDir(), "deploy", "motd")); err == nil {
 		if err := m.installCopy(filepath.Join(m.releaseDir(), "deploy", "motd"), m.o.Motd, 0o644); err != nil {
@@ -1343,8 +1249,8 @@ func (m *Migrator) rootFinal() error {
 		return err
 	}
 	m.h.Crash("cli installed")
-	// The old clone and every snapshot or staging tree the old update.sh
-	// left beside the home: retired by rename, never read.
+	// The old source checkout and every snapshot or staging tree the old
+	// update.sh left beside the home: retired by rename, never read.
 	var retire []string
 	if !m.renamed("clone") {
 		if _, err := os.Lstat(m.o.Src); err == nil {
@@ -1380,7 +1286,92 @@ func (m *Migrator) rootFinal() error {
 	if _, err := os.Lstat(m.o.Src); err == nil && !m.renamed("clone") {
 		return fmt.Errorf("%s is still there after retiring it", m.o.Src)
 	}
+	if m.j.NewSrc == "" {
+		return nil
+	}
+	// A journal an earlier release began: its release updates from the
+	// clone it made, so the migration ends as that release would end it.
 	return m.renameOnce("clone", unix.AT_FDCWD, m.j.NewSrc, m.j.NewSrc, m.o.Src, false)
+}
+
+// binaryOnlyLine is the line of scripts/lib/deploy.sh that says a release's
+// scripts need no source checkout (lens_l2_binary_only in layout2.sh).
+const binaryOnlyLine = "LENS_BINARY_ONLY=1"
+
+// libDirOurs is lens_l2_lib_ours: dir is missing, a link, empty, or holds
+// lib/deploy.sh, so replacing it deletes nothing of anyone else's.
+func libDirOurs(dir string) error {
+	fi, err := os.Lstat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case fi.Mode()&fs.ModeSymlink != 0:
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "lib", "deploy.sh")); err == nil {
+		return nil
+	}
+	if entries, err := os.ReadDir(dir); err == nil && len(entries) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s holds files that are not Lens's scripts; move them away and run this again", dir)
+}
+
+// existingParent is the nearest folder above path that exists.
+func existingParent(path string) string {
+	for p := filepath.Dir(path); ; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); err == nil || p == filepath.Dir(p) { //nolint:gosec // root's own LibDir
+			return p
+		}
+	}
+}
+
+// installLib installs the release's scripts as LibDir, as every later switch
+// does (lens_l2_install_lib): a copy built beside it, then renamed into its
+// place, which a second run does again. A release that is not binary-only (one
+// an earlier journal staged) is left out.
+func (m *Migrator) installLib() error {
+	scripts := filepath.Join(m.releaseDir(), "scripts")
+	raw, err := readNoFollow(filepath.Join(scripts, "lib", "deploy.sh"))
+	if err != nil || !slices.Contains(strings.Split(string(raw), "\n"), binaryOnlyLine) {
+		return err
+	}
+	if err := libDirOurs(m.o.LibDir); err != nil {
+		return err
+	}
+	parent := filepath.Dir(m.o.LibDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil { //nolint:gosec // system directories
+		return err
+	}
+	if err := m.h.Trusted(parent); err != nil {
+		return err
+	}
+	work, err := os.MkdirTemp(parent, ".lens-lib-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(work) }()
+	fresh := filepath.Join(work, "new")
+	if err := copyTree(scripts, fresh); err != nil {
+		return err
+	}
+	// Readable by all, as a release folder is, whatever the umask.
+	for _, d := range []string{fresh, filepath.Join(fresh, "lib")} {
+		if err := os.Chmod(d, 0o755); err != nil { //nolint:gosec // root's scripts, no secrets
+			return err
+		}
+	}
+	if err := m.h.Restorecon(true, fresh); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(m.o.LibDir); err == nil {
+		if err := os.Rename(m.o.LibDir, filepath.Join(work, "old")); err != nil {
+			return err
+		}
+	}
+	return os.Rename(fresh, m.o.LibDir)
 }
 
 // installCopy installs a root-owned copy of src at dst: a temp name beside
@@ -1549,7 +1540,7 @@ func (m *Migrator) checkWrittenEnv(name, dst string) error {
 	if err := m.checkWrittenOwner(dst, how); err != nil {
 		return err
 	}
-	raw, err := readNoFollow(dst, maxConfig)
+	raw, err := readNoFollow(dst)
 	if err != nil {
 		return err
 	}

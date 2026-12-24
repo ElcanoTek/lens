@@ -125,7 +125,7 @@ func (s serviceIDs) serviceFUSE(m Mount) bool {
 }
 
 // guardedMounts is preflight's refusal: any mount at or below one of roots
-// (the Lens home, its siblings named <home>.*, the clone, the state
+// (the Lens home, its siblings named <home>.*, the old checkout, the state
 // directory) other than a FUSE mount of the service's, which the stop and
 // clear detaches. A real data volume there is the operator's to move first.
 func guardedMounts(mounts []Mount, app, src, state string, ids serviceIDs) error {
@@ -143,7 +143,7 @@ func guardedMounts(mounts []Mount, app, src, state string, ids serviceIDs) error
 	}
 	if len(bad) > 0 {
 		sort.Strings(bad)
-		return fmt.Errorf("these mounts are where migration moves the Lens home, its clone or its state: %s; "+
+		return fmt.Errorf("these mounts are where migration moves the Lens home, the old source checkout or its state: %s; "+
 			"move the data off them (or unmount them) first, nothing changed", strings.Join(bad, ", "))
 	}
 	return nil

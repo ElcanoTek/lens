@@ -15,25 +15,19 @@ import (
 	"github.com/ElcanoTek/lens/internal/opscli"
 )
 
-// DefaultRepoURL is where the root-only clone comes from.
-const DefaultRepoURL = "https://github.com/ElcanoTek/lens.git"
-
 // Procedure is the out-of-band migration, as update.sh, bootstrap.sh and
 // the operator CLI print it (opscli.MigrateProcedure, which owns the text so
 // the CLI can print it without importing this package).
 const Procedure = opscli.MigrateProcedure
 
-// Main is `lens migrate-layout [--tag TAG | --from-source] [--resume]
-// [--repo-url URL]`, as root.
+// Main is `lens migrate-layout --tag TAG | --resume`, as root.
 func Main(args []string, stdout, stderr io.Writer, writeConfig func(path string, data []byte, gid int) error) int {
 	fs := flag.NewFlagSet("lens migrate-layout", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	tag := fs.String("tag", "", "the release to migrate to (vYYYY.MM.DD.N); run that release's binary")
-	fromSource := fs.Bool("from-source", false, "build origin's default branch in the root-only clone instead")
 	resume := fs.Bool("resume", false, "carry on with the migration the journal records")
-	repo := fs.String("repo-url", DefaultRepoURL, "where to clone from (offline tests)")
 	usage := func(w io.Writer) {
-		fmt.Fprintln(w, "usage: lens migrate-layout --tag vYYYY.MM.DD.N | --from-source | --resume")
+		fmt.Fprintln(w, "usage: lens migrate-layout --tag vYYYY.MM.DD.N | --resume")
 		fmt.Fprintln(w, "")
 		fmt.Fprintln(w, Procedure)
 	}
@@ -51,7 +45,7 @@ func Main(args []string, stdout, stderr io.Writer, writeConfig func(path string,
 		fmt.Fprintf(stderr, "lens migrate-layout: unexpected argument %q (it takes only flags; see lens migrate-layout --help)\n", fs.Arg(0))
 		return 2
 	}
-	if *resume && (*tag != "" || *fromSource) {
+	if *resume && *tag != "" {
 		fmt.Fprintln(stderr, "lens migrate-layout: --resume takes the target from the journal; give it alone")
 		return 2
 	}
@@ -64,9 +58,9 @@ func Main(args []string, stdout, stderr io.Writer, writeConfig func(path string,
 		fmt.Fprintf(stderr, "lens migrate-layout: %v\n", err)
 		return 2
 	}
-	o.Tag, o.FromSource, o.Resume, o.RepoURL = *tag, *fromSource, *resume, *repo
+	o.Tag, o.Resume = *tag, *resume
 	o.Stdout, o.Stderr = stdout, stderr
-	h := realHost{stdout: stdout, stderr: stderr, fileProtocol: os.Getenv("LENS_GIT_TEST_FILE_PROTOCOL") == "1"}
+	h := realHost{stderr: stderr}
 	if err := New(o, h, writeConfig).Run(); err != nil {
 		fmt.Fprintf(stderr, "✗ lens migrate-layout: %v\n", err)
 		return 1
@@ -89,6 +83,7 @@ func OptionsFromEnv(getenv func(string) string) (Options, error) {
 		StateDir:   pick("LENS_STATE_DIR", "/var/lib/lens"),
 		User:       pick("LENS_APP_USER", "lens"),
 		CLI:        pick("LENS_CLI_TARGET", "/usr/local/bin/lens"),
+		LibDir:     pick("LENS_LIB_DIR", "/usr/local/lib/lens"),
 		Motd:       pick("LENS_MOTD_FILE", "/etc/motd"),
 		UnitDir:    pick("LENS_L2_UNIT_DIR", "/usr/local/lib/systemd/system"),
 		EtcUnitDir: pick("LENS_ETC_UNIT_DIR", "/etc/systemd/system"),
@@ -97,7 +92,7 @@ func OptionsFromEnv(getenv func(string) string) (Options, error) {
 		AtSpool:    pick("LENS_AT_SPOOL", "/var/spool/at"),
 		DeployTmp:  pick("LENS_DEPLOY_TMP", "/run/lens-deploy"),
 	}
-	for _, p := range []*string{&o.App, &o.Src, &o.StateDir, &o.CLI, &o.Motd, &o.UnitDir, &o.EtcUnitDir,
+	for _, p := range []*string{&o.App, &o.Src, &o.StateDir, &o.CLI, &o.LibDir, &o.Motd, &o.UnitDir, &o.EtcUnitDir,
 		&o.LingerDir, &o.CronSpool, &o.AtSpool, &o.DeployTmp} {
 		if !filepath.IsAbs(*p) {
 			return o, fmt.Errorf("%q is not an absolute path", *p)

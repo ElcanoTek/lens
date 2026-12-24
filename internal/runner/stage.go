@@ -18,7 +18,7 @@ import (
 
 // StageSelf copies the running binary into StageDir so the service account
 // can execute it, and returns the copy's path and a function that removes
-// it. update.sh and bootstrap.sh verify (or build) the new release binary in
+// it. update.sh and bootstrap.sh verify the new release binary in
 // a root-only 0700 directory the service cannot enter; this is how its
 // service-side steps (migrate-access-db) run that same verified binary.
 //

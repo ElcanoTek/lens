@@ -1,29 +1,42 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BUSL-1.1
 # Copyright (c) 2026 ElcanoTek, Inc.
-# scripts/lib/release.sh — signed release artifact download and verification
-# for Elcano Lens. Sourced by bootstrap.sh and update.sh, after
+# scripts/lib/release.sh — signed release download and verification for
+# Elcano Lens. Sourced by bootstrap.sh and update.sh, after
 # scripts/lib/deploy.sh (lens_mktemp).
+#
+# Releases are public: everything comes over HTTPS from the GitHub Releases
+# of ElcanoTek/lens, with no token, SSH key or git. GITHUB_TOKEN (or
+# GH_TOKEN), when set, only raises the API's rate limit.
 #
 # Checks, in order, before a release binary is used (it is not even chmod +x
 # until they pass):
-#   1. The cosign binary matches the SHA-256 digest pinned in scripts/cosign.lock.
+#   1. The cosign binary matches the SHA-256 digest pinned in cosign.lock, the
+#      one beside this library: the current release's scripts/cosign.lock, or
+#      /usr/local/lib/lens/cosign.lock. Never one from a release that has not
+#      passed yet (a bootstrap.sh handed a verified release checks it again
+#      with that release's own pin).
 #   2. SHA256SUMS carries a valid keyless Sigstore bundle signed by Lens's
 #      release workflow on main.
 #   3. The binary (lens-linux-${arch}) and release.json match the signed sums.
-#   4. release.json names the requested tag and expected git commit.
+#   4. release.json names the requested tag, a commit, and layout 2.
 #   5. The binary itself carries a valid keyless Sigstore bundle signed by
 #      Lens's release workflow on main.
 #   6. Everything is staged and verified inside a private 0700 directory whose
 #      parent chain cannot be written or renamed by unprivileged users: root's
 #      deploy temp dir (lens_mktemp), never the shared /tmp.
 #
-# Needs: curl, sha256sum, awk, and git (tag resolution). Not Go, not Make.
+# install.sh, which runs before any release is on the box, makes the same
+# checks on its own (internal/deploytest keeps its pins equal to these).
+#
+# Needs: curl, sha256sum, awk. Not git, not Go, not Make.
 
 LENS_RELEASE_REPO="${LENS_RELEASE_REPO:-ElcanoTek/lens}"
 LENS_RELEASE_IDENTITY="${LENS_RELEASE_IDENTITY:-https://github.com/ElcanoTek/lens/.github/workflows/release.yml@refs/heads/main}"
 LENS_RELEASE_ISSUER="${LENS_RELEASE_ISSUER:-https://token.actions.githubusercontent.com}"
 LENS_COSIGN_CACHE="${LENS_COSIGN_CACHE:-/var/cache/lens-cosign}"
+# The pin this library trusts: scripts/cosign.lock beside scripts/lib.
+LENS_COSIGN_LOCK="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/cosign.lock"
 
 # Download ceilings: a hostile or broken server cannot fill the disk.
 LENS_RELEASE_MAX_META=$((4 << 20))
@@ -59,15 +72,37 @@ lens_release_base_url() {
   printf '%s' "${LENS_RELEASE_BASE_URL:-https://github.com/${LENS_RELEASE_REPO}/releases/download}"
 }
 
+# lens_release_valid_tag TAG: TAG is spelled as a release tag.
+lens_release_valid_tag() {
+  [[ "$1" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]]
+}
+
+# lens_release_api URL: GET a GitHub API URL; the body on stdout. The token
+# goes only to https://api.github.com, on curl's stdin (never argv, which ps
+# shows). A token GitHub refuses (expired, revoked) is not needed for a public
+# repository, so the request is made again without it.
+lens_release_api() {
+  local url="$1" token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  local -a get=(curl -fsSL --retry 3 --max-filesize "$LENS_RELEASE_MAX_META" -H 'Accept: application/vnd.github+json')
+  if [[ -n "$token" && "$url" == https://api.github.com/* ]]; then
+    if [[ "$token" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+      if printf 'header = "Authorization: Bearer %s"\n' "$token" | "${get[@]}" --config - "$url"; then return 0; fi
+      echo "GitHub refused the request with GITHUB_TOKEN/GH_TOKEN; trying without it" >&2
+    else
+      echo "ignoring GITHUB_TOKEN/GH_TOKEN: it is not spelled as a GitHub token" >&2
+    fi
+  fi
+  "${get[@]}" "$url"
+}
+
 # lens_release_latest_tag — the newest PUBLISHED release (its assets are
 # uploaded before the release object is published, so this never names a
 # release that is still building).
 lens_release_latest_tag() {
   local json tag
-  json="$(curl -fsSL --retry 3 --max-filesize "$LENS_RELEASE_MAX_META" -H 'Accept: application/vnd.github+json' \
-    "${LENS_RELEASE_LATEST_URL:-https://api.github.com/repos/${LENS_RELEASE_REPO}/releases/latest}")" || return 1
+  json="$(lens_release_api "${LENS_RELEASE_LATEST_URL:-https://api.github.com/repos/${LENS_RELEASE_REPO}/releases/latest}")" || return 1
   tag="$(printf '%s' "$json" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')"
-  [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || { echo "unexpected latest release tag: ${tag:-none}" >&2; return 1; }
+  lens_release_valid_tag "$tag" || { echo "unexpected latest release tag: ${tag:-none}" >&2; return 1; }
   printf '%s' "$tag"
 }
 
@@ -100,12 +135,11 @@ lens_release_private_dir() {
   done
 }
 
-# lens_release_cosign REPO_ROOT CACHE_DIR — print the path of the pinned
-# cosign, downloading it when the cached copy is absent or not the pinned
-# bytes. The digest in scripts/cosign.lock is checked on every call.
+# lens_release_cosign [CACHE_DIR] — print the path of the pinned cosign,
+# downloading it when the cached copy is absent or not the pinned bytes. The
+# digest in cosign.lock is checked on every call.
 lens_release_cosign() {
-  local root="$1" cache="${2:-$LENS_COSIGN_CACHE}" lock arch ver want path tmp
-  lock="$root/scripts/cosign.lock"
+  local cache="${1:-$LENS_COSIGN_CACHE}" lock="$LENS_COSIGN_LOCK" arch ver want path tmp
   [[ -r "$lock" ]] || { echo "missing $lock" >&2; return 1; }
   arch="$(lens_release_arch)" || return 1
   ver="$(awk '$1=="version"{print $2}' "$lock")"
@@ -155,120 +189,102 @@ lens_release_older() {
   [[ "$(printf '%s\n%s\n' "$t" "$c" | sort -V | head -n1)" == "$t" ]]
 }
 
-# lens_release_verify_manifest ROOT TAG COMMIT [CACHE] — fetch TAG's
-# SHA256SUMS (+ signature) and release.json into a private temp dir and
-# require: the signature by the release identity, release.json matching the
-# signed sums, naming TAG, and naming COMMIT — the commit the tag resolves to
-# in the local checkout. Run BEFORE the checkout is moved to the tag, so no
-# code from a tag that was moved (or forged locally) runs unverified.
-lens_release_verify_manifest() {
-  local root="$1" tag="$2" commit="$3" cache="${4:-$LENS_COSIGN_CACHE}" tmp cosign base name want got rc=0
-  [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || { echo "not a release tag: $tag" >&2; return 1; }
-  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "not a commit: $commit" >&2; return 1; }
-  cosign="$(lens_release_cosign "$root" "$cache")" || return 1
-  tmp="$(lens_mktemp -d)" || return 1
-  chmod 0700 "$tmp" || { rm -rf "$tmp"; return 1; }
-  lens_release_private_dir "$tmp" || { rm -rf "$tmp"; return 1; }
-  base="$(lens_release_base_url)/${tag}"
-  for name in SHA256SUMS SHA256SUMS.sigstore.json release.json; do
-    lens_release_get "$base/$name" "$tmp/$name" "$LENS_RELEASE_MAX_META" \
-      || { echo "could not download ${name} for ${tag}" >&2; rc=1; break; }
-  done
-  if [[ "$rc" == 0 ]]; then
-    lens_release_verify_blob "$cosign" "$tmp/SHA256SUMS" || rc=1
-  fi
-  if [[ "$rc" == 0 ]]; then
-    want="$(awk '$2=="release.json" || $2=="*release.json" {print $1}' "$tmp/SHA256SUMS")"
-    got="$(sha256sum "$tmp/release.json" | awk '{print $1}')"
-    [[ ${#want} -eq 64 && "$want" == "$got" ]] || { echo "release.json does not match the signed SHA256SUMS — refusing it" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 ]]; then
-    grep -Eq "\"tag\"[[:space:]]*:[[:space:]]*\"${tag//./\\.}\"" "$tmp/release.json" \
-      || { echo "release.json does not name ${tag} — refusing a release served under another tag" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 ]]; then
-    grep -Eq "\"commit\"[[:space:]]*:[[:space:]]*\"${commit}\"" "$tmp/release.json" \
-      || { echo "the signed release.json does not name commit ${commit} for ${tag} — the tag in this checkout was moved; refusing it" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 ]]; then lens_release_layout_ok "$tag" "$tmp/release.json" || rc=1; fi
-  rm -rf "$tmp"
-  return "$rc"
-}
-
-# lens_release_layout_ok TAG RELEASE_JSON: with LENS_RELEASE_NEED_LAYOUT2=1
-# (a box with release folders), the signed release.json must say
-# "layout": 2. Every release published before the release folders does
-# not, and its CLI, unit and scripts must never come back to such a box.
-lens_release_layout_ok() {
-  [[ "${LENS_RELEASE_NEED_LAYOUT2:-0}" == 1 ]] || return 0
-  grep -Eq '"layout"[[:space:]]*:[[:space:]]*2([^0-9]|$)' "$2" && return 0
-  echo "release $1 predates the layout-2 release folders (its signed release.json does not say \"layout\": 2); refusing it on a box that has them" >&2
+# lens_release_refuse_downgrade TAG CURRENT: fail, saying so, when TAG is
+# older than CURRENT, what the box runs: the current release's tag, or for a
+# release built from source the version its binary reports. "Latest" is only
+# what GitHub's API answers, so without this a stale or replayed answer could
+# take a box back to a release with known holes. The callers skip it for a
+# tag the operator named (--tag) or --allow-downgrade.
+lens_release_refuse_downgrade() {
+  lens_release_older "$1" "$2" || return 0
+  echo "refusing automatic downgrade from ${2#v} to older release $1 (pass --tag $1 or --allow-downgrade to go back)" >&2
   return 1
 }
 
-# lens_release_fetch ROOT TAG DIR [CACHE] [COMMIT] — download and verify TAG's
-# binary for this box; copy the verified files into DIR (a private dir, see
-# lens_release_private_dir) and print the verified binary's path there.
-# Everything is downloaded and checked in a fresh private temp dir first; only
-# bytes that passed are copied out, and DIR is checked before and after.
-lens_release_fetch() {
-  local root="$1" tag="$2" dir="$3" cache="${4:-$LENS_COSIGN_CACHE}" commit="${5:-}" arch cosign base name want got _max tmp rc=0
-  [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || { echo "not a release tag: $tag" >&2; return 1; }
-  if [[ -n "$commit" && ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "not a commit: $commit" >&2
-    return 1
-  fi
+# lens_release_layout_ok TAG RELEASE_JSON: the signed release.json must say
+# "layout": 2. Every release published before the release folders does not,
+# and its CLI, unit and scripts must never come back to such a box.
+lens_release_layout_ok() {
+  grep -Eq '"layout"[[:space:]]*:[[:space:]]*2([^0-9]|$)' "$2" && return 0
+  echo "release $1 predates the layout-2 release folders (its signed release.json does not say \"layout\": 2); refusing it" >&2
+  return 1
+}
+
+# lens_release_commit DIR: the commit DIR/release.json (verified) names.
+lens_release_commit() {
+  local sha
+  sha="$(grep -oE '"commit"[[:space:]]*:[[:space:]]*"[0-9a-f]{40}"' "$1/release.json" | grep -oE '[0-9a-f]{40}')" || return 1
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && printf '%s' "$sha"
+}
+
+# lens_release_files ARCH: the files of a release a box downloads.
+lens_release_files() {
+  printf '%s\n' SHA256SUMS SHA256SUMS.sigstore.json release.json "lens-linux-$1" "lens-linux-$1.sigstore.json"
+}
+
+# lens_release_verify_dir TAG DIR [CACHE] — the release files in DIR (a
+# private dir) are TAG's, signed by the release identity: checks 1 to 5 above.
+# Downloads nothing but a missing cosign; changes nothing in DIR.
+lens_release_verify_dir() {
+  local tag="$1" dir="$2" cache="${3:-$LENS_COSIGN_CACHE}" arch cosign name want got
+  lens_release_valid_tag "$tag" || { echo "not a release tag: $tag" >&2; return 1; }
   arch="$(lens_release_arch)" || return 1
-  cosign="$(lens_release_cosign "$root" "$cache")" || return 1
-  base="$(lens_release_base_url)/${tag}"
-  install -d -m 0700 "$dir" || return 1
-  chmod 0700 "$dir" || return 1
   lens_release_private_dir "$dir" || return 1
-  tmp="$(lens_mktemp -d)" || return 1
-  chmod 0700 "$tmp" || { rm -rf "$tmp"; return 1; }
-  lens_release_private_dir "$tmp" || { rm -rf "$tmp"; return 1; }
-  for name in SHA256SUMS SHA256SUMS.sigstore.json "lens-linux-${arch}" "lens-linux-${arch}.sigstore.json" release.json; do
-    _max="$LENS_RELEASE_MAX_META"
-    [[ "$name" == "lens-linux-${arch}" ]] && _max="$LENS_RELEASE_MAX_BINARY"
-    if ! lens_release_get "$base/$name" "$tmp/$name" "$_max"; then
-      echo "could not download ${name} for ${tag}" >&2
-      rc=1; break
+  cosign="$(lens_release_cosign "$cache")" || return 1
+  lens_release_verify_blob "$cosign" "$dir/SHA256SUMS" || return 1
+  for name in release.json "lens-linux-${arch}"; do
+    want="$(awk -v n="$name" '$2==n || $2=="*"n {print $1}' "$dir/SHA256SUMS")"
+    got="$(sha256sum "$dir/$name" | awk '{print $1}')"
+    if [[ ${#want} -ne 64 || "$want" != "$got" ]]; then
+      echo "${name} does not match the signed SHA256SUMS — refusing it" >&2
+      return 1
     fi
   done
-  [[ "$rc" == 0 ]] && { lens_release_verify_blob "$cosign" "$tmp/SHA256SUMS" || rc=1; }
-  if [[ "$rc" == 0 ]]; then
-    for name in "lens-linux-${arch}" release.json; do
-      want="$(awk -v n="$name" '$2==n || $2=="*"n {print $1}' "$tmp/SHA256SUMS")"
-      got="$(sha256sum "$tmp/$name" | awk '{print $1}')"
-      if [[ ${#want} -ne 64 || "$want" != "$got" ]]; then
-        echo "${name} does not match the signed SHA256SUMS — refusing it" >&2
-        rc=1; break
-      fi
-    done
-  fi
-  if [[ "$rc" == 0 ]]; then
-    grep -Eq "\"tag\"[[:space:]]*:[[:space:]]*\"${tag//./\\.}\"" "$tmp/release.json" \
-      || { echo "release.json does not name ${tag} — refusing a release served under another tag" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 && -n "$commit" ]]; then
-    grep -Eq "\"commit\"[[:space:]]*:[[:space:]]*\"${commit}\"" "$tmp/release.json" \
-      || { echo "the signed release.json does not name commit ${commit} for ${tag} — refusing it" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 ]]; then lens_release_layout_ok "$tag" "$tmp/release.json" || rc=1; fi
-  [[ "$rc" == 0 ]] && { lens_release_verify_blob "$cosign" "$tmp/lens-linux-${arch}" || rc=1; }
-  if [[ "$rc" == 0 ]]; then
-    chmod 0755 "$tmp/lens-linux-${arch}"
-    for name in SHA256SUMS SHA256SUMS.sigstore.json "lens-linux-${arch}" "lens-linux-${arch}.sigstore.json" release.json; do
-      cp -f --no-preserve=ownership "$tmp/$name" "$dir/$name" || { rc=1; break; }
-    done
-    if [[ "$rc" == 0 ]]; then
-      chmod 0600 "$dir"/SHA256SUMS* "$dir"/release.json "$dir/lens-linux-${arch}.sigstore.json"
-      chmod 0755 "$dir/lens-linux-${arch}"
-      want="$(awk -v n="lens-linux-${arch}" '$2==n || $2=="*"n {print $1}' "$tmp/SHA256SUMS")"
-      [[ "$(sha256sum "$dir/lens-linux-${arch}" | awk '{print $1}')" == "$want" ]] && lens_release_private_dir "$dir" || rc=1
+  grep -Eq "\"tag\"[[:space:]]*:[[:space:]]*\"${tag//./\\.}\"" "$dir/release.json" \
+    || { echo "release.json does not name ${tag} — refusing a release served under another tag" >&2; return 1; }
+  lens_release_commit "$dir" >/dev/null \
+    || { echo "the signed release.json for ${tag} names no commit — refusing it" >&2; return 1; }
+  lens_release_layout_ok "$tag" "$dir/release.json" || return 1
+  lens_release_verify_blob "$cosign" "$dir/lens-linux-${arch}"
+}
+
+# lens_release_fetch TAG DIR [CACHE] — download and verify TAG's files for
+# this box into DIR (a private dir, see lens_release_private_dir) and print
+# the verified binary's path there. Everything is downloaded and checked in a
+# fresh private temp dir first; only bytes that passed are copied out, and
+# the binary is checked again where it lands.
+lens_release_fetch() {
+  local tag="$1" dir="$2" cache="${3:-$LENS_COSIGN_CACHE}" arch base name max tmp want
+  lens_release_valid_tag "$tag" || { echo "not a release tag: $tag" >&2; return 1; }
+  arch="$(lens_release_arch)" || return 1
+  install -d -m 0700 "$dir" && chmod 0700 "$dir" || return 1
+  lens_release_private_dir "$dir" || return 1
+  # Before the download: a box that cannot get the pinned cosign stops here.
+  lens_release_cosign "$cache" >/dev/null || return 1
+  tmp="$(lens_mktemp -d)" || return 1
+  base="$(lens_release_base_url)/${tag}"
+  while IFS= read -r name; do
+    max="$LENS_RELEASE_MAX_META"
+    [[ "$name" == "lens-linux-${arch}" ]] && max="$LENS_RELEASE_MAX_BINARY"
+    if ! lens_release_get "$base/$name" "$tmp/$name" "$max"; then
+      echo "could not download ${name} for ${tag}" >&2
+      rm -rf -- "$tmp"
+      return 1
     fi
+  done < <(lens_release_files "$arch")
+  if ! lens_release_verify_dir "$tag" "$tmp" "$cache"; then
+    rm -rf -- "$tmp"
+    return 1
   fi
-  rm -rf "$tmp"
-  [[ "$rc" == 0 ]] || return 1
+  while IFS= read -r name; do
+    if ! install -m 0600 -- "$tmp/$name" "$dir/$name"; then
+      rm -rf -- "$tmp"
+      return 1
+    fi
+  done < <(lens_release_files "$arch")
+  want="$(awk -v n="lens-linux-${arch}" '$2==n || $2=="*"n {print $1}' "$tmp/SHA256SUMS")"
+  rm -rf -- "$tmp"
+  [[ "$(sha256sum "$dir/lens-linux-${arch}" | awk '{print $1}')" == "$want" ]] || return 1
+  lens_release_private_dir "$dir" && chmod 0755 "$dir/lens-linux-${arch}" || return 1
   printf '%s' "$dir/lens-linux-${arch}"
 }

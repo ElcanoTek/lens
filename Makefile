@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: BUSL-1.1
 # Copyright (c) 2026 ElcanoTek, Inc.
 #
-# Lens build, test and lint targets. Every build path funnels through here:
-# scripts/bootstrap.sh and scripts/update.sh run `make build`, and CI runs the
-# same targets, so a fix to how Lens is built lands in one place.
+# Lens build, test and lint targets, for development and CI. Boxes build
+# nothing: they run the signed binaries .github/workflows/release.yml
+# publishes.
 
 .PHONY: all build compile test test-race test-cover vet lint fmt fmt-check govulncheck shellcheck shellcheck-install stack-check root-gate version ci clean help
 
-# GOTOOLCHAIN=auto: the operator does NOT have to hand-install the Go release
+# GOTOOLCHAIN=auto: a contributor does NOT have to hand-install the Go release
 # go.mod pins. That pin moves with every Go security release (govulncheck
 # reports stdlib CVEs against whatever toolchain built the binary), distro Go
 # lags it by days to weeks, and Fedora's `golang` ships GOTOOLCHAIN=local in
@@ -15,7 +15,7 @@
 # go >= 1.27.2 (running go 1.26.x; GOTOOLCHAIN=local)") instead of the
 # download Go would otherwise do. The environment variable outranks go.env.
 #
-# `?=` so a deliberate choice (an air-gapped box pinned to `local`, or a
+# `?=` so a deliberate choice (an air-gapped machine pinned to `local`, or a
 # specific `go1.27.2`) is kept.
 GOTOOLCHAIN ?= auto
 export GOTOOLCHAIN
@@ -24,9 +24,8 @@ GO ?= go
 BIN := bin/lens
 
 # Build identity, stamped into internal/version via -ldflags -X. Immediate
-# (`:=`) so git runs once per make invocation. update.sh builds in a staging
-# copy that has no .git, so it passes VERSION and COMMIT on the command line
-# (command-line variables override these assignments).
+# (`:=`) so git runs once per make invocation. VERSION and COMMIT given on the
+# command line override these assignments (a build from a tree with no .git).
 VERSION := $(shell ./scripts/version.sh describe 2>/dev/null || echo dev)
 COMMIT := $(shell git rev-parse HEAD 2>/dev/null)
 VERSION_PKG := github.com/ElcanoTek/lens/internal/version
@@ -60,7 +59,7 @@ help:
 	@echo "  make version      print what a build from this tree calls itself"
 	@echo "  make ci           everything CI's go + shell jobs run"
 
-# -trimpath keeps the builder's paths (/var/cache/lens-build, a runner's
+# -trimpath keeps the builder's paths (a home folder, a runner's
 # workspace) out of the binary. CGO_ENABLED=0: the SQLite driver is pure Go,
 # so the binary is static and survives a distro libc upgrade untouched.
 build:
