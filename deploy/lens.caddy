@@ -16,8 +16,24 @@
 		?Referrer-Policy "strict-origin-when-cross-origin"
 	}
 
+	# Never record central sign-in's one-time values (authorization code,
+	# state, nonce) in Caddy's access log on /auth/callback or redirects.
 	log {
 		output stdout
-		format console
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					replace code REDACTED
+					replace state REDACTED
+					replace nonce REDACTED
+				}
+				resp_headers>Location query {
+					replace code REDACTED
+					replace state REDACTED
+					replace nonce REDACTED
+				}
+			}
+		}
 	}
 }
