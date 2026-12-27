@@ -872,3 +872,39 @@ func TestCaddyRemedyRestartsAfterHelperExit3(t *testing.T) {
 		}
 	}
 }
+
+// Images only root's Podman storage holds are reported, from its files:
+// podman never runs as root here.
+func TestRootPodmanImages(t *testing.T) {
+	const images, containers = "var/lib/containers/storage/overlay-images/images.json", "var/lib/containers/storage/overlay-containers/containers.json"
+	for name, tc := range map[string]struct {
+		images, containers string
+		want               string // "" for no check
+	}{
+		"no storage": {},
+		"no images":  {images: `[]`},
+		"unused":     {images: `[{"id": "a"}, {"id": "b"}]`, containers: `[{"id": "c", "image": "b"}]`, want: "holds 1 unused image(s)"},
+		"all used":   {images: `[{"id": "a"}]`, containers: `[{"id": "c", "image": "a"}]`},
+		"garbage":    {images: `{`},
+	} {
+		root := t.TempDir()
+		if tc.images != "" {
+			writeFile(t, filepath.Join(root, images), tc.images, 0o600)
+		}
+		if tc.containers != "" {
+			writeFile(t, filepath.Join(root, containers), tc.containers, 0o600)
+		}
+		f := &fakeHost{acct: selfAccount(), look: map[string]bool{"podman": true}, trusted: trustUnder(filepath.Join(root, "var/lib/containers"))}
+		c, found := diagnose(f, filepath.Join(root, "opt/lens"), root)["root-podman-images"]
+		if found != (tc.want != "") {
+			t.Errorf("%s: %+v", name, c)
+		} else if found && (c.Status != StatusWarn || !strings.Contains(c.Detail, tc.want) || !strings.Contains(c.Detail, "podman system prune -a -f")) {
+			t.Errorf("%s: %+v", name, c)
+		}
+		for _, argv := range f.calls {
+			if argv[0] == "podman" {
+				t.Errorf("%s: ran %v", name, argv)
+			}
+		}
+	}
+}

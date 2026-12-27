@@ -22,6 +22,7 @@ import (
 	"github.com/ElcanoTek/lens/internal/migrate"
 	"github.com/ElcanoTek/lens/internal/opscli"
 	"github.com/ElcanoTek/lens/internal/pipeline"
+	"github.com/ElcanoTek/lens/internal/prune"
 	"github.com/ElcanoTek/lens/internal/submit"
 	"github.com/ElcanoTek/lens/internal/trust"
 	"github.com/ElcanoTek/lens/internal/version"
@@ -82,12 +83,12 @@ func run(args []string) int {
 		config.LoadDotenv()
 		return pipeline.ManageMain(rest)
 
-	case "token", "access":
-		// Both databases stay owned by the service user, so these run as it,
+	case "token", "access", "prune":
+		// The databases and managed-files belong to the service user, so these run as it,
 		// from the app directory, where .env supplies LENS_API_TOKEN_DB /
 		// LENS_ACCESS_DB / LENS_PUBLIC_URL. On the new layout root starts
-		// them through the runner (`lens internal token|access`); elsewhere
-		// they re-exec via runuser/sudo as before.
+		// them through the runner (`lens internal token|access|prune`); elsewhere
+		// they run only as that account itself.
 		inProcess := func() int { return serviceCommand(cmd, rest) }
 		if done, code := opscli.ServiceCommand(cmd, rest, inProcess); done {
 			return code
@@ -237,12 +238,15 @@ func loadInstanceEnv() {
 	config.LoadDotenv()
 }
 
-// serviceCommand runs lens token or lens access in this process, which is
-// the service account's.
+// serviceCommand runs lens token, lens access or lens prune in this process,
+// which is the service account's.
 func serviceCommand(cmd string, args []string) int {
 	loadInstanceEnv()
-	if cmd == "token" {
+	switch cmd {
+	case "token":
 		return apitoken.Main(args)
+	case "prune":
+		return prune.Main(args)
 	}
 	return auth.AccessMain(args)
 }
@@ -251,8 +255,8 @@ func serviceCommand(cmd string, args []string) int {
 // the runner call, not operator commands, so they are not in the help text.
 // They never elevate.
 //
-//	lens internal token|access ARGS...
-//	    the service half of lens token / lens access on the new layout,
+//	lens internal token|access|prune ARGS...
+//	    the service half of lens token / access / prune on the new layout,
 //	    started as the service by the runner; refused as root.
 //	lens internal submit-open --home APP [--categories PATH] [--] FILE
 //	    lens submit's opener, started as the caller (internal/submit).
@@ -302,7 +306,7 @@ func serviceCommand(cmd string, args []string) int {
 func internalMain(args []string) int {
 	if len(args) > 0 {
 		switch verb, rest := args[0], args[1:]; verb {
-		case "token", "access":
+		case "token", "access", "prune":
 			if os.Geteuid() == 0 {
 				fmt.Fprintf(os.Stderr, "lens internal %s runs as the service account, not root\n", verb)
 				return 2

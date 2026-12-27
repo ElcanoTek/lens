@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/ElcanoTek/lens/internal/api"
 	"github.com/ElcanoTek/lens/internal/catalog"
 	"github.com/ElcanoTek/lens/internal/cost"
+	"github.com/ElcanoTek/lens/internal/jobs"
 )
 
 func TestRESTRejectsMissingAndBadCredentials(t *testing.T) {
@@ -834,5 +836,39 @@ func TestLogDownloadDropsSpendLine(t *testing.T) {
 	}
 	if kept, _ := os.ReadFile(path); string(kept) != onDisk {
 		t.Fatalf("file on disk changed: %q", kept)
+	}
+}
+
+// A job never loses its input, uploaded or picked from the library, to a
+// pruning that runs while it is being queued.
+func TestQueuedInputsSurviveAConcurrentPrune(t *testing.T) {
+	h := newHarness(t)
+	token := h.token()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			_, _ = h.manager.Prune(ctx, jobs.PruneOptions{IncludeInputs: true})
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	const body = "Domain\nexample.com\n"
+	for i := range 60 {
+		up, lib := fmt.Sprintf("up-%d.csv", i), fmt.Sprintf("lib-%d.csv", i)
+		for _, name := range []string{up, lib} {
+			_ = os.WriteFile(filepath.Join(h.manager.Dirs.Inputs, name), []byte(body), 0o600)
+		}
+		if resp := h.postJob(token, map[string]any{"content_base64": base64.StdEncoding.EncodeToString([]byte(body)), "filename": up}); resp.Code != http.StatusCreated {
+			t.Fatalf("%d %s", resp.Code, resp.Body)
+		}
+		h.postJob(token, map[string]any{"input_file": lib}) // queued, or refused as already pruned
+		for _, j := range h.manager.List() {
+			if _, err := os.Stat(filepath.Join(h.manager.Dirs.Inputs, j.InputFile)); err != nil {
+				t.Fatalf("round %d: queued job %s lost %s", i, j.ID, j.InputFile)
+			}
+			_ = h.manager.Cancel(j.ID)
+			_ = h.manager.Delete(j.ID)
+		}
 	}
 }

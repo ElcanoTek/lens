@@ -401,3 +401,28 @@ func TestNewLayoutRefusesARootServiceAccount(t *testing.T) {
 		t.Fatalf("stderr does not say why: %q", h.stderr.String())
 	}
 }
+
+// lens prune deletes the service's files, so root only ever starts it as the
+// service, as with lens token.
+func TestPruneGoesThroughTheRunner(t *testing.T) {
+	never := func() int { t.Fatal("ran in-process"); return 0 }
+	h := newHarness(t, 1000, nil)
+	h.trusted["/opt/lens"] = true
+	if done, _ := h.ServiceCommand("prune", []string{"--yes"}, never); !done {
+		t.Fatal("not handled")
+	}
+	if got := strings.Join(h.lastExec(t).argv, " "); got != sudoPrefix+" /opt/lens/bin/lens prune --yes" {
+		t.Fatalf("non-root re-run: %s", got)
+	}
+	h = newHarness(t, 0, nil)
+	h.trusted["/opt/lens"] = true
+	if done, code := h.ServiceCommand("prune", []string{"--yes"}, never); !done || code != 0 || len(h.execs) != 0 || len(h.services) != 1 ||
+		!slices.Equal(h.services[0].Args, []string{"internal", "prune", "--yes"}) {
+		t.Fatalf("root: done %v code %d execs %v services %v", done, code, h.execs, h.services)
+	}
+	// Off the new layout root is refused.
+	h = newHarness(t, 0, nil)
+	if done, code := h.AsServiceUser([]string{"prune", "--yes"}); !done || code != 1 || len(h.execs) != 0 {
+		t.Fatalf("old layout, root: done %v code %d", done, code)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/ElcanoTek/lens/internal/progress"
 )
@@ -206,7 +207,9 @@ func CleanModelID(value string) (string, error) {
 // name it got: the requested name unless a different file already has it,
 // then "name (2).csv", "name (3).csv", ... A name is claimed with
 // O_CREATE|O_EXCL, so two submissions racing for one name can never both
-// write the same path. Identical bytes reuse the existing file.
+// write the same path. Identical bytes reuse the existing file, renewing its
+// mtime. The caller holds Manager.HoldInputs until its job is queued, or a
+// concurrent Prune could delete the file after this returned it.
 func StoreUniqueInput(inputsDir, filename string, payload []byte) (string, error) {
 	ext := filepath.Ext(filename)
 	stem := strings.TrimSuffix(filename, ext)
@@ -216,6 +219,11 @@ func StoreUniqueInput(inputsDir, filename string, payload []byte) (string, error
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // inputs are readable by the operator
 		if errors.Is(err, fs.ErrExist) {
 			if existing, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(existing, payload) { //nolint:gosec // path is inside the library
+				// Uploaded again, so new again: Prune goes by the mtime.
+				now := time.Now()
+				if cerr := os.Chtimes(path, now, now); errors.Is(cerr, fs.ErrNotExist) {
+					continue // deleted since we read it: claim the name afresh
+				}
 				return candidate, nil
 			}
 			n++

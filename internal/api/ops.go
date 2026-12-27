@@ -387,6 +387,7 @@ func (a *API) CreateJob(r *http.Request, token *apitoken.Token, args map[string]
 		return nil, err
 	}
 
+	defer a.manager.HoldInputs()() // no pruning between storing the input and queueing its job
 	var stored string
 	switch {
 	case truthy(args["items"]):

@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -320,4 +322,115 @@ func truncateRunes(s string, maxRunes int) string {
 		n++
 	}
 	return s
+}
+
+// CompactResult reports what Compact did, or in a dry run would do.
+type CompactResult struct {
+	// RowsPurged counts the expired rows deleted (dry run: found).
+	RowsPurged int64
+	// BytesBefore and BytesAfter are the size on disk of the database and
+	// its write-ahead log; a dry run changes nothing, so they are equal.
+	BytesBefore, BytesAfter int64
+	// FreelistBytes is the space inside the file that held no data before
+	// the call: what VACUUM returns to the disk, besides the expired rows'.
+	FreelistBytes int64
+	Vacuumed      bool
+}
+
+// Compact deletes the rows of the cache at path that are older than ttl (a
+// non-positive ttl expires nothing) and, when the file holds free pages,
+// rewrites it so the space goes back to the disk: SQLite never shrinks a
+// database by itself. A dry run only reads. A missing cache is left missing.
+func Compact(ctx context.Context, path string, ttl time.Duration, dryRun bool) (CompactResult, error) {
+	var res CompactResult
+	st, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return res, nil
+	}
+	if err != nil {
+		return res, err
+	}
+	if !st.Mode().IsRegular() {
+		return res, fmt.Errorf("%s is not a regular file", path)
+	}
+	res.BytesBefore = diskSize(path)
+	res.BytesAfter = res.BytesBefore
+
+	// mode=ro or rw: never create the file, even if it goes between the
+	// check above and here. The path is escaped because this is a URI.
+	mode := "rw"
+	if dryRun {
+		mode = "ro"
+	}
+	uri := "file:" + (&url.URL{Path: path}).EscapedPath() + "?mode=" + mode + "&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", uri)
+	if err != nil {
+		return res, fmt.Errorf("open cache db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	err = compact(ctx, db, ttl, dryRun, &res)
+	if cerr := db.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		err = fmt.Errorf("compact %s: %w", path, err)
+	}
+	if !dryRun {
+		// Measured after Close, which folds the write-ahead log back in.
+		res.BytesAfter = diskSize(path)
+	}
+	return res, err
+}
+
+func compact(ctx context.Context, db *sql.DB, ttl time.Duration, dryRun bool, res *CompactResult) error {
+	var tables, free, pageSize int64
+	for _, q := range []struct {
+		sql string
+		dst *int64
+	}{
+		{`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'result_cache'`, &tables},
+		{`PRAGMA freelist_count`, &free},
+		{`PRAGMA page_size`, &pageSize},
+	} {
+		if err := db.QueryRowContext(ctx, q.sql).Scan(q.dst); err != nil {
+			return err
+		}
+	}
+	res.FreelistBytes = free * pageSize
+	if tables > 0 && ttl > 0 {
+		cutoff := time.Now().UTC().Add(-ttl).Unix()
+		if dryRun {
+			return db.QueryRowContext(ctx, `SELECT COUNT(*) FROM result_cache WHERE updated_at < ?`, cutoff).Scan(&res.RowsPurged)
+		}
+		deleted, err := db.ExecContext(ctx, `DELETE FROM result_cache WHERE updated_at < ?`, cutoff)
+		if err != nil {
+			return err
+		}
+		if res.RowsPurged, err = deleted.RowsAffected(); err != nil {
+			return err
+		}
+	}
+	if dryRun || (res.RowsPurged == 0 && free == 0) {
+		return nil
+	}
+	// In WAL mode VACUUM writes the new, smaller database to the log; the
+	// file itself shrinks at the checkpoint after it.
+	for _, stmt := range []string{`PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, `PRAGMA wal_checkpoint(TRUNCATE)`} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	res.Vacuumed = true
+	return nil
+}
+
+// diskSize is what the database at path and its write-ahead log take up.
+func diskSize(path string) int64 {
+	var n int64
+	for _, p := range []string{path, path + "-wal"} {
+		if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() {
+			n += st.Size()
+		}
+	}
+	return n
 }

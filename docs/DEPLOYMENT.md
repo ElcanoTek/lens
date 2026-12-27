@@ -333,6 +333,9 @@ the same list grouped by concern.
 | `ctv_request_delay` | `1.0` | — |
 | `ctv_max_retries` | `3` | — |
 | `ctv_retry_delay` | `2.0` | — |
+| `job_retention_days` | `90` | Days `lens serve` keeps finished runs and orphaned output files; `0` turns the daily pruning off. See [Retention](#retention). |
+| `job_retention_threshold_gb` | `10` | The daily pruning deletes runs and files only while `inputs/` and `outputs/` together hold more than this; `0` prunes by age alone |
+| `prune_unreferenced_inputs` | `false` | Also delete uploads older than `job_retention_days` that no remaining run uses. Off keeps every upload |
 
 `lens serve` reads `/opt/lens/config.json` at start, and every job reads it
 again when it starts, so a change applies to the next job (restart for the
@@ -482,7 +485,7 @@ of the release binary, so the operator CLI and the service are always the same
 build (`lens --version` prints it). It is never a link into `/opt/lens`:
 root runs the CLI, so nothing in the Lens home may change what it runs.
 Commands that need root re-run themselves under `sudo`. `lens token`,
-`lens access` and `lens submit` re-run as root as well, and root runs their
+`lens access`, `lens prune` and `lens submit` re-run as root as well, and root runs their
 service half as `lens` through the service runner, on the new layout only
 (below); on any other home they run only as the `lens` account itself.
 An operator needs sudo rights but not a root shell. `lens --help` lists every
@@ -616,7 +619,7 @@ On such a box:
 - Root never works inside the service's directories itself; it runs a process
   as the service through one runner (the service's uid and groups, a clean
   environment, no terminal, piped output with control characters removed, a
-  timeout): `lens token`, `lens access`, `lens submit` (from a non-root
+  timeout): `lens token`, `lens access`, `lens prune`, `lens submit` (from a non-root
   operator they re-run under sudo first), the access-database migration
   (`lens internal migrate-access-db`, which also makes `/var/lib/lens` when
   missing), podman (`lens internal podman`) and the removal of what the
@@ -673,7 +676,7 @@ first.
 Bootstrap itself never leaves that state, since it builds a fresh home beside
 `/opt/lens` and renames it into place.
 
-`lens token` and `lens access` refuse a service account that is root
+`lens token`, `lens access` and `lens prune` refuse a service account that is root
 (`LENS_APP_USER=root`, which the sudo re-run carries), as the runner does.
 
 On any other home (the old layout, where the `lens` account owns
@@ -682,7 +685,7 @@ On any other home (the old layout, where the `lens` account owns
 before running anything and, on an old-layout home, print the migration
 procedure ([Migrating a box to the new layout](#migrating-a-box-to-the-new-layout));
 `lens env set` as root writes only into a root-trusted folder; and
-`lens token`, `lens access` and `lens submit` run only as the `lens` account
+`lens token`, `lens access`, `lens prune` and `lens submit` run only as the `lens` account
 itself (never handed to it with `runuser` or `sudo -u` from root).
 
 | Command | What it does |
@@ -705,6 +708,7 @@ itself (never handed to it with `runuser` or `sudo -u` from root).
 | `lens env [show]` | Print `/opt/lens/.env` with anything matching `TOKEN\|KEY\|SECRET\|PASSWORD\|PUBKEY` redacted |
 | `lens env edit [FILE]` | Edit a copy of `/opt/lens/.env` (or `FILE`: `/opt/lens/.env.shared`) in `$EDITOR` (default `vi`), written back by rename; follow with `lens restart` |
 | `lens submit FILE [options]` | Queue a dashboard run from a file on the host (see below) |
+| `lens prune [options]` | Delete old finished runs, orphaned outputs and expired cache rows; a dry run without `--yes` (see [Retention](#retention)) |
 | `lens access grant\|revoke <email>`, `lens access list` | Central-auth allowlist on this instance |
 | `lens token create\|list\|revoke` | API tokens (see below) |
 | `lens --version` | Build version and full commit of this binary |
@@ -1147,7 +1151,8 @@ release binary (present, runs, and reports the commit in `.deployed-revision`),
 the dashboard assets embedded in it, service/readiness, whether the running
 process is the installed `bin/lens`, a retired Python `.venv` still on disk,
 `managed-files/` ownership, the job queue file, disk space, OS support
-deadline, rootless Podman and the Chrome image, Cockpit, Caddy (and whether
+deadline, rootless Podman and the Chrome image, unused images in root's own
+Podman storage (`root-podman-images`: Lens never uses that storage), Cockpit, Caddy (and whether
 its global block still leaves HTTP/3 on; see
 [Caddy](#caddy-recommended-and-what-bootstrap-installs)), and a leftover
 `firecrawl.service` (run `lens update` to retire it). Run as
@@ -1269,8 +1274,46 @@ Everything a run produces lives under `/opt/lens/managed-files/`:
 Releases live in their own folders, so an update never touches
 `managed-files`. The central-auth database lives at `/var/lib/lens/access.db`,
 outside the release folders, so an update or rollback cannot delete it.
-Nothing prunes run output: it accumulates until you remove it from the
-dashboard or on disk.
+
+### Retention
+
+One minute after it starts, and every 24 hours after that, `lens serve` drops
+expired rows from the result cache (`managed-files/cache.db`, `cache_ttl_days`)
+and shrinks the file. While `inputs/` and `outputs/` together hold more than
+`job_retention_threshold_gb` (10 GB), it also deletes finished runs older than
+`job_retention_days` (90), with their files, and output files that old which no
+run owns. The deletion is permanent, so keep backups of results you need for
+longer. Queued, running and paused runs are never touched. Uploaded inputs are
+kept forever unless `prune_unreferenced_inputs` is `true`; they count towards
+the threshold either way. Nothing is pruned while `config.json` does not load,
+since it may set other values; `lens prune` then needs both `--older-than` and
+`--no-cache`. Changes take effect after `lens restart`.
+
+`lens prune` does the same by hand. It only reports what it would delete unless
+you pass `--yes`:
+
+```bash
+lens prune                                   # dry run, job_retention_days (90d)
+lens prune --older-than 14d --yes            # delete
+lens prune --if-over-gb 5 --yes              # only while inputs + outputs hold over 5 GB
+lens prune --include-inputs --yes            # also uploads that old which no run uses
+lens stop && lens prune --offline --yes; lens start
+```
+
+It ignores `job_retention_threshold_gb`; pass `--if-over-gb` for a threshold.
+`--keep-recent N` spares the newest N finished runs, `--no-orphans` and
+`--no-cache` leave those alone, and `--json` prints the counts for a script.
+The running service does the deleting, asked through `managed-files/spool/`
+like `lens submit`. `--offline` works on the files itself and refuses while
+`lens serve` runs (it holds a lock on `managed-files/.serve.lock`; a second
+`lens serve` on the same home refuses to start for the same reason). The cache
+is left alone while a run is using it.
+
+If the disk is completely full, `lens prune` fails without deleting anything:
+it first saves the job list without the pruned runs. Free a little space
+elsewhere (journald, Podman images), then run it again.
+
+### Backup
 
 Back up `managed-files/outputs/` (the results you paid OpenRouter for) and
 `/opt/lens/.env` (the credentials). In central mode, also back up
@@ -1527,7 +1570,8 @@ reaches Lens, so raise the proxy limit first.
 
 ### Disk filling up
 
-Usual suspects, in order: `managed-files/outputs/` (never pruned), podman
+Usual suspects, in order: `managed-files/outputs/`
+(preview what can go with `lens prune`; see [Retention](#retention)), podman
 image storage under `/opt/lens/.local/share/containers` (`deep_scrape_pull_policy:
 always` accumulates image layers), retired trees under `/opt/.lens-retired`
 and `/opt/lens/.lens-retired` (purged 14 days after they were retired; a
@@ -1541,6 +1585,7 @@ sudo systemd-run --quiet --pipe --wait --collect -p User=lens -p WorkingDirector
   du -sh managed-files/outputs .local/share/containers /var/lib/lens
 sudo lens internal podman --app-dir /opt/lens -- image prune -a
 sudo journalctl --vacuum-time=14d
+lens prune            # a dry run; --yes deletes
 ```
 
 ### Auth signing-key rotation

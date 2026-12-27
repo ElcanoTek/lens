@@ -103,6 +103,10 @@ type Options struct {
 	Now func() time.Time
 	// SpoolInterval overrides SpoolPollInterval (tests).
 	SpoolInterval time.Duration
+	// RetentionInitialDelay and RetentionInterval override when the
+	// automatic pruning first runs and how often (tests).
+	RetentionInitialDelay time.Duration
+	RetentionInterval     time.Duration
 	// Static and Templates override the embedded trees (tests).
 	Static    fs.FS
 	Templates fs.FS
@@ -123,6 +127,9 @@ type Server struct {
 	handler       http.Handler
 	now           func() time.Time
 	spoolInterval time.Duration
+	// retentionDelay and retentionInterval time runRetention.
+	retentionDelay    time.Duration
+	retentionInterval time.Duration
 	// maxUpload caps each uploaded file (tests shrink it).
 	maxUpload int
 
@@ -235,6 +242,13 @@ func New(opts Options) (*Server, error) {
 	if s.spoolInterval <= 0 {
 		s.spoolInterval = SpoolPollInterval
 	}
+	s.retentionDelay, s.retentionInterval = opts.RetentionInitialDelay, opts.RetentionInterval
+	if s.retentionDelay <= 0 {
+		s.retentionDelay = RetentionInitialDelay
+	}
+	if s.retentionInterval <= 0 {
+		s.retentionInterval = RetentionInterval
+	}
 	if manager.Admit == nil {
 		manager.Admit = s.admitJob
 	}
@@ -333,12 +347,20 @@ func (s *Server) routes(staticFS fs.FS) {
 	s.mux = mux
 }
 
-// Start runs the job worker and the spool watcher until ctx is done; Wait
-// blocks until both have stopped.
+// Start runs the job worker, the spool watcher and, unless config.json turns
+// it off, the daily pruning until ctx is done; Wait blocks until all have
+// stopped.
 func (s *Server) Start(ctx context.Context) {
 	s.wg.Add(2)
 	go func() { defer s.wg.Done(); s.manager.Run(ctx) }()
 	go func() { defer s.wg.Done(); s.runSpool(ctx) }()
+	switch {
+	case s.cfg.LoadFailed:
+		logger.Warn("Automatic pruning is off: config.json could not be loaded, and may set another job_retention_days")
+	case s.cfg.JobRetentionDays > 0:
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); s.runRetention(ctx) }()
+	}
 }
 
 // Wait waits for the goroutines Start launched.
@@ -390,6 +412,13 @@ func serve(args []string, stderr io.Writer, ready func(addr string)) int {
 	for _, w := range cfg.Warnings {
 		logger.Warn(w)
 	}
+	// Before New reads the job table: whoever holds this lock owns it.
+	unlock, err := lockServe(ctx, jobs.DirsFor(home), serveLockWait)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "lens serve: %v\n", err)
+		return 1
+	}
+	defer unlock()
 	s, err := New(Options{Home: home, Catalog: src, Config: cfg, Mounts: []MountFunc{APIMounts(src, cfg)}})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "lens serve: %v\n", err)

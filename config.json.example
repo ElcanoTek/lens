@@ -79,5 +79,10 @@
   "_comment_cache": "Persistent cross-job SQLite cache so re-scraped websites and apps reuse cached scrape/store data and classifications within cache_ttl_days. The web dashboard passes --cache-db managed-files/cache.db automatically.",
   "cache_enabled": true,
   "cache_db_path": "",
-  "cache_ttl_days": 30
+  "cache_ttl_days": 30,
+
+  "_comment_retention": "Once a day lens serve shrinks managed-files/cache.db and, only while managed-files/inputs and outputs together hold more than job_retention_threshold_gb (0: whatever they hold), deletes finished runs and orphaned output files older than job_retention_days. Deletion is permanent. Uploaded inputs are kept forever unless prune_unreferenced_inputs is true, which also deletes uploads that old which no remaining job uses. job_retention_days 0 turns the daily pruning off; lens prune does the same by hand.",
+  "job_retention_days": 90,
+  "job_retention_threshold_gb": 10,
+  "prune_unreferenced_inputs": false
 }
