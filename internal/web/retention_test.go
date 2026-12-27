@@ -6,6 +6,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -274,7 +275,9 @@ func TestQueuedInputsSurviveAConcurrentPrune(t *testing.T) {
 			if err := h.srv.Manager().Cancel(j.ID); err != nil {
 				t.Fatal(err)
 			}
-			if err := h.srv.Manager().Delete(j.ID); err != nil {
+			// pruneAll uses OlderThan: 0, so it may already have deleted the
+			// freshly-cancelled job before Delete runs.
+			if err := h.srv.Manager().Delete(j.ID); err != nil && !errors.Is(err, jobs.ErrUnknownJob) {
 				t.Fatal(err)
 			}
 		}
