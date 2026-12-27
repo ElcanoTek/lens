@@ -126,11 +126,24 @@ func (c *command) run(ctx context.Context, args []string) int {
 
 	cfg := config.Load(filepath.Join(c.home, "config.json"))
 	age := *olderThan
-	if age == "" {
-		if cfg.LoadFailed {
-			c.errorf("%s; it may set another job_retention_days, so fix it or pass --older-than", strings.Join(cfg.Warnings, "; "))
+	if cfg.LoadFailed {
+		// Its settings are unknown, and nothing is deleted on defaults: not
+		// runs by age, nor cache rows, whose age an --older-than does not
+		// say. (Without --offline the server judges the cache, by the
+		// config.json it loaded.)
+		var need []string
+		if age == "" {
+			need = append(need, "--older-than (job_retention_days is unknown)")
+		}
+		if *offline && !*noCache {
+			need = append(need, "--no-cache (cache_ttl_days is unknown)")
+		}
+		if len(need) > 0 {
+			c.errorf("%s; fix it, or pass %s. Nothing was deleted", strings.Join(cfg.Warnings, "; "), strings.Join(need, " and "))
 			return 1
 		}
+	}
+	if age == "" {
 		days := cfg.JobRetentionDays
 		if days == 0 {
 			days = config.DefaultJobRetentionDays

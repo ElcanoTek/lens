@@ -284,6 +284,14 @@ func (s *Server) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 	fallback, hasFallback := f.get("research_fallback")
 	deep, hasDeep := f.get("deep_retry")
 
+	// Checked again now that no pruning can delete it before it is queued.
+	// Not held from the first check: the catalog lookups above may wait on
+	// the network.
+	defer s.manager.HoldInputs()()
+	if !exists(filepath.Join(s.dirs.Inputs, safeInput)) {
+		seeOther(w, "/?error=Input+file+does+not+exist")
+		return
+	}
 	_, err = s.manager.Create(jobs.NewJob{
 		InputFile: safeInput, Mode: mode, Name: jobs.NormalizeJobName(f.value("name")),
 		LLMModel: model, ResearchFallback: s.cfg.ResearchFallbackEnabled && (!hasFallback || fallback != "off"),
@@ -408,6 +416,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return o
 		}
 		path := filepath.Join(s.dirs.Inputs, name)
+		// Overwriting an old file renews it; a pruning must not delete it
+		// for the age it had before.
+		defer s.manager.HoldInputs()()
 		if err := os.WriteFile(path, o.payload, 0o644); err != nil { //nolint:gosec // the library is operator-readable
 			o.failure = err.Error()
 			return o

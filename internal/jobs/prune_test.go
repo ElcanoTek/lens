@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -442,4 +444,75 @@ func TestStoreUniqueInputRenewsAnIdenticalFile(t *testing.T) {
 	if err != nil || serr != nil || name != "a.csv" || time.Since(st.ModTime()) > time.Hour {
 		t.Fatalf("name %q err %v, mtime %v", name, err, st.ModTime())
 	}
+}
+
+// A pruning waits for an upload that is being queued, even one that began
+// first, then finds the file in use.
+func TestPruneWaitsForAnInputBeingQueued(t *testing.T) {
+	m := pruneManager(t)
+	path := filepath.Join(m.Dirs.Inputs, "a.csv")
+	put(t, path, "same", 400)
+	release := m.HoldInputs()
+	pruned := make(chan error, 1)
+	go func() {
+		_, err := m.Prune(context.Background(), PruneOptions{IncludeInputs: true, Now: func() time.Time { return time.Now().Add(time.Hour) }})
+		pruned <- err
+	}()
+	select {
+	case <-pruned:
+		t.Fatal("pruned inputs while one was being queued")
+	case <-time.After(50 * time.Millisecond):
+	}
+	name, err := StoreUniqueInput(m.Dirs.Inputs, "a.csv", []byte("same"))
+	if err != nil || name != "a.csv" {
+		t.Fatalf("stored %q, %v", name, err)
+	}
+	if _, err := m.Create(NewJob{InputFile: name, Mode: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-pruned; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the queued job lost its input: %v", err)
+	}
+}
+
+// Many uploads reuse old identical files while prunings run throughout.
+func TestReusedInputsSurviveConcurrentPrunes(t *testing.T) {
+	m := pruneManager(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			_, _ = m.Prune(ctx, PruneOptions{OlderThan: 90 * pruneDay, IncludeInputs: true})
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	var uploads sync.WaitGroup
+	for w := range 4 {
+		uploads.Go(func() {
+			for i := range 50 {
+				file := fmt.Sprintf("f%d-%d.csv", w, i)
+				path := filepath.Join(m.Dirs.Inputs, file)
+				old := pruneNow.Add(-400 * pruneDay)
+				_ = os.WriteFile(path, []byte("same"), 0o600)
+				_ = os.Chtimes(path, old, old)
+				release := m.HoldInputs()
+				name, err := StoreUniqueInput(m.Dirs.Inputs, file, []byte("same"))
+				if err == nil {
+					_, err = m.Create(NewJob{InputFile: name, Mode: "auto"})
+				}
+				release()
+				if err != nil {
+					t.Error(err)
+				} else if _, err := os.Stat(filepath.Join(m.Dirs.Inputs, name)); err != nil {
+					t.Errorf("the queued job lost its input: %v", err)
+				}
+			}
+		})
+	}
+	uploads.Wait()
 }

@@ -1286,7 +1286,8 @@ run owns. The deletion is permanent, so keep backups of results you need for
 longer. Queued, running and paused runs are never touched. Uploaded inputs are
 kept forever unless `prune_unreferenced_inputs` is `true`; they count towards
 the threshold either way. Nothing is pruned while `config.json` does not load,
-since it may set other values. Changes take effect after `lens restart`.
+since it may set other values; `lens prune` then needs both `--older-than` and
+`--no-cache`. Changes take effect after `lens restart`.
 
 `lens prune` does the same by hand. It only reports what it would delete unless
 you pass `--yes`:

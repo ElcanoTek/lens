@@ -144,10 +144,15 @@ func TestAgeComesFromConfig(t *testing.T) {
 		}
 	}
 	b.write(filepath.Join(b.home, "config.json"), `{broken`)
-	if code, _, errOut := b.run("--offline", "--yes"); code != 1 || !strings.Contains(errOut, "--older-than") {
+	if code, _, errOut := b.run("--offline", "--yes"); code != 1 || !strings.Contains(errOut, "--older-than") || !strings.Contains(errOut, "--no-cache") {
 		t.Errorf("broken config: exit %d\n%s", code, errOut)
 	}
-	if code, out, _ := b.run("--offline", "--older-than", "36h"); code != 0 || !strings.Contains(out, "older than 36h0m0s") {
+	// Nor does an explicit age say how old the cache may get.
+	if code, _, errOut := b.run("--offline", "--yes", "--older-than", "36h"); code != 1 || !strings.Contains(errOut, "--no-cache") ||
+		!b.has(filepath.Join(b.dirs.Outputs, "old.log")) {
+		t.Errorf("broken config, cache included: exit %d\n%s", code, errOut)
+	}
+	if code, out, _ := b.run("--offline", "--older-than", "36h", "--no-cache"); code != 0 || !strings.Contains(out, "older than 36h0m0s") {
 		t.Errorf("explicit age: exit %d\n%s", code, out)
 	}
 }

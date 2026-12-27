@@ -197,7 +197,7 @@ func (m *Manager) Prune(ctx context.Context, opts PruneOptions) (PruneResult, er
 	res.ManagedBytes = m.Dirs.managedBytes(&res)
 	res.SkippedBelowThreshold = opts.MinManagedBytes > 0 && res.ManagedBytes <= opts.MinManagedBytes
 	if !res.SkippedBelowThreshold {
-		if err := m.pruneFiles(ctx, opts, now().Add(-opts.OlderThan), &res); err != nil {
+		if err := m.pruneUnderLocks(ctx, opts, now().Add(-opts.OlderThan), &res); err != nil {
 			return res, err
 		}
 	}
@@ -234,6 +234,16 @@ func (d Dirs) managedBytes(res *PruneResult) int64 {
 		}
 	}
 	return total
+}
+
+// pruneUnderLocks waits for uploads that are being queued (HoldInputs)
+// before any input is judged unused, and holds off new ones until it is done.
+func (m *Manager) pruneUnderLocks(ctx context.Context, opts PruneOptions, cutoff time.Time, res *PruneResult) error {
+	if opts.IncludeInputs && !opts.DryRun {
+		m.inputs.Lock()
+		defer m.inputs.Unlock()
+	}
+	return m.pruneFiles(ctx, opts, cutoff, res)
 }
 
 // pruneFiles holds m.mu throughout, so no job can be queued, started or

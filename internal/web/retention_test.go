@@ -6,7 +6,9 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,4 +220,63 @@ func TestServeHoldsTheLockWhileItRuns(t *testing.T) {
 		t.Fatalf("the lock outlived lens serve: %v", err)
 	}
 	release()
+}
+
+// The server's cache_ttl_days is a guess when its config.json did not load.
+func TestSpoolPruneRefusesTheCacheWithoutAConfig(t *testing.T) {
+	h := newHarness(t, false, withOldJobs(t, config.Parse([]byte(`{"cache_ttl_days": 0,}`), "config.json")))
+	entry := h.pruneEntry("prune-cache", pruneBody(true))
+	h.srv.ProcessSpoolOnce()
+	if msg, _ := spoolResult(t, entry)["error"].(string); !strings.Contains(msg, "--no-cache") || len(h.jobs()) != 2 {
+		t.Fatalf("error %q, %d jobs", msg, len(h.jobs()))
+	}
+	entry = h.pruneEntry("prune-no-cache", `{"action": "prune", "older_than": "90d", "apply": true}`)
+	h.srv.ProcessSpoolOnce()
+	if res := spoolResult(t, entry); res["jobs_removed"] != 1.0 {
+		t.Fatalf("without the cache: %v", res)
+	}
+}
+
+// pruneAll prunes every unused input, whatever its age, until stop is called.
+func pruneAll(m *jobs.Manager) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			_, _ = m.Prune(ctx, jobs.PruneOptions{IncludeInputs: true})
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// A run queued by lens submit or the dashboard never loses its input to a
+// pruning that runs meanwhile.
+func TestQueuedInputsSurviveAConcurrentPrune(t *testing.T) {
+	h := newHarness(t, false)
+	stop := pruneAll(h.srv.Manager())
+	defer stop()
+	const body = "Domain\nexample.com\n"
+	for i := range 60 {
+		h.writeInput("sites.csv", body) // an identical old upload to reuse
+		entry := h.spoolEntry(fmt.Sprintf("submit-%d", i), []byte(body), nil)
+		h.srv.ProcessSpoolOnce()
+		if msg, failed := spoolResult(t, entry)["error"]; failed {
+			t.Fatalf("submit: %v", msg)
+		}
+		picked := fmt.Sprintf("picked-%d.csv", i)
+		h.writeInput(picked, body)
+		h.postForm("/jobs", url.Values{"input_file": {picked}}) // queued, or refused as already pruned
+		for _, j := range h.jobs() {
+			if !exists(filepath.Join(h.dirs.Inputs, j.InputFile)) {
+				t.Fatalf("round %d: queued job %s lost %s", i, j.ID, j.InputFile)
+			}
+			if err := h.srv.Manager().Cancel(j.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.srv.Manager().Delete(j.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }

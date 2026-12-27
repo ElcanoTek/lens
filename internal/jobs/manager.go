@@ -191,6 +191,10 @@ type Manager struct {
 	// Now is the clock (tests).
 	Now func() time.Time
 
+	// inputs orders pruning against uploads (HoldInputs). It is taken
+	// before mu, never while holding it.
+	inputs sync.RWMutex
+
 	mu       sync.Mutex
 	jobs     map[string]*Job
 	queue    []string
@@ -231,6 +235,16 @@ func NewManager(home string) *Manager {
 
 func (m *Manager) now() string {
 	return m.Now().UTC().Format("2006-01-02T15:04:05.000000+00:00")
+}
+
+// HoldInputs keeps Prune from deleting any input until release is called.
+// Hold it from storing an input, or checking that one exists, until Create
+// has queued the job that names it: from then on the job protects the file.
+// Many callers may hold it at once, but one must not take it twice, nor hold
+// it while waiting on the network: a waiting Prune blocks new holders.
+func (m *Manager) HoldInputs() (release func()) {
+	m.inputs.RLock()
+	return m.inputs.RUnlock
 }
 
 func (m *Manager) signal() {

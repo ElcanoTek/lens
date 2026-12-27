@@ -117,6 +117,10 @@ func (s *Server) spoolPrune(ctx context.Context, entry string, raw []byte) (jobs
 	if err != nil {
 		return jobs.PruneResult{}, err
 	}
+	if opts.VacuumCache && s.cfg.LoadFailed {
+		return jobs.PruneResult{}, errors.New("config.json could not be loaded when lens serve started, so cache_ttl_days is unknown and " +
+			"the cache cannot be pruned; fix it and run lens restart, or pass --no-cache. Nothing was deleted")
+	}
 	opts.CacheTTL = config.Days(s.cfg.CacheTTLDays)
 	return s.manager.Prune(ctx, opts)
 }
@@ -222,6 +226,7 @@ func (s *Server) spoolJob(entry string) (*jobs.Job, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	defer s.manager.HoldInputs()()                            // until the job below is queued
 	if err := os.MkdirAll(s.dirs.Inputs, 0o755); err != nil { //nolint:gosec // operator-readable library
 		return nil, "", err
 	}
