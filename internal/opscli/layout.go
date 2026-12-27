@@ -368,7 +368,7 @@ func (c *CLI) deployTmpFile(pattern string) (*os.File, error) {
 }
 
 // ServiceCommand runs a command that acts on the service's files (lens token,
-// lens access) on the new layout: a caller who is neither root nor the
+// lens access, lens prune) on the new layout: a caller who is neither root nor the
 // service re-runs `lens cmd args...` under sudo, root runs
 // `lens internal cmd args...` as the service through the runner (R6), and the
 // service account itself runs inProcess. A service account that is root is

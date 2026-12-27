@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func write(t *testing.T, body string) string {
@@ -109,5 +110,36 @@ func TestNullDisablesOptionalSettings(t *testing.T) {
 	}
 	if cfg.ConcurrentSessions != 5 || cfg.LLMModel != DefaultLLMModel {
 		t.Fatalf("null replaced a default: %d %q", cfg.ConcurrentSessions, cfg.LLMModel)
+	}
+}
+
+func TestRetentionSettings(t *testing.T) {
+	d := Default()
+	if d.JobRetentionDays != 90 || d.JobRetentionThresholdGB != 10 || d.PruneUnreferencedInputs {
+		t.Fatalf("defaults: %d days, inputs %v", d.JobRetentionDays, d.PruneUnreferencedInputs)
+	}
+	// A negative value turns pruning off and keeps the rest of the file.
+	cfg := Load(write(t, `{"job_retention_days": -1, "concurrent_sessions": 9}`))
+	if cfg.JobRetentionDays != 0 || cfg.ConcurrentSessions != 9 || cfg.LoadFailed || len(cfg.Warnings) != 1 {
+		t.Fatalf("negative: %+v", cfg)
+	}
+	cfg = Load(write(t, `{"job_retention_threshold_gb": -1}`))
+	if cfg.JobRetentionThresholdGB != 10 || len(cfg.Warnings) != 1 {
+		t.Fatalf("negative threshold: %+v", cfg)
+	}
+	for raw, ok := range map[string]bool{"0": true, "2.5": true, "null": true, "-1": false, `"10"`: false} {
+		if err := CheckValue("job_retention_threshold_gb", []byte(raw)); (err == nil) != ok {
+			t.Errorf("CheckValue(%s) = %v", raw, err)
+		}
+	}
+	if GiB(0) != 0 || GiB(10) != 10<<30 || GiB(1e-12) != 1 || GiB(1e300) <= 0 {
+		t.Fatalf("GiB: %d %d %d %d", GiB(0), GiB(10), GiB(1e-12), GiB(1e300))
+	}
+	if !Load(write(t, `{broken`)).LoadFailed || Load(filepath.Join(t.TempDir(), "none.json")).LoadFailed {
+		t.Fatal("LoadFailed is for a file that exists and cannot be used")
+	}
+	// "Forever" must not overflow to a negative age.
+	if Days(1<<40) <= 0 || Days(-3) != 0 || Days(2) != 48*time.Hour {
+		t.Fatalf("Days: %v %v %v", Days(1<<40), Days(-3), Days(2))
 	}
 }

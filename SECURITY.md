@@ -93,6 +93,12 @@ Worth knowing whether or not you are reporting anything:
 - `/health` is intentionally unauthenticated so load balancers can probe it. It
   returns only a status, a timestamp and the active auth mode.
 - **Uploads and output are sensitive.** `managed-files/` holds the identifiers
-  you analyse and the results; nothing prunes it automatically.
+  you analyse and the results. By default `lens serve` deletes finished runs
+  and their outputs after 90 days, but only while inputs and outputs together
+  hold more than 10 GB, and it never deletes uploaded inputs. If data must be
+  gone after a set time, set `job_retention_days`,
+  `job_retention_threshold_gb: 0` and `prune_unreferenced_inputs: true` in
+  `config.json`, or run `lens prune` (see
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md#retention)).
 - Lens fetches and feeds untrusted third-party web content to an LLM. Treat
   classifications as data derived from hostile input, not as trusted output.

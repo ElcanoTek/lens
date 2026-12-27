@@ -408,6 +408,9 @@ Access and jobs
   lens access list              list enabled central-auth accounts
   lens submit FILE [options]    queue a dashboard run from a file on this host
                                 (--name, --categories JSON, --ctv, model overrides)
+  lens prune [--older-than 90d] [--keep-recent N] [--if-over-gb GB] [--include-inputs] [--yes]
+                                delete old finished runs, orphaned outputs and expired cache
+                                rows; a dry run without --yes (more: lens prune --help)
   lens token create --label NAME [--scope jobs:read|jobs:run]...
                                 mint a scoped API token for Fleet (shown once)
   lens token list | revoke ID   show tokens (never secrets) / revoke one

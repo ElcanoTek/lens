@@ -67,6 +67,7 @@ var CarriedConfigFields = []string{
 	"ctv_classification_model", "ctv_classification_fallback_model", "ctv_classification_temperature",
 	"ctv_classification_max_tokens", "ctv_max_concurrent", "ctv_request_delay", "ctv_max_retries",
 	"ctv_retry_delay", "cache_enabled", "cache_ttl_days",
+	"job_retention_days", "job_retention_threshold_gb", "prune_unreferenced_inputs",
 }
 
 // ResetConfigFields are config.Config's fields migration resets to their

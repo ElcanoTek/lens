@@ -17,6 +17,7 @@ import (
 
 	"github.com/ElcanoTek/lens/internal/categories"
 	"github.com/ElcanoTek/lens/internal/categories/pyjson"
+	"github.com/ElcanoTek/lens/internal/config"
 	"github.com/ElcanoTek/lens/internal/jobs"
 )
 
@@ -24,7 +25,9 @@ import (
 // managed-files/spool/: one subdirectory per request holding the input file
 // and request.json. Only root and the service user can write there, so no
 // web credential is involved. The service answers with result.json
-// ({"job_id", "input_file"} or {"error"}), written atomically.
+// ({"job_id", "input_file"} or {"error"}), written atomically. `lens prune`
+// uses the same hand-off with "action": "prune", so the process that owns the
+// job table is the one that prunes it.
 const (
 	// SpoolPollInterval is how often the spool is scanned.
 	SpoolPollInterval = 2 * time.Second
@@ -34,8 +37,12 @@ const (
 )
 
 func writeSpoolResult(entry string, result pyjson.Object) error {
+	return writeSpoolAnswer(entry, []byte(pyjson.Dumps(result)))
+}
+
+func writeSpoolAnswer(entry string, raw []byte) error {
 	tmp := filepath.Join(entry, "result.json.tmp")
-	if err := os.WriteFile(tmp, []byte(pyjson.Dumps(result)), 0o600); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(entry, "result.json"))
@@ -58,9 +65,75 @@ func spoolBool(request map[string]any, key string, def bool) bool {
 	return pyTruthy(v)
 }
 
+// spoolAction is the request's "action", which lens submit never sends; ""
+// when there is none or the request does not parse.
+func spoolAction(entry string) (action string, raw []byte) {
+	raw, err := os.ReadFile(filepath.Join(entry, "request.json")) //nolint:gosec // inside the 0700 spool
+	if err != nil {
+		return "", nil
+	}
+	var request map[string]any
+	if json.Unmarshal(raw, &request) != nil {
+		return "", nil
+	}
+	if v, ok := request["action"]; ok {
+		return fmt.Sprintf("%q", pyStr(v)), raw
+	}
+	return "", nil
+}
+
+// spoolPruneMaxAge is how long a prune request stays valid. lens prune gives
+// up well before; a request left by one that was killed must not delete
+// anything when the service next starts.
+const spoolPruneMaxAge = time.Minute
+
+// handleSpoolPrune answers `lens prune` with a jobs.PruneResult, or {"error"}.
+func (s *Server) handleSpoolPrune(ctx context.Context, entry string, raw []byte) {
+	res, err := s.spoolPrune(ctx, entry, raw)
+	var answer []byte
+	if err == nil {
+		answer, err = json.Marshal(res)
+	}
+	if err != nil {
+		logger.Warn(fmt.Sprintf("lens prune request %s failed: %v", filepath.Base(entry), err))
+		answer = []byte(pyjson.Dumps(pyjson.Object{{Key: "error", Value: err.Error()}}))
+	} else if !res.DryRun {
+		logPrune("lens prune", res)
+	}
+	if err := writeSpoolAnswer(entry, answer); err != nil {
+		logger.Warn(fmt.Sprintf("Could not answer lens prune request %s: %v", filepath.Base(entry), err))
+	}
+}
+
+func (s *Server) spoolPrune(ctx context.Context, entry string, raw []byte) (jobs.PruneResult, error) {
+	st, err := os.Stat(filepath.Join(entry, "request.json"))
+	if err != nil {
+		return jobs.PruneResult{}, err
+	}
+	if s.now().Sub(st.ModTime()) > spoolPruneMaxAge {
+		return jobs.PruneResult{}, errors.New("the request is too old; run lens prune again")
+	}
+	opts, err := jobs.ParsePruneRequest(raw)
+	if err != nil {
+		return jobs.PruneResult{}, err
+	}
+	opts.CacheTTL = config.Days(s.cfg.CacheTTLDays)
+	return s.manager.Prune(ctx, opts)
+}
+
 // ingestSpoolEntry turns one request into a normal dashboard job. Every
 // failure is answered in result.json; nothing is queued then.
-func (s *Server) ingestSpoolEntry(entry string) {
+func (s *Server) ingestSpoolEntry(ctx context.Context, entry string) {
+	switch action, raw := spoolAction(entry); action {
+	case "":
+	case `"prune"`:
+		s.handleSpoolPrune(ctx, entry, raw)
+		return
+	default:
+		logger.Warn(fmt.Sprintf("Rejected spool request %s: unknown action %s", filepath.Base(entry), action))
+		_ = writeSpoolResult(entry, pyjson.Object{{Key: "error", Value: "unknown action " + action}})
+		return
+	}
 	job, stored, err := s.spoolJob(entry)
 	if err != nil {
 		if werr := writeSpoolResult(entry, pyjson.Object{{Key: "error", Value: err.Error()}}); werr != nil {
@@ -180,7 +253,9 @@ func readCapped(path string, limit int) ([]byte, error) {
 
 // ProcessSpoolOnce ingests every complete request and sweeps answered
 // entries the CLI never collected. Symlinked entries are ignored.
-func (s *Server) ProcessSpoolOnce() {
+func (s *Server) ProcessSpoolOnce() { s.processSpool(context.Background()) }
+
+func (s *Server) processSpool(ctx context.Context) {
 	entries, err := os.ReadDir(s.dirs.Spool)
 	if err != nil {
 		return
@@ -201,7 +276,7 @@ func (s *Server) ProcessSpoolOnce() {
 			continue
 		}
 		if isRegular(filepath.Join(entry, "request.json")) {
-			s.ingestSpoolEntry(entry)
+			s.ingestSpoolEntry(ctx, entry)
 		}
 	}
 }
@@ -218,7 +293,7 @@ func (s *Server) runSpool(ctx context.Context) {
 					logger.Error(fmt.Sprintf("lens submit spool watcher failed: %v", p))
 				}
 			}()
-			s.ProcessSpoolOnce()
+			s.processSpool(ctx)
 		}()
 		select {
 		case <-ctx.Done():

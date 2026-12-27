@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -196,6 +197,12 @@ type Manager struct {
 	running  map[string]*exec.Cmd
 	current  string
 	stopping bool
+	// compacting is set while Prune rewrites cache.db: no job starts until
+	// it is done, so no `lens run` contends for the database.
+	compacting bool
+	// stateErr is why _jobs.json could not be read by Load. The table is
+	// then empty but its files are not orphans, so Prune refuses.
+	stateErr error
 	wake     chan struct{}
 	wg       sync.WaitGroup
 }
@@ -282,20 +289,30 @@ var jobIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 // Load hydrates the table from _jobs.json. Jobs that were running when the
 // server stopped are re-queued so they resume from their progress.json;
 // jobs that were cancelling finish as cancelled.
-func (m *Manager) Load() {
+func (m *Manager) Load() { m.load(true) }
+
+// LoadUnsaved is Load without writing the recovered statuses back: for
+// `lens prune --offline`, whose dry run must change nothing on disk.
+func (m *Manager) LoadUnsaved() { m.load(false) }
+
+func (m *Manager) load(persist bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.jobs, m.queue, m.current = map[string]*Job{}, nil, ""
+	m.jobs, m.queue, m.current, m.stateErr = map[string]*Job{}, nil, "", nil
 
 	raw, err := os.ReadFile(m.Dirs.StatePath())
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			m.stateErr = err
+		}
 		return
 	}
 	var doc struct {
 		Jobs  []json.RawMessage `json:"jobs"`
 		Queue []string          `json:"queue"`
 	}
-	if json.Unmarshal(raw, &doc) != nil {
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		m.stateErr = err
 		return
 	}
 	interrupted := false
@@ -403,7 +420,7 @@ func (m *Manager) Load() {
 	if len(m.queue) > 0 {
 		m.signal()
 	}
-	if interrupted {
+	if interrupted && persist {
 		_ = m.save() // best effort; logged
 	}
 }
@@ -754,7 +771,7 @@ func (m *Manager) Run(ctx context.Context) {
 		}
 		m.mu.Lock()
 		limit := max(1, min(m.MaxParallel, 8))
-		for !m.stopping && len(m.queue) > 0 && len(m.running) < limit {
+		for !m.stopping && !m.compacting && len(m.queue) > 0 && len(m.running) < limit {
 			id := m.queue[0]
 			m.queue = m.queue[1:]
 			m.running[id] = nil

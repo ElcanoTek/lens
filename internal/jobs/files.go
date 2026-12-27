@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/ElcanoTek/lens/internal/progress"
 )
@@ -216,6 +217,12 @@ func StoreUniqueInput(inputsDir, filename string, payload []byte) (string, error
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // inputs are readable by the operator
 		if errors.Is(err, fs.ErrExist) {
 			if existing, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(existing, payload) { //nolint:gosec // path is inside the library
+				// Uploaded again, so new again: Prune goes by the mtime, and
+				// must not delete it before its job is queued.
+				now := time.Now()
+				if cerr := os.Chtimes(path, now, now); errors.Is(cerr, fs.ErrNotExist) {
+					continue // pruned since we read it: claim the name afresh
+				}
 				return candidate, nil
 			}
 			n++

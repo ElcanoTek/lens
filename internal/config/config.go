@@ -17,6 +17,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/ElcanoTek/lens/internal/dotenv"
 )
@@ -56,6 +57,35 @@ const (
 // shipped default. A config.json still naming one accepted the default; it
 // did not pick a model.
 var PreviousDefaultLLMModels = map[string]bool{"~google/gemini-flash-latest": true}
+
+// DefaultJobRetentionDays is how long finished runs are kept by default.
+const DefaultJobRetentionDays = 90
+
+// DefaultJobRetentionThresholdGB is how much the runs may take up before
+// any is pruned.
+const DefaultJobRetentionThresholdGB = 10
+
+// maxDays keeps a day count inside time.Duration (about 292 years): a larger
+// one ("keep forever") would overflow to a negative age.
+const maxDays = 36500
+
+// Days is n days as a Duration, at most a century; a negative n is 0.
+func Days(n int) time.Duration {
+	return time.Duration(max(0, min(n, maxDays))) * 24 * time.Hour
+}
+
+// GiB is gb binary gigabytes in bytes. It is 0 only for 0 (or less): both
+// ends are kept in range, since 0 means "no threshold" to its users.
+func GiB(gb float64) int64 {
+	switch bytes := gb * (1 << 30); {
+	case gb <= 0:
+		return 0
+	case bytes >= math.MaxInt64:
+		return math.MaxInt64
+	default:
+		return max(1, int64(bytes))
+	}
+}
 
 // Config is every tunable. JSON names match config.json keys.
 type Config struct {
@@ -131,10 +161,26 @@ type Config struct {
 	CacheDBPath  string `json:"cache_db_path"`
 	CacheTTLDays int    `json:"cache_ttl_days"`
 
+	// JobRetentionDays is how many days lens serve keeps finished runs and
+	// orphaned output files; 0 turns the daily pruning off (a negative
+	// value is read as 0).
+	JobRetentionDays int `json:"job_retention_days"`
+	// JobRetentionThresholdGB is how much managed-files/inputs and outputs
+	// must hold together, in GiB, before the daily pruning deletes any run or
+	// file; 0 prunes by age alone.
+	JobRetentionThresholdGB float64 `json:"job_retention_threshold_gb"`
+	// PruneUnreferencedInputs lets the daily pruning also delete uploads
+	// that old which no job names. Off: uploads are kept forever.
+	PruneUnreferencedInputs bool `json:"prune_unreferenced_inputs"`
+
 	// OpenRouterAPIKey comes from the environment only, never config.json.
 	OpenRouterAPIKey string `json:"-"`
 	// Warnings collects what loading changed or ignored (printed by callers).
 	Warnings []string `json:"-"`
+	// LoadFailed says config.json exists but was ignored (unreadable or
+	// malformed), so the values here are defaults the operator may have
+	// overridden. Nothing is deleted on the strength of such a value.
+	LoadFailed bool `json:"-"`
 }
 
 // Default returns the built-in configuration.
@@ -219,6 +265,9 @@ func Default() *Config {
 		CacheEnabled: true,
 		CacheDBPath:  "",
 		CacheTTLDays: 30,
+
+		JobRetentionDays:        DefaultJobRetentionDays,
+		JobRetentionThresholdGB: DefaultJobRetentionThresholdGB,
 	}
 }
 
@@ -241,6 +290,7 @@ func Load(path string) *Config {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
+		cfg.LoadFailed = true
 		cfg.warnf("Could not load config file %s: %v", path, err)
 	default:
 		cfg = Parse(raw, path)
@@ -257,6 +307,7 @@ func Parse(raw []byte, name string) *Config {
 	cfg := Default()
 	if err := cfg.apply(raw); err != nil {
 		cfg = Default()
+		cfg.LoadFailed = true
 		cfg.warnf("Could not load config file %s: %v", name, err)
 	}
 	return cfg
@@ -329,6 +380,17 @@ func (c *Config) apply(raw []byte) error {
 		}
 	}
 
+	if c.JobRetentionDays < 0 {
+		// Off, like a non-positive cache_ttl_days; rejecting it would throw
+		// away the whole file.
+		c.warnf("job_retention_days %d is negative; automatic pruning is off, as with 0", c.JobRetentionDays)
+		c.JobRetentionDays = 0
+	}
+	if c.JobRetentionThresholdGB < 0 {
+		// Not 0, which would prune more than the default does.
+		c.warnf("job_retention_threshold_gb %g is negative; using %d", c.JobRetentionThresholdGB, DefaultJobRetentionThresholdGB)
+		c.JobRetentionThresholdGB = DefaultJobRetentionThresholdGB
+	}
 	if legacyUserAgents[c.UserAgent] {
 		c.UserAgent = DefaultUserAgent
 	}
@@ -355,7 +417,8 @@ var RenamedKeys = map[string]string{"firecrawl_follow_redirects": "retry_follow_
 
 // CheckValue reports whether raw, config.json's value for key, is one Load
 // accepts for that key: the same lenient conversion (a whole-number float
-// for an int), and null always accepted. An unknown key is an error.
+// for an int), and null always accepted. An unknown key is an error, and so
+// is a negative job_retention_threshold_gb, which Load replaces.
 func CheckValue(key string, raw json.RawMessage) error {
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {
@@ -368,6 +431,9 @@ func CheckValue(key string, raw json.RawMessage) error {
 		}
 		if value == nil {
 			return nil
+		}
+		if gb, ok := value.(float64); ok && key == "job_retention_threshold_gb" && gb < 0 {
+			return fmt.Errorf("want 0 or more, got %v", value)
 		}
 		return assign(reflect.New(t.Field(i).Type).Elem(), value)
 	}

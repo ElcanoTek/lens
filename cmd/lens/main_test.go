@@ -99,3 +99,16 @@ func TestInternalCheckTrustedExitStatus(t *testing.T) {
 		}
 	}
 }
+
+// `lens internal prune` deletes the service's files, so root is refused (CI
+// also runs this package as root); anyone else reaches lens prune itself.
+func TestInternalPruneRefusesRoot(t *testing.T) {
+	t.Setenv("LENS_HOME", t.TempDir()) // no managed-files: exit 1, not 2
+	want := 1
+	if os.Geteuid() == 0 {
+		want = 2
+	}
+	if got := run([]string{"internal", "prune", "--offline"}); got != want {
+		t.Fatalf("lens internal prune = %d, want %d", got, want)
+	}
+}

@@ -127,6 +127,7 @@ func Diagnose(ctx context.Context, opts Options, h Host) []Check {
 	d.osSupport()
 	d.fromService("podman")
 	d.podmanPrerequisites()
+	d.rootImages()
 	d.fromService("chrome-image")
 	d.firecrawl()
 	d.fromService("firecrawl-leftovers")
@@ -270,6 +271,50 @@ func (d *diagnosis) readRootFile(path string, limit int64) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(string(raw)), true
+}
+
+// rootStorage is root's own Podman storage. Lens runs Podman only as the
+// service, whose storage is elsewhere, so images here are leftovers.
+const rootStorage = "/var/lib/containers/storage"
+
+// rootImages warns about images in root's Podman storage that no container
+// of root's uses. It reads the storage's own lists and never runs podman,
+// which writes to its storage even to list images. Without images, without
+// that storage, or when it cannot be read, it says nothing.
+func (d *diagnosis) rootImages() {
+	const limit = 16 << 20
+	raw, ok := d.readRootFile(d.h.path(rootStorage+"/overlay-images/images.json"), limit)
+	if !ok {
+		return
+	}
+	var images []struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal([]byte(raw), &images) != nil {
+		return
+	}
+	used := map[string]bool{}
+	for _, name := range []string{"containers.json", "volatile-containers.json"} {
+		var containers []struct {
+			Image string `json:"image"`
+		}
+		if raw, ok := d.readRootFile(d.h.path(rootStorage+"/overlay-containers/"+name), limit); ok {
+			_ = json.Unmarshal([]byte(raw), &containers) // unreadable: none known
+		}
+		for _, c := range containers {
+			used[c.Image] = true
+		}
+	}
+	unused := 0
+	for _, i := range images {
+		if !used[i.ID] {
+			unused++
+		}
+	}
+	if unused > 0 {
+		d.add("root-podman-images", false, "", fmt.Sprintf("root's own Podman storage (/var/lib/containers) holds %d unused image(s); Lens runs Podman as %s and never uses them. "+
+			"Free the space with: sudo podman system prune -a -f (it also removes root's stopped containers)", unused, d.opts.User), true)
+	}
 }
 
 // binary replaces the Python release's interpreter + `uv pip check` checks:
