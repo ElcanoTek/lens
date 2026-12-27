@@ -204,8 +204,9 @@ type Manager struct {
 	// compacting is set while Prune rewrites cache.db: no job starts until
 	// it is done, so no `lens run` contends for the database.
 	compacting bool
-	// stateErr is why _jobs.json could not be read by Load. The table is
-	// then empty but its files are not orphans, so Prune refuses.
+	// stateErr is why Load could not read _jobs.json, or a record in it. The
+	// table then lacks jobs whose files are not orphans, so Prune refuses;
+	// nothing else minds.
 	stateErr error
 	wake     chan struct{}
 	wg       sync.WaitGroup
@@ -331,11 +332,12 @@ func (m *Manager) load(persist bool) {
 	}
 	interrupted := false
 	var resumedRunning []*Job
-	for _, rawJob := range doc.Jobs {
+	for i, rawJob := range doc.Jobs {
 		var p persisted
 		// Defaults for keys absent from older files.
 		p.ResearchFallback, p.DeepRetry = true, false
-		if json.Unmarshal(rawJob, &p) != nil {
+		if err := json.Unmarshal(rawJob, &p); err != nil {
+			m.stateErr = fmt.Errorf("job record %d: %w", i+1, err)
 			continue
 		}
 		id := strings.TrimSpace(p.ID)
@@ -344,6 +346,7 @@ func (m *Manager) load(persist bool) {
 		// to path construction here: re-validate every filename and the id.
 		input := SafeFilenameOrEmpty(p.InputFile)
 		if id == "" || !jobIDRe.MatchString(id) || input == "" || !allowedModes[mode] {
+			m.stateErr = fmt.Errorf("job record %d has an unusable id, input file or mode", i+1)
 			continue
 		}
 		status := strings.ToLower(strings.TrimSpace(p.Status))

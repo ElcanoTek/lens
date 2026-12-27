@@ -252,8 +252,8 @@ func (m *Manager) pruneFiles(ctx context.Context, opts PruneOptions, cutoff time
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.stateErr != nil {
-		// Every job is missing from the table: its files would look orphaned.
-		return fmt.Errorf("prune: %s could not be read, so nothing is known to be unused: %w", JobsStateFilename, m.stateErr)
+		// Jobs are missing from the table: their files would look orphaned.
+		return fmt.Errorf("prune: %s could not be read in full, so nothing is known to be unused: %w", JobsStateFilename, m.stateErr)
 	}
 
 	doomed := m.expiredJobs(cutoff, opts.KeepRecent)

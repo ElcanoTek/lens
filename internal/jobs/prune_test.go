@@ -516,3 +516,43 @@ func TestReusedInputsSurviveConcurrentPrunes(t *testing.T) {
 	}
 	uploads.Wait()
 }
+
+// One record Load has to skip makes the table incomplete: its files, and its
+// input, would look unused. The other jobs load as ever.
+func TestPruneRefusesWhenAJobRecordWasSkipped(t *testing.T) {
+	const good = `{"id": "good", "input_file": "good.csv", "mode": "auto", "status": "completed", "created_at": "2020-01-01T00:00:00.000000+00:00"}`
+	for name, tc := range map[string]struct {
+		record string
+		refuse bool
+	}{
+		"wrong type":   {`{"id": "lost", "input_file": "lost.csv", "mode": "auto", "status": "paused", "paused_seconds": "12"}`, true},
+		"unknown mode": {`{"id": "lost", "input_file": "lost.csv", "mode": "newer", "status": "paused"}`, true},
+		"readable":     {`{"id": "lost", "input_file": "lost.csv", "mode": "auto", "status": "paused"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := pruneManager(t)
+			put(t, m.Dirs.StatePath(), `{"jobs": [`+tc.record+`, `+good+`]}`, 0)
+			lost := []string{filepath.Join(m.Dirs.Outputs, "lost_output.csv"), filepath.Join(m.Dirs.Inputs, "lost.csv")}
+			for _, path := range lost {
+				put(t, path, "x", 400)
+			}
+			m.Load()
+			if _, ok := m.Get("good"); !ok {
+				t.Fatal("the readable job did not load")
+			}
+			before := tree(t, m)
+			_, err := m.Prune(context.Background(), PruneOptions{OlderThan: 90 * pruneDay, IncludeOrphans: true, IncludeInputs: true})
+			if (err != nil) != tc.refuse {
+				t.Fatalf("err = %v, want a refusal: %v", err, tc.refuse)
+			}
+			if _, ok := m.Get("good"); ok != tc.refuse || tc.refuse && !slices.Equal(tree(t, m), before) {
+				t.Fatal("a refused prune changed something, or an allowed one did nothing")
+			}
+			for _, path := range lost {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("the skipped job lost a file: %v", err)
+				}
+			}
+		})
+	}
+}
