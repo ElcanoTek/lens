@@ -11,13 +11,16 @@
 # makes is removed on exit, pass or fail.
 #
 # Two releases are built: the base (the merge base with origin/main, or
-# REHEARSE_BASE) is installed with its install.sh, and this tree (tracked and
-# untracked files, uncommitted edits included) is what `lens update` moves
-# to. Both come from a local release server signed by a key made for this run;
-# no GitHub, Sigstore, OpenRouter or real key is ever reached. The only
-# network use is the first run's `dnf install` into the cached base image
-# (localhost/lens-rehearse-base:<packages hash>); after that the container
-# runs with --network=none.
+# REHEARSE_BASE) and this tree (tracked and untracked files, uncommitted
+# edits included). Two boxes run in turn: "update" installs the base with its
+# install.sh, moves to this tree with `lens update` and runs the job, podman
+# and attack replays on this tree's release; "fresh" installs this tree with
+# its own install.sh and re-runs its bootstrap.sh. Releases come from a local
+# release server signed by a key made for this run; no GitHub, Sigstore,
+# OpenRouter or real key is ever reached. The only network use is on a fresh
+# machine: pulling UBI 9 and the `dnf install` into the cached base image
+# (localhost/lens-rehearse-base:<packages hash>); the boxes run with
+# --network=none.
 #
 # The one difference from a published release: the rehearsal's copies of
 # scripts/cosign.lock and install.sh pin the run's stand-in cosign
@@ -25,7 +28,7 @@
 # cosign. rehearse/box.sh is the scenario; AGENTS.md says when to run it.
 #
 # Knobs: REHEARSE_BASE=<git ref> (the release installed first),
-# REHEARSE_KEEP=1 (keep the container and scratch folder for debugging),
+# REHEARSE_KEEP=1 (keep the containers and scratch folder for debugging),
 # REHEARSE_LOG (default bin/rehearse.log).
 set -euo pipefail
 umask 022
@@ -39,6 +42,7 @@ UBI_IMAGE="registry.access.redhat.com/ubi9/ubi:latest"
 PACKAGES=(sudo procps-ng findutils diffutils curl jq openssl util-linux ca-certificates bind-utils podman fuse-overlayfs)
 BASE_IMAGE="localhost/lens-rehearse-base:$(printf '%s\n' "${PACKAGES[@]}" | sha256sum | cut -c1-12)"
 NAME="lens-rehearse-$$-$RANDOM"
+BOXES=()
 SCRATCH=""
 STEP="setup"
 
@@ -48,9 +52,9 @@ die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 cleanup() {
   local rc=$?
   if [[ "${REHEARSE_KEEP:-0}" == 1 ]]; then
-    echo "REHEARSE_KEEP=1: kept container $NAME and $SCRATCH (remove: podman rm -f $NAME; podman unshare rm -rf $SCRATCH)"
+    echo "REHEARSE_KEEP=1: kept containers ${BOXES[*]} and $SCRATCH (remove: podman rm -f ${BOXES[*]}; podman unshare rm -rf $SCRATCH)"
   else
-    podman rm -f "$NAME" "$NAME-prep" >/dev/null 2>&1 || true
+    podman rm -f "${BOXES[@]}" "$NAME-prep" >/dev/null 2>&1 || true
     [[ -z "$SCRATCH" ]] || podman unshare rm -rf -- "$SCRATCH" 2>/dev/null || rm -rf -- "$SCRATCH" 2>/dev/null || true
   fi
   if [[ $rc -eq 0 ]]; then
@@ -63,15 +67,14 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+mkdir -p "$(dirname -- "$LOG")"
+: >"$LOG"
+exec > >(tee -a "$LOG") 2>&1
+
 [[ "$(uname -s)" == Linux ]] || die "make rehearse needs Linux (rootless Podman with systemd containers)"
 for tool in podman go git tar sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || die "make rehearse needs $tool on PATH"
 done
-podman image exists "$UBI_IMAGE" || die "$UBI_IMAGE is not on this machine; pull it once: podman pull $UBI_IMAGE"
-
-mkdir -p "$(dirname -- "$LOG")"
-: >"$LOG"
-exec > >(tee -a "$LOG") 2>&1
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/lens-rehearse.XXXXXX")"
 chmod 0755 "$SCRATCH"
@@ -180,7 +183,9 @@ for role in BASE HEAD NOLAYOUT OTHERKEY FORK HEALTH TAMPER; do
   echo "$role $tag (${sha:0:12})"
 done
 printf '{"tag_name": "%s"}\n' "v$day.1" >"$BOX/srv/latest.json"
-cp "$SCRATCH/trees/base/install.sh" "$BOX/install.sh"
+mkdir -p "$BOX/base" "$BOX/head"
+cp "$SCRATCH/trees/base/install.sh" "$BOX/base/install.sh"
+cp "$SCRATCH/trees/head/install.sh" "$BOX/head/install.sh"
 cp "$ROOT/rehearse/box.sh" "$BOX/box.sh"
 chmod -R a+rX "$BOX"
 
@@ -188,6 +193,9 @@ chmod -R a+rX "$BOX"
 STEP="prepare the RHEL 9 base image"
 say "$STEP"
 if ! podman image exists "$BASE_IMAGE"; then
+  # A fresh machine: the base image and its packages are the only network
+  # this ever uses.
+  podman image exists "$UBI_IMAGE" || podman pull "$UBI_IMAGE"
   # The one step with network: packages from UBI 9's own repositories.
   podman rm -f "$NAME-prep" >/dev/null 2>&1 || true
   podman run --pull=never --name "$NAME-prep" "$UBI_IMAGE" dnf -y install --allowerasing "${PACKAGES[@]}"
@@ -201,20 +209,30 @@ say "$STEP"
 podman save -q -o "$BOX/ubi9.tar" "$UBI_IMAGE"
 chmod 0644 "$BOX/ubi9.tar"
 
-STEP="start the box (systemd, no network)"
-say "$STEP"
-podman run -d --pull=never --network=none --systemd=always --privileged --device /dev/fuse \
-  --add-host openrouter.ai:127.0.0.1 --hostname lens-rehearse \
-  --name "$NAME" -v "$BOX":/rehearse:ro "$BASE_IMAGE" /usr/sbin/init >/dev/null
-state=""
-for _ in $(seq 1 120); do
-  state="$(podman exec "$NAME" systemctl is-system-running 2>/dev/null || true)"
-  [[ "$state" == running || "$state" == degraded ]] && break
-  sleep 0.5
-done
-[[ "$state" == running || "$state" == degraded ]] || die "systemd in the box did not come up (state: ${state:-none})"
+# run_box MODE: a fresh container (systemd, no network) running
+# rehearse/box.sh MODE; removed afterwards, pass or fail.
+run_box() {
+  local mode="$1" name="$NAME-$1" state=""
+  STEP="start the $mode box (systemd, no network)"
+  say "$STEP"
+  BOXES+=("$name")
+  podman run -d --pull=never --network=none --systemd=always --privileged --device /dev/fuse \
+    --add-host openrouter.ai:127.0.0.1 --hostname lens-rehearse \
+    --name "$name" -v "$BOX":/rehearse:ro "$BASE_IMAGE" /usr/sbin/init >/dev/null
+  for _ in $(seq 1 120); do
+    state="$(podman exec "$name" systemctl is-system-running 2>/dev/null || true)"
+    [[ "$state" == running || "$state" == degraded ]] && break
+    sleep 0.5
+  done
+  [[ "$state" == running || "$state" == degraded ]] || die "systemd in the $mode box did not come up (state: ${state:-none})"
+  STEP="the $mode scenario in the box (rehearse/box.sh $mode)"
+  say "$STEP"
+  podman exec "$name" bash /rehearse/box.sh "$mode"
+  [[ "${REHEARSE_KEEP:-0}" == 1 ]] || podman rm -f "$name" >/dev/null
+}
 
-STEP="run the scenario in the box (rehearse/box.sh)"
-say "$STEP"
-podman exec "$NAME" bash /rehearse/box.sh
+# update: install the base, update to this tree and run everything on it.
+# fresh: install this tree with its own install.sh and re-run its bootstrap.sh.
+run_box update
+run_box fresh
 STEP="done"
