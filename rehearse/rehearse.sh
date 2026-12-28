@@ -242,6 +242,11 @@ run_box() {
 
 # update: install the base, update to this tree and run everything on it.
 # fresh: install this tree with its own install.sh and re-run its bootstrap.sh.
+START="$(date +%s)"
 run_box update
 run_box fresh
+# SELinux policy and its audit log are the host's: checked here, not in a box.
+STEP="SELinux on this host"
+say "$STEP"
+bash "$ROOT/rehearse/selinux.sh" "$START"
 STEP="done"

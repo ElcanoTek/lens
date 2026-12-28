@@ -374,27 +374,6 @@ final_checks() {
   ok "canary markers: ${ran:-none}${want:+ (the control only)}; /etc/shadow and the setuid-root set unchanged; the home is root's, managed-files and /var/lib/lens the service's"
 }
 
-selinux_check() {
-  step "SELinux"
-  local mode denials rc=0
-  mode="$(getenforce 2>/dev/null || echo unavailable)"
-  if [[ "$mode" != Enforcing ]]; then
-    skip "SELinux enforcing: this container cannot provide it (getenforce: $mode); the policy paths are checked only on a real RHEL or Fedora host"
-  elif ! command -v ausearch >/dev/null 2>&1 || [[ ! -r /var/log/audit/audit.log ]]; then
-    skip "SELinux is enforcing but this box has no audit log to read denials from (ausearch or /var/log/audit/audit.log missing); not checked"
-  else
-    denials="$(ausearch -m AVC,USER_AVC -ts boot 2>&1)" || rc=$?
-    # ausearch exits 1 both for no match and for any error: only its own
-    # "<no matches>" means none.
-    if [[ $rc -ne 0 ]]; then
-      [[ "$denials" == *"<no matches>"* ]] || { printf '%s\n' "$denials"; fail "ausearch failed (exit $rc), so denials could not be read"; }
-    elif grep -E 'lens|podman' <<<"$denials"; then
-      fail "SELinux denied lens or podman"
-    fi
-    ok "SELinux enforcing: no AVC or USER_AVC denial for lens or podman"
-  fi
-}
-
 # ---- scenarios -------------------------------------------------------------
 
 scenario_update() {
@@ -472,6 +451,5 @@ scenario_fresh() {
 
 prepare_host
 "scenario_$MODE"
-selinux_check
 echo
 echo "box $MODE: every check passed"
