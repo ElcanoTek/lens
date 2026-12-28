@@ -55,7 +55,22 @@ cleanup() {
     echo "REHEARSE_KEEP=1: kept containers ${BOXES[*]} and $SCRATCH (remove: podman rm -f ${BOXES[*]}; podman unshare rm -rf $SCRATCH)"
   else
     podman rm -f "${BOXES[@]}" "$NAME-prep" >/dev/null 2>&1 || true
-    [[ -z "$SCRATCH" ]] || podman unshare rm -rf -- "$SCRATCH" 2>/dev/null || rm -rf -- "$SCRATCH" 2>/dev/null || true
+    local c
+    for c in "${BOXES[@]}" "$NAME-prep"; do
+      if podman container exists "$c"; then
+        echo "could not remove container $c; remove it with: podman rm -f $c" >&2
+        [[ $rc -ne 0 ]] || { rc=1; STEP="cleanup"; }
+      fi
+    done
+    if [[ -n "$SCRATCH" ]]; then
+      podman unshare rm -rf -- "$SCRATCH" || rm -rf -- "$SCRATCH" || true
+      # The scratch folder holds the run's signing key and source copies: a
+      # run that cannot remove it does not pass.
+      if [[ -e "$SCRATCH" ]]; then
+        echo "could not remove $SCRATCH (holds the run's signing key); remove it with: podman unshare rm -rf $SCRATCH" >&2
+        [[ $rc -ne 0 ]] || { rc=1; STEP="cleanup"; }
+      fi
+    fi
   fi
   if [[ $rc -eq 0 ]]; then
     echo "PASS: make rehearse (log: $LOG)"

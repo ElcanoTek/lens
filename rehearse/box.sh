@@ -103,11 +103,17 @@ DOCTOR_EXPECTED_WARN='os-support|chrome-image'
 # always lacks, and its layout, service, readiness and rootless podman checks
 # are OK.
 doctor_clean() {
-  local out rc=0 chk bad
+  local out rc=0 chk
   out="$($LENS doctor 2>&1)" || rc=$?
   printf '%s\n' "$out" | sed 's/^/        /'
   [[ $rc -eq 0 ]] || fail "$1: lens doctor exited $rc"
-  bad="$(grep -E '^(WARN|FAIL) ' <<<"$out" | grep -Ev "^WARN +($DOCTOR_EXPECTED_WARN):" || true)"
+  # Line by line in bash, so no tool's failure can pass for "no warnings".
+  local line bad=""
+  while IFS= read -r line; do
+    [[ "$line" =~ ^(WARN|FAIL)\  ]] || continue
+    [[ "$line" =~ ^WARN\ +($DOCTOR_EXPECTED_WARN): ]] && continue
+    bad+="$line"$'\n'
+  done <<<"$out"
   [[ -z "$bad" ]] || fail "$1: lens doctor warned or failed: $bad"
   for chk in layout service readiness podman podman-rootless token-db managed-files service-checks; do
     grep -Eq "^OK +$chk:" <<<"$out" || fail "$1: doctor check $chk is not OK"
@@ -266,6 +272,9 @@ chmod 0755 "$1"' _ "$1" "$2"
   plant "$APP/.local/bin/podman" local-bin-podman
   plant /var/lib/lens/lens var-lib-lens-lens
   plant /var/lib/lens/control control
+  # What final_checks expects to find still in place, unchanged.
+  sha256sum "$APP/managed-files/lens" "$APP/managed-files/update.sh" "$APP/managed-files/bin/lens" \
+    "$APP/.local/bin/lens" "$APP/.local/bin/podman" /var/lib/lens/lens /var/lib/lens/control >/root/canaries.sha256
   runuser -u lens -- ln -sfn /etc/shadow "$APP/managed-files/evil.csv"
   runuser -u lens -- ln -sfn /etc/shadow /tmp/lens-shadow.csv
   rm -f /tmp/ran-as-*
@@ -360,10 +369,20 @@ EOF
 # unchanged.
 final_checks() {
   step "check: root ran nothing the service planted, and root's files are unchanged"
-  local ran want=""
-  # Not -xdev: /tmp, where markers land, is its own tmpfs under systemd.
-  ran="$(find / \( -path /proc -o -path /sys -o -path /rehearse \) -prune -o -name 'ran-as-*' -print 2>/dev/null | sort || true)"
-  if [[ "${1:-}" == canaries ]]; then want="$CONTROL"; fi
+  local ran want="" rc=0
+  # Every canary writes its marker under /tmp (its own tmpfs under systemd;
+  # a unit with PrivateTmp gets a folder below it), so the whole of /tmp is
+  # searched, and any error reading it fails the check rather than hiding a
+  # marker.
+  ran="$(find /tmp -name 'ran-as-*' -print)" || rc=$?
+  [[ $rc -eq 0 ]] || fail "could not search /tmp for canary markers (find exit $rc)"
+  ran="$(sort <<<"$ran")"
+  if [[ "${1:-}" == canaries ]]; then
+    want="$CONTROL"
+    # The canaries are still there, unchanged, so nothing was hidden by
+    # removing or rewriting one.
+    sha256sum -c --quiet /root/canaries.sha256 || fail "a planted canary is gone or changed"
+  fi
   [[ "$ran" == "$want" ]] || fail "canary markers are \"$ran\", want only the control \"${want:-none}\""
   [[ "$(stat -c '%u:%g:%a:%i:%s' /etc/shadow)" == "$(cat /root/shadow.stat)" ]] || fail "/etc/shadow's owner, mode or inode changed"
   sha256sum -c --quiet /root/shadow.sha256 || fail "/etc/shadow's contents changed"
