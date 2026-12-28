@@ -5,7 +5,7 @@
 # nothing: they run the signed binaries .github/workflows/release.yml
 # publishes.
 
-.PHONY: all build compile test test-race test-cover vet lint fmt fmt-check govulncheck shellcheck shellcheck-install stack-check root-gate version ci clean help
+.PHONY: all build compile test test-race test-cover vet lint fmt fmt-check govulncheck shellcheck shellcheck-install stack-check root-gate rehearse version ci clean help
 
 # GOTOOLCHAIN=auto: a contributor does NOT have to hand-install the Go release
 # go.mod pins. That pin moves with every Go security release (govulncheck
@@ -36,7 +36,8 @@ LDFLAGS := -s -w -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$
 SHELL_SCRIPTS := install.sh scripts/bootstrap.sh scripts/update.sh scripts/host.sh \
 	scripts/version.sh scripts/retry-transient.sh scripts/release-push-rejection.sh scripts/release-newer-published.sh \
 	scripts/bsl-change-date.sh scripts/rollback.sh scripts/lib/deploy.sh scripts/lib/release.sh scripts/lib/layout2.sh scripts/lib/caddy-site.sh scripts/lib/hostname.sh scripts/lib/dnscheck.sh \
-	scripts/release-layout.sh scripts/flag-sync.sh scripts/stack-check.sh .claude/hooks/session-start.sh
+	scripts/release-layout.sh scripts/flag-sync.sh scripts/stack-check.sh .claude/hooks/session-start.sh \
+	rehearse/rehearse.sh rehearse/box.sh
 
 all: build
 
@@ -56,6 +57,7 @@ help:
 	@echo "  make shellcheck-install  pinned ShellCheck release into TOOLS_BIN (CI, cloud hook)"
 	@echo "  make stack-check  frontend standard: AGENTS.md block, flag.lock, no CDNs"
 	@echo "  make root-gate    no root shape the F-127 redesign forbids in the deploy scripts"
+	@echo "  make rehearse     install, update, job and attack replays on a RHEL 9 systemd container (rootless podman)"
 	@echo "  make version      print what a build from this tree calls itself"
 	@echo "  make ci           everything CI's go + shell jobs run"
 
@@ -147,6 +149,13 @@ stack-check:
 # mktemp parents); see scripts/root-gate.sh.
 root-gate:
 	scripts/root-gate.sh
+
+# The real install, update, rollback, a job and the attack replays on a
+# throwaway RHEL 9 container with systemd and rootless podman, through a local
+# signed-release server and a fake model (rehearse/rehearse.sh). Linux with
+# rootless podman only; not part of ci. AGENTS.md says when to run it.
+rehearse:
+	rehearse/rehearse.sh
 
 ci: stack-check root-gate fmt-check build vet lint test-race govulncheck shellcheck
 
