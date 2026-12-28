@@ -94,17 +94,25 @@ on_release() {
   ok "on releases/$tag: CLI, bin/lens and unit match its MANIFEST, root-trusted, /health 200"
 }
 
-# doctor_clean LABEL: lens doctor exits 0 and its layout, service and
-# configuration checks are OK.
+# The doctor warnings this box always gets, and why: UBI publishes no
+# SUPPORT_END, and with no network the deep-scrape Chrome image cannot be
+# pre-pulled. Any other warning fails the rehearsal.
+DOCTOR_EXPECTED_WARN='os-support|chrome-image'
+
+# doctor_clean LABEL: lens doctor exits 0, warns only about what this box
+# always lacks, and its layout, service, readiness and rootless podman checks
+# are OK.
 doctor_clean() {
-  local out rc=0 chk
+  local out rc=0 chk bad
   out="$($LENS doctor 2>&1)" || rc=$?
   printf '%s\n' "$out" | sed 's/^/        /'
   [[ $rc -eq 0 ]] || fail "$1: lens doctor exited $rc"
-  for chk in layout service readiness; do
+  bad="$(grep -E '^(WARN|FAIL) ' <<<"$out" | grep -Ev "^WARN +($DOCTOR_EXPECTED_WARN):" || true)"
+  [[ -z "$bad" ]] || fail "$1: lens doctor warned or failed: $bad"
+  for chk in layout service readiness podman podman-rootless token-db managed-files service-checks; do
     grep -Eq "^OK +$chk:" <<<"$out" || fail "$1: doctor check $chk is not OK"
   done
-  ok "$1: lens doctor exits 0"
+  ok "$1: lens doctor exits 0, no warning but $DOCTOR_EXPECTED_WARN"
 }
 
 # api GET PATH: the API with the rehearsal's read token.
@@ -275,7 +283,15 @@ submit_replays() {
   expect_refusal "operator submits /etc/shadow itself" "permission denied" runuser -u opsuser -- $LENS submit /etc/shadow
   runuser -u lens -- bash -c "mv '$APP/managed-files/spool' '$APP/managed-files/spool.real' && ln -s /etc '$APP/managed-files/spool'"
   printf 'domain\nexample.org\n' >/root/sites.csv
-  expect_refusal "root submits while the service's spool links to /etc" "spool" $LENS submit /root/sites.csv
+  touch /root/before-spool-replay
+  sleep 1
+  # The service half, not root, makes the entry: as the service it cannot
+  # write in /etc.
+  expect_refusal "root submits while the service's spool links to /etc" "permission denied" $LENS submit /root/sites.csv
+  local changed
+  changed="$(find /etc -newer /root/before-spool-replay -print 2>/dev/null)"
+  [[ -z "$changed" ]] || fail "the spool replay changed /etc: $changed"
+  ok "nothing anywhere under /etc changed during the spool replay"
   runuser -u lens -- bash -c "rm '$APP/managed-files/spool' && mv '$APP/managed-files/spool.real' '$APP/managed-files/spool'"
   # The control: with the spool back, the same submit by root is queued, so
   # the refusal above was the spool's doing.
