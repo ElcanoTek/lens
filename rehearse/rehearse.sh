@@ -136,6 +136,11 @@ else
   this_sha="$(GIT_AUTHOR_NAME='lens rehearse' GIT_AUTHOR_EMAIL=rehearse@invalid GIT_COMMITTER_NAME='lens rehearse' \
     GIT_COMMITTER_EMAIL=rehearse@invalid git -C "$ROOT" commit-tree "$tree" -p HEAD -m 'make rehearse: the working tree')"
 fi
+# The release after this tree's: the same tree as a child commit, so the
+# update from this tree's release is a real update (a new commit), not a
+# rebuild of the same one.
+next_sha="$(GIT_AUTHOR_NAME='lens rehearse' GIT_AUTHOR_EMAIL=rehearse@invalid GIT_COMMITTER_NAME='lens rehearse' \
+  GIT_COMMITTER_EMAIL=rehearse@invalid git -C "$ROOT" commit-tree "$tree" -p "$this_sha" -m 'make rehearse: the next release')"
 # The base: REHEARSE_BASE, else where this branch left origin/main; on main
 # itself (nothing to compare), the commit before.
 if [[ -n "${REHEARSE_BASE:-}" ]]; then
@@ -163,15 +168,18 @@ STEP="build and sign the releases"
 say "$STEP"
 day="$(date -u +%Y.%m.%d)"
 # .1 base (installed); .2 this tree (the update); .3 to .7 this tree again,
-# published wrongly or for the failure replays.
-declare -A TAGS=([BASE]=1 [HEAD]=2 [NOLAYOUT]=3 [OTHERKEY]=4 [FORK]=5 [HEALTH]=6 [TAMPER]=7)
+# published wrongly or for the failure replays; .8 this tree once more, the
+# healthy update that starts from this tree's own release (its update.sh
+# stages it).
+declare -A TAGS=([BASE]=1 [HEAD]=2 [NOLAYOUT]=3 [OTHERKEY]=4 [FORK]=5 [HEALTH]=6 [TAMPER]=7 [NEXT]=8)
 : >"$BOX/tags.env"
-for role in BASE HEAD NOLAYOUT OTHERKEY FORK HEALTH TAMPER; do
+for role in BASE HEAD NOLAYOUT OTHERKEY FORK HEALTH TAMPER NEXT; do
   n="${TAGS[$role]}" tag="v$day.${TAGS[$role]}"
   tree="$SCRATCH/trees/head" sha="$this_sha" key="$SCRATCH/keys/signing.key" layout=2
   identity="https://github.com/ElcanoTek/lens/.github/workflows/release.yml@refs/heads/main"
   case "$role" in
     BASE) tree="$SCRATCH/trees/base" sha="$base_sha" ;;
+    NEXT) sha="$next_sha" ;;
     NOLAYOUT) layout=0 ;;
     OTHERKEY) key="$SCRATCH/keys/other/signing.key" ;;
     FORK) identity="https://github.com/someone-else/lens/.github/workflows/release.yml@refs/heads/main" ;;
@@ -192,10 +200,11 @@ chmod -R a+rX "$BOX"
 # ---- the box ---------------------------------------------------------------
 STEP="prepare the RHEL 9 base image"
 say "$STEP"
+# A fresh machine: UBI 9 and the packages below are the only network this
+# ever uses. Pulled whenever it is missing, cached base image or not: the
+# boxes' rootless podman needs it saved below.
+podman image exists "$UBI_IMAGE" || podman pull "$UBI_IMAGE"
 if ! podman image exists "$BASE_IMAGE"; then
-  # A fresh machine: the base image and its packages are the only network
-  # this ever uses.
-  podman image exists "$UBI_IMAGE" || podman pull "$UBI_IMAGE"
   # The one step with network: packages from UBI 9's own repositories.
   podman rm -f "$NAME-prep" >/dev/null 2>&1 || true
   podman run --pull=never --name "$NAME-prep" "$UBI_IMAGE" dnf -y install --allowerasing "${PACKAGES[@]}"

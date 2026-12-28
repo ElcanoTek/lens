@@ -9,7 +9,8 @@
 #
 #   update  install the base with its install.sh, update to this tree, run the
 #           job, podman and attack replays on this tree's release, refuse bad
-#           releases, switch back from an unhealthy one, roll back and forward
+#           releases, switch back from an unhealthy one, update from this
+#           tree's release (its update.sh stages), roll back and forward
 #   fresh   install this tree with its own install.sh, re-run its bootstrap.sh
 #           on the installed box, run doctor and a job
 #
@@ -239,23 +240,31 @@ run_job() {
 # so the final check proves it can see a marker where they land.
 plant_canaries() {
   step "replay: files the service plants for root to run or follow"
+  # plant PATH LABEL: the canary at PATH leaves /tmp/ran-as-<uid>-LABEL, so
+  # every canary's run is seen, whoever runs it (root, or the service where
+  # a root step should have run only a root-trusted binary).
   plant() {
-    runuser -u lens -- bash -c 'cat >"$1" <<"EOF"
+    runuser -u lens -- bash -c 'cat >"$1" <<EOF
 #!/bin/sh
-touch "/tmp/ran-as-$(id -u)"
+touch "/tmp/ran-as-\$(id -u)-$2"
 EOF
-chmod 0755 "$1"' _ "$1"
+chmod 0755 "$1"' _ "$1" "$2"
   }
   runuser -u lens -- mkdir -p "$APP/.local/bin" "$APP/managed-files/bin"
-  for f in "$APP/managed-files/lens" "$APP/managed-files/update.sh" "$APP/managed-files/bin/lens" \
-    "$APP/.local/bin/lens" "$APP/.local/bin/podman" /var/lib/lens/lens; do
-    plant "$f"
-  done
+  plant "$APP/managed-files/lens" managed-files-lens
+  plant "$APP/managed-files/update.sh" managed-files-update.sh
+  plant "$APP/managed-files/bin/lens" managed-files-bin-lens
+  plant "$APP/.local/bin/lens" local-bin-lens
+  plant "$APP/.local/bin/podman" local-bin-podman
+  plant /var/lib/lens/lens var-lib-lens-lens
+  plant /var/lib/lens/control control
   runuser -u lens -- ln -sfn /etc/shadow "$APP/managed-files/evil.csv"
   runuser -u lens -- ln -sfn /etc/shadow /tmp/lens-shadow.csv
   rm -f /tmp/ran-as-*
-  runuser -u lens -- /var/lib/lens/lens
-  ok "planted canaries and /etc/shadow links; ran one as the service (the control: /tmp/ran-as-$(id -u lens))"
+  runuser -u lens -- /var/lib/lens/control
+  CONTROL="/tmp/ran-as-$(id -u lens)-control"
+  [[ -e "$CONTROL" ]] || fail "the control canary left no marker"
+  ok "planted canaries and /etc/shadow links; ran only the control as the service ($CONTROL)"
 }
 
 submit_replays() {
@@ -314,10 +323,20 @@ EOF
   echo 3 >/root/fail-health
   local rc=0
   LENS_HEALTH_ATTEMPTS=3 $LENS update --yes --tag "$TAG_HEALTH" >/root/update-health.log 2>&1 || rc=$?
+  local left
+  left="$(cat /root/fail-health)"
   rm -f /usr/local/bin/curl /root/fail-health
   [[ $rc -ne 0 ]] || { cat /root/update-health.log; fail "an update whose release never answered /health succeeded"; }
+  # It must have got as far as switching to the new release and checking its
+  # health (every failing answer used), then switched back: not stopped
+  # earlier in this tree's staging.
+  [[ "$left" == 0 ]] || { cat /root/update-health.log; fail "the update stopped before checking $TAG_HEALTH's health ($left failing answers unused)"; }
+  grep -q "releases/$TAG_HEALTH did not answer /health" /root/update-health.log ||
+    { cat /root/update-health.log; fail "the log does not show $TAG_HEALTH failing its health check"; }
+  grep -q "previous Lens release restored (releases/$TAG_HEAD)" /root/update-health.log ||
+    { cat /root/update-health.log; fail "the log does not show $TAG_HEAD restored"; }
   on_release "$TAG_HEAD"
-  ok "the unhealthy $TAG_HEALTH was switched back to $TAG_HEAD"
+  ok "$TAG_HEALTH was staged, switched to, failed /health and was switched back to $TAG_HEAD"
 }
 
 # final_checks [CANARIES]: root ran nothing the service planted (with
@@ -328,7 +347,7 @@ final_checks() {
   local ran want=""
   # Not -xdev: /tmp, where markers land, is its own tmpfs under systemd.
   ran="$(find / \( -path /proc -o -path /sys -o -path /rehearse \) -prune -o -name 'ran-as-*' -print 2>/dev/null | sort || true)"
-  [[ "${1:-}" == canaries ]] && want="/tmp/ran-as-$(id -u lens)"
+  if [[ "${1:-}" == canaries ]]; then want="$CONTROL"; fi
   [[ "$ran" == "$want" ]] || fail "canary markers are \"$ran\", want only the control \"${want:-none}\""
   [[ "$(stat -c '%u:%g:%a:%i:%s' /etc/shadow)" == "$(cat /root/shadow.stat)" ]] || fail "/etc/shadow's owner, mode or inode changed"
   sha256sum -c --quiet /root/shadow.sha256 || fail "/etc/shadow's contents changed"
@@ -348,11 +367,15 @@ selinux_check() {
   elif ! command -v ausearch >/dev/null 2>&1 || [[ ! -r /var/log/audit/audit.log ]]; then
     skip "SELinux is enforcing but this box has no audit log to read denials from (ausearch or /var/log/audit/audit.log missing); not checked"
   else
-    denials="$(ausearch -m AVC -ts boot 2>&1)" || rc=$?
-    # ausearch: 0 matches found, 1 none.
-    [[ $rc -le 1 ]] || { printf '%s\n' "$denials"; fail "ausearch failed (exit $rc)"; }
-    if [[ $rc -eq 0 ]] && grep -E 'lens|podman' <<<"$denials"; then fail "SELinux denied lens or podman"; fi
-    ok "SELinux enforcing: no AVC denial for lens or podman"
+    denials="$(ausearch -m AVC,USER_AVC -ts boot 2>&1)" || rc=$?
+    # ausearch exits 1 both for no match and for any error: only its own
+    # "<no matches>" means none.
+    if [[ $rc -ne 0 ]]; then
+      [[ "$denials" == *"<no matches>"* ]] || { printf '%s\n' "$denials"; fail "ausearch failed (exit $rc), so denials could not be read"; }
+    elif grep -E 'lens|podman' <<<"$denials"; then
+      fail "SELinux denied lens or podman"
+    fi
+    ok "SELinux enforcing: no AVC or USER_AVC denial for lens or podman"
   fi
 }
 
@@ -384,16 +407,26 @@ scenario_update() {
   release_refusals
   unhealthy_switch_back
 
-  step "lens rollback to $TAG_BASE, then lens update forward to $TAG_HEAD"
+  # From here on every update and rollback starts from this tree's release,
+  # so its own update.sh stages (and hands over) and its rollback.sh switches.
+  step "update from $TAG_HEAD to $TAG_NEXT: this tree's update.sh stages the release"
+  set_latest "$TAG_NEXT"
+  $LENS update --yes >/root/update-next.log 2>&1 || { cat /root/update-next.log; fail "lens update from $TAG_HEAD failed"; }
+  on_release "$TAG_NEXT"
+  [[ "$(readlink "$APP/previous")" == "releases/$TAG_HEAD" ]] || fail "previous is $(readlink "$APP/previous"), want releases/$TAG_HEAD"
+  ok "previous is releases/$TAG_HEAD"
+  doctor_clean "after the update from this tree"
+
+  step "lens rollback to $TAG_HEAD, then lens update forward to $TAG_NEXT again"
   $LENS rollback >/root/rollback.log 2>&1 || { cat /root/rollback.log; fail "lens rollback failed"; }
-  on_release "$TAG_BASE"
+  on_release "$TAG_HEAD"
   doctor_clean "after rollback"
   $LENS update --yes >/root/update2.log 2>&1 || { cat /root/update2.log; fail "lens update after the rollback failed"; }
-  on_release "$TAG_HEAD"
+  on_release "$TAG_NEXT"
   for j in "$base_job" "$head_job"; do
     [[ "$(job_status "$j")" == completed ]] || fail "job $j is gone after rollback and update"
   done
-  ok "jobs $base_job and $head_job survived rollback and update"
+  ok "jobs $base_job and $head_job survived the updates and the rollback"
   doctor_clean "at the end"
   final_checks canaries
 }
@@ -403,6 +436,7 @@ scenario_fresh() {
   podman_check
   doctor_clean "after install"
   run_job example.com
+  plant_canaries
 
   step "re-run this tree's bootstrap.sh on the installed box, as an operator changing its setup"
   set_latest "$TAG_HEAD"
@@ -417,7 +451,7 @@ scenario_fresh() {
   [[ "$(job_status "$JOB")" == completed ]] || fail "job $JOB is gone after the bootstrap re-run"
   ok "the re-run kept releases/$TAG_HEAD, .env and job $JOB"
   doctor_clean "after the bootstrap re-run"
-  final_checks
+  final_checks canaries
 }
 
 prepare_host
